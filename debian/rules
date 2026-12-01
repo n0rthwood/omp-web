@@ -13,6 +13,11 @@ export BUILD_HOME := $(CURDIR)/debian/.build-home
 	dh $@
 
 override_dh_auto_build:
+	# bun's patch applier creates a new file's parent directory relative to
+	# the build CWD (not the package directory) and ignores EEXIST, so the
+	# directories the SDK patch adds files into must exist here or
+	# `bun install` dies with EACCES (mkdir) before the build starts.
+	mkdir -p dist/types/session src/session
 	$(BUN) install --frozen-lockfile
 	$(BUN) debian/set-package-version.mjs "$$(dpkg-parsechangelog -S Version)"
 	mkdir -p $(BUILD_HOME)
@@ -44,6 +49,9 @@ override_dh_auto_build:
 		$(BUN) run build
 	rm -rf $(BUILD_HOME)
 	$(BUN) install --frozen-lockfile --production
+	# Drop the empty directories the patch pre-creation above needed; they
+	# are not part of the app.
+	rmdir dist/types/session dist/types dist src/session src 2>/dev/null || true
 
 override_dh_auto_install:
 	mkdir -p debian/omp-web/opt/omp-web/current
