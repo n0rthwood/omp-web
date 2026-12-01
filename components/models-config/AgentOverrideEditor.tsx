@@ -252,8 +252,9 @@ export function AgentOverrideEditor({ cwd, models, health, onModelsChanged }: {
                     ) : <span style={{ fontFamily: "var(--font-mono)" }}>—</span>}
                   </span>
                   {entry.effectivePatterns.length > 0 && (
-                    <span title={t("agentOverrides.patternsHint")} style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}>
-                      {t("agentOverrides.patterns")}: {entry.effectivePatterns.join(", ")}
+                    <span title={entry.effectivePatterns.join(", ")} style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}>
+                      {t("agentOverrides.patterns")}: {entry.effectivePatterns[0]}
+                      {entry.effectivePatterns.length > 1 ? ` +${entry.effectivePatterns.length - 1}` : ""}
                     </span>
                   )}
                   {entry.shadows && (

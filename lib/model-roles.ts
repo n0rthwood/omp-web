@@ -294,7 +294,8 @@ export function listAgentModelOverrides(
     // The resolver stays silent for some unmatched patterns, so an override
     // that resolves to nothing still has to explain itself in the panel.
     if (!effective && !warning) {
-      warning = `No available model matches ${effectivePatterns.join(", ") || "(empty list)"}`;
+      const declared = Array.isArray(value) ? value.join(", ") : value;
+      warning = `No available model matches ${declared || "(empty list)"}`;
     }
     const definition = bundled.find((candidate) => candidate.name === agent);
     const shadows = definition?.model?.length
