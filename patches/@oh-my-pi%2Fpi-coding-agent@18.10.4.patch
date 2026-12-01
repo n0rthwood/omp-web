@@ -1,13 +1,16 @@
-diff --git a/node_modules/@oh-my-pi/pi-coding-agent/.bun-tag-2a0663fbed208091 b/.bun-tag-2a0663fbed208091
+diff --git a/.bun-tag-2a0663fbed208091 b/.bun-tag-2a0663fbed208091
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/node_modules/@oh-my-pi/pi-coding-agent/.bun-tag-6f1c890149861eb6 b/.bun-tag-6f1c890149861eb6
+diff --git a/.bun-tag-6f1c890149861eb6 b/.bun-tag-6f1c890149861eb6
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/node_modules/@oh-my-pi/pi-coding-agent/.bun-tag-ab25ef62432b0b63 b/.bun-tag-ab25ef62432b0b63
+diff --git a/.bun-tag-ab25ef62432b0b63 b/.bun-tag-ab25ef62432b0b63
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/node_modules/@oh-my-pi/pi-coding-agent/.bun-tag-d0636bcaf8484d3f b/.bun-tag-d0636bcaf8484d3f
+diff --git a/.bun-tag-d0636bcaf8484d3f b/.bun-tag-d0636bcaf8484d3f
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/.bun-tag-e50a35f292a10098 b/.bun-tag-e50a35f292a10098
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/src/prompts/system/manual-continue.md b/src/prompts/system/manual-continue.md
@@ -104,8 +107,93 @@ index fefe6689710c20f5dfdd5dcd90ecb57d966cb0c6..26babc52e18b6807d6bcb038f70e88d2
  - NEVER narrate/consider session limits, token/tool budgets, effort estimates, or possible completion; start unbounded: execute/delegate.
  - NEVER re-audit applied edit or routinely run git subcommands for validation. Tool results are verification.
  </critical>
+diff --git a/dist/types/session/image-input-recovery.d.ts b/dist/types/session/image-input-recovery.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf05305061707860f6856b49999e7ca0017d9fb9
+--- /dev/null
++++ b/dist/types/session/image-input-recovery.d.ts
+@@ -0,0 +1,79 @@
++import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
++import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
++import type { ModelRegistry } from "../config/model-registry.js";
++import type { Settings } from "../config/settings.js";
++import type { LocalProtocolOptions } from "../internal-urls/index.js";
++/** The three ways to resolve an image the active model cannot read. */
++export type ImageInputRecoveryChoice = "describe" | "ignore" | "switch";
++/**
++ * Frozen dialog labels. Each option's LABEL is its choice value, so the label
++ * `select` returns is usable verbatim on every UI surface (including the web
++ * host, which forwards the label rather than the SDK option object).
++ */
++export declare const IMAGE_INPUT_RECOVERY_LABELS: Readonly<Record<ImageInputRecoveryChoice, string>>;
++/**
++ * The SDK's select-item shape, restated rather than imported: this module owns
++ * no UI surface of its own and callers adapt their context to this interface.
++ */
++export interface ImageInputRecoveryOption {
++    label: string;
++    description?: string;
++}
++/** The `select` surface this recovery needs; `undefined` means no UI can ask. */
++export interface ImageInputRecoveryUi {
++    select(title: string, options: ImageInputRecoveryOption[]): Promise<string | undefined>;
++}
++/** A live model switch, applied by the caller through the normal session path. */
++export interface ImageInputRecoverySwitch {
++    model: Model;
++}
++export interface ImageInputRecoveryHost {
++    messages(): readonly AgentMessage[];
++    settings: Settings;
++    modelRegistry: ModelRegistry;
++    localProtocolOptions(): LocalProtocolOptions;
++    /** Model selectors to walk for `switch`: the active model's fallback chains, head first. */
++    switchCandidates(activeModel: Model): string[];
++    /** Whether `model` carries phased thinking state that cannot move across a provider boundary. */
++    thinkingStateBoundToProvider(model: Model): boolean;
++    /** Session id the credential lookup is scoped to. */
++    sessionId(): string;
++}
++export interface ImageInputRecoveryRequest {
++    /** Where the turn failed. Never the model the decision moves TO. */
++    activeModel: Model | undefined;
++    /** The user's dialog surface, or `undefined` on a headless/TUI-less host. */
++    dialog?: ImageInputRecoveryUi;
++    /** Ask for one action directly instead of prompting (headless default, tests). */
++    decide?: ImageInputRecoveryChoice;
++    signal?: AbortSignal;
++}
++export type ImageInputRecoveryResult = {
++    kind: "retry";
++    choice: ImageInputRecoveryChoice;
++    descriptionNotice?: AgentMessage;
++    switchTo?: ImageInputRecoverySwitch;
++} | {
++    kind: "none";
++    reason: "no-image-message";
++} | {
++    kind: "cancelled";
++    reason: "cancelled";
++};
++/**
++ * The observed shape: an OpenRouter-style 404 whose body names image input.
++ * Deliberately narrow — a 404 for a missing model or an unknown endpoint is a
++ * different fault and keeps following the hard-error path.
++ */
++export declare function isImageUnsupportedError(message: AssistantMessage, messages?: readonly AgentMessage[]): boolean;
++/**
++ * Resolve the image a text-only model rejected. On `retry` the message history
++ * has already been rewritten; the caller only has to drop the failed assistant
++ * turn, announce and schedule the continuation (and apply `switchTo` first).
++ *
++ * The dialog is asked exactly once per failed turn: the caller lowers
++ * `dialog`/`decide` after this call, so a retry that fails for another reason
++ * never re-prompts. `decide` overrides the dialog (the headless default and
++ * the tests ask for one action directly).
++ */
++export declare function resolveImageInputRecovery(host: ImageInputRecoveryHost, request: ImageInputRecoveryRequest): Promise<ImageInputRecoveryResult>;
 diff --git a/dist/types/session/retry-fallback-chains.d.ts b/dist/types/session/retry-fallback-chains.d.ts
-index 9919afc..e8cf42b 100644
+index 9919afcdb665fa5cd0be6a20e8f6c05541c9b4f0..e8cf42bbb90cb58dd1d296381de4142a78672e40 100644
 --- a/dist/types/session/retry-fallback-chains.d.ts
 +++ b/dist/types/session/retry-fallback-chains.d.ts
 @@ -122,6 +122,11 @@ export declare function validateRetryFallbackChains(settings: Settings, modelReg
@@ -120,8 +208,420 @@ index 9919afc..e8cf42b 100644
  /**
   * Resolve the chain key for a concrete selector by specificity: exact model,
   * longest matching wildcard, hinted role, then matching role keys with
+diff --git a/dist/types/session/turn-recovery.d.ts b/dist/types/session/turn-recovery.d.ts
+index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..5de8c323e02c55d43a57e37d5d47271a327847d2 100644
+--- a/dist/types/session/turn-recovery.d.ts
++++ b/dist/types/session/turn-recovery.d.ts
+@@ -4,6 +4,8 @@ import type { ModelRegistry } from "../config/model-registry.js";
+ import type { Settings } from "../config/settings.js";
+ import { type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+ import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
++import type { ExtensionUISelectItem } from "../extensibility/extensions/index.js";
++import type { LocalProtocolOptions } from "../internal-urls/index.js";
+ import type { AgentSessionEvent } from "./agent-session-events.js";
+ import type { ResetRecoveryResult } from "./codex-auto-reset.js";
+ import type { InitialRetryFallbackState, UsageFallbackConfirmer } from "./agent-session-types.js";
+@@ -91,6 +93,18 @@ export interface TurnRecoveryHost {
+     }): Promise<RecoveryCompactionResult>;
+     shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
+     withBashBranchTransition<T>(operation: () => T): T;
++    /**
++     * The session's `local://` roots, needed to save an image the `describe`
++     * choice sends to the vision model.
++     */
++    localProtocolOptions(): LocalProtocolOptions;
++    /**
++     * The user-facing `select` dialog, or `undefined` on a headless/TUI-less
++     * session. The image-input recovery asks its one question through this.
++     */
++    imageInputDialog?(): {
++        select(title: string, options: ExtensionUISelectItem[]): Promise<string | undefined>;
++    } | undefined;
+ }
+ /** Construction-time retry state restored from model selection. */
+ export interface TurnRecoveryOptions {
+@@ -226,6 +240,15 @@ export declare class TurnRecovery {
+     parseRetryAfterMsFromError(errorMessage: string): number | undefined;
+     /** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
+     resolveRetry(): void;
++    /**
++     * The turn failed because the active model cannot read an attached image
++     * (`404 No endpoints found that support image input`). Asks the user for one
++     * of three ways out (describe with the vision model, drop the image, switch
++     * to a model that reads images), rewrites the request, and retries the SAME
++     * turn. Returns false when the turn ends without a retry (dialog dismissed,
++     * no image-bearing user turn, or a fault that is not about images).
++     */
++    handleImageInputRecovery(message: AssistantMessage): Promise<boolean>;
+     removeAssistantMessageFromActiveContext(assistantMessage: AssistantMessage, reason?: string): void;
+     /**
+      * Drop an assistant turn from BOTH the live agent context and the persisted
+diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
+index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..c54d1984c157576c8deee7616b9c7e861b628451 100644
+--- a/src/session/agent-session.ts
++++ b/src/session/agent-session.ts
+@@ -1839,6 +1839,16 @@ export class AgentSession implements SettingsScope {
+ 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
+ 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
+ 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
++			localProtocolOptions: () => this.#localProtocolOptions(),
++			imageInputDialog: () => {
++				// Same gate the other user prompts use: a runner whose UI cannot
++				// reach a human (print mode, non-interactive spawns) is treated as
++				// headless, and the recovery takes its deterministic default.
++				const runner = this.#extensionRunner;
++				if (!runner?.hasUI() || !this.#interactivePrompts) return undefined;
++				const ui = runner.getUIContext();
++				return { select: (title, options) => ui.select(title, options) };
++			},
+ 		};
+ 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
+ 		this.#recovery = new TurnRecovery(recoveryHost, {
+@@ -4342,6 +4352,17 @@ export class AgentSession implements SettingsScope {
+ 			// credential is still blocked or rotated exactly once.
+ 			await this.#recovery.recordUsageLimitOutcome(msg);
+ 
++			// A model that cannot read the attached image is not a model fault:
++			// the image stays in the request, so every chain hop reproduces the
++			// same 404 (issue #163). Ask for the one image decision, rewrite the
++			// request, and retry the SAME turn — before any hard-error fallback.
++			const imageInputRecovery = await this.#recovery.handleImageInputRecovery(msg);
++			if (imageInputRecovery) {
++				maintenanceRoute("image-input-recovery-retry");
++				await emitAgentEndNotification({ willContinue: true });
++				return;
++			}
++
+ 			let compactionResult = COMPACTION_CHECK_NONE;
+ 			let checkedCompaction = false;
+ 			if (activeGoal) {
+@@ -10652,6 +10673,18 @@ export class AgentSession implements SettingsScope {
+ 		if (hasToolCall) {
+ 			return false;
+ 		}
++		// omp-web#114: a prose answer or progress report is a legitimate way to
++		// end a plan-mode turn. Only an empty turn (no tool call, no text) is
++		// nudged; forcing a tool call after prose silenced the agent for 100+
++		// rounds and kept it from answering the user.
++		const hasText = assistantMessage.content.some(
++			content => content.type === "text" && content.text.trim().length > 0,
++		);
++		if (hasText) {
++			this.#planModeReminderCount = 0;
++			this.#planModeReminderAwaitingProgress = false;
++			return false;
++		}
+ 		if (this.#planModeReminderAwaitingProgress) {
+ 			return false;
+ 		}
+@@ -10672,6 +10705,7 @@ export class AgentSession implements SettingsScope {
+ 		this.#toolChoiceQueue.pushOnce("required", { label: "plan-mode-decision" });
+ 		const reminder = prompt.render(planModeToolDecisionReminderPrompt, {
+ 			askToolName: "ask",
++			writeToolName: "write",
+ 		});
+ 		const reminderMessage: Message = {
+ 			role: "developer",
+diff --git a/src/session/image-input-recovery.ts b/src/session/image-input-recovery.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7fdd978cc4
+--- /dev/null
++++ b/src/session/image-input-recovery.ts
+@@ -0,0 +1,292 @@
++/**
++ * Recovery for a request the active model refuses because it cannot read images.
++ *
++ * A text-only model in the `default` role answers `404 No endpoints found that
++ * support image input` (errorId/errorStatus 404). Retrying it and falling back
++ * are both wrong: the image stays in persisted history, so every later request
++ * — on this model or any chain hop — fails the same way, and one turn cascades
++ * through the whole chain (issue #163). The user instead makes one decision
++ * about the image — describe it with the vision model, drop it, or switch to a
++ * model that can read it — and the SAME turn is retried after that decision.
++ *
++ * This module decides what the retry sends. Applying the retry (the
++ * `auto_retry_start` frame, dropping the failed assistant turn, scheduling the
++ * continuation) belongs to the caller so it matches the existing same-model
++ * retry exactly, and `retry_fallback_applied` never describes this decision.
++ */
++import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
++import type { AssistantMessage, ImageContent, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
++import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
++import { logger } from "@oh-my-pi/pi-utils";
++import type { ModelRegistry } from "../config/model-registry";
++import {
++	expandRoleAlias,
++	getModelMatchPreferences,
++	resolveModelFromString,
++} from "../config/model-resolver";
++import type { Settings } from "../config/settings";
++import type { LocalProtocolOptions } from "../internal-urls";
++import { describeAttachedImagesForTextModel } from "../utils/image-vision-fallback";
++import { replaceLlmImagesWithText } from "./messages";
++import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
++
++/** The three ways to resolve an image the active model cannot read. */
++export type ImageInputRecoveryChoice = "describe" | "ignore" | "switch";
++
++/**
++ * Frozen dialog labels. Each option's LABEL is its choice value, so the label
++ * `select` returns is usable verbatim on every UI surface (including the web
++ * host, which forwards the label rather than the SDK option object).
++ */
++export const IMAGE_INPUT_RECOVERY_LABELS: Readonly<Record<ImageInputRecoveryChoice, string>> = {
++	describe: "Describe the image with the vision model and continue",
++	ignore: "Ignore the image (send no image) and continue",
++	switch: "Switch to a vision-capable model and continue",
++};
++
++/**
++ * The SDK's select-item shape, restated rather than imported: this module owns
++ * no UI surface of its own and callers adapt their context to this interface.
++ */
++export interface ImageInputRecoveryOption {
++	label: string;
++	description?: string;
++}
++
++/** The `select` surface this recovery needs; `undefined` means no UI can ask. */
++export interface ImageInputRecoveryUi {
++	select(title: string, options: ImageInputRecoveryOption[]): Promise<string | undefined>;
++}
++
++/** A live model switch, applied by the caller through the normal session path. */
++export interface ImageInputRecoverySwitch {
++	model: Model;
++}
++
++export interface ImageInputRecoveryHost {
++	messages(): readonly AgentMessage[];
++	settings: Settings;
++	modelRegistry: ModelRegistry;
++	localProtocolOptions(): LocalProtocolOptions;
++	/** Model selectors to walk for `switch`: the active model's fallback chains, head first. */
++	switchCandidates(activeModel: Model): string[];
++	/** Whether `model` carries phased thinking state that cannot move across a provider boundary. */
++	thinkingStateBoundToProvider(model: Model): boolean;
++	/** Session id the credential lookup is scoped to. */
++	sessionId(): string;
++}
++
++export interface ImageInputRecoveryRequest {
++	/** Where the turn failed. Never the model the decision moves TO. */
++	activeModel: Model | undefined;
++	/** The user's dialog surface, or `undefined` on a headless/TUI-less host. */
++	dialog?: ImageInputRecoveryUi;
++	/** Ask for one action directly instead of prompting (headless default, tests). */
++	decide?: ImageInputRecoveryChoice;
++	signal?: AbortSignal;
++}
++
++export type ImageInputRecoveryResult =
++	/** The decision landed; retry the same turn. */
++	| {
++			kind: "retry";
++			/** What the retry sends in place of the image. */
++			choice: ImageInputRecoveryChoice;
++			/** Hidden companion for the described image, queued behind the user turn. */
++			descriptionNotice?: AgentMessage;
++			/** Set when the recovery moved the turn onto a vision-capable model. */
++			switchTo?: ImageInputRecoverySwitch;
++	  }
++	/** Nothing readable left to fix: fall through to the normal error policy. */
++	| { kind: "none"; reason: "no-image-message" }
++	/** The dialog was dismissed: the turn ends with the original error, no model change. */
++	| { kind: "cancelled"; reason: "cancelled" };
++
++/** Usage note left in place of an image the user chose not to send. */
++const IMAGE_IGNORED_NOTE = "[image omitted: the active model does not support image input]";
++
++/**
++ * The observed shape: an OpenRouter-style 404 whose body names image input.
++ * Deliberately narrow — a 404 for a missing model or an unknown endpoint is a
++ * different fault and keeps following the hard-error path.
++ *
++ * `messages` (the active context) narrows it to a real image fault: the most
++ * recent user turn must still carry an image, because a turn whose image was
++ * already described or dropped cannot reproduce the 404 — a repeat there is a
++ * different fault and must not trigger the image dialog again.
++ */
++export function isImageUnsupportedError(
++	message: AssistantMessage,
++	messages: readonly AgentMessage[] = [],
++): boolean {
++	const status = message.errorStatus ?? message.errorId;
++	if (status !== 404) return false;
++	if (!/support image input|image input/i.test(message.errorMessage ?? "")) return false;
++	const latestUser = messages.findLast(candidate => candidate.role === "user");
++	if (!latestUser) return true;
++	return typeof latestUser.content !== "string" && latestUser.content.some(part => part.type === "image");
++}
++
++/**
++ * Replace every image block in `message` (in place) with the text the user or
++ * the vision model chose. `stripImagesFromMessage` cannot express this — it
++ * only deletes — and `replaceLlmImagesWithText` owns the consecutive-placeholder
++ * collapsing, so convert to its LLM shape, swap, and copy the content back.
++ */
++function replaceImageBlocks(message: UserMessage, text: string): void {
++	const content = message.content;
++	if (typeof content === "string" || !content.some(part => part.type === "image")) return;
++	const [scrubbed] = replaceLlmImagesWithText([message], text);
++	if (!scrubbed || typeof scrubbed.content === "string") return;
++	// The replacement array has the user-message block shape this message
++	// already holds; the library's `Message` union over-widens it.
++	message.content = scrubbed.content as UserMessage["content"];
++}
++
++/** The newest user message, when it still carries image blocks. */
++function findLatestImageUserMessage(messages: readonly AgentMessage[]): UserMessage | undefined {
++	const latest = messages.findLast(message => message.role === "user");
++	if (!latest) return undefined;
++	const content = latest.content;
++	return typeof content !== "string" && content.some(part => part.type === "image") ? latest : undefined;
++}
++
++/** The model the `switch` choice moves to: the vision role first, then every fallback-chain candidate. */
++async function resolveVisionSwitch(
++	host: ImageInputRecoveryHost,
++	activeModel: Model | undefined,
++): Promise<ImageInputRecoverySwitch | undefined> {
++	const available = host.modelRegistry.getAvailable();
++	if (available.length === 0 || !activeModel) return undefined;
++	const selectors = [host.settings.getModelRole("vision"), ...host.switchCandidates(activeModel)];
++	for (const selector of selectors) {
++		if (!selector?.trim()) continue;
++		const candidate = resolveModelFromString(
++			expandRoleAlias(selector, host.settings),
++			available,
++			getModelMatchPreferences(host.settings),
++		);
++		if (!candidate || !sendsImageInputOnWire(candidate)) continue;
++		if (candidate.provider === activeModel.provider && candidate.id === activeModel.id) continue;
++		// The failed turn's assistant message must stay byte-identical, which a
++		// same-provider model swap cannot guarantee for provider-bound thinking.
++		if (candidate.provider === activeModel.provider && host.thinkingStateBoundToProvider(activeModel)) continue;
++		if (!host.modelRegistry.hasConfiguredAuth(candidate)) continue;
++		if (!(await host.modelRegistry.getApiKey(candidate, host.sessionId()))) continue;
++		return { model: candidate };
++	}
++	return undefined;
++}
++
++/**
++ * Ask the dialog for one of the three actions, or take the headless default
++ * when there is no dialog. A dismissal (no answer) returns `undefined`, which
++ * the caller turns into `cancelled` — the turn ends, never retried.
++ */
++async function askImageInputChoice(
++	host: ImageInputRecoveryHost,
++	request: ImageInputRecoveryRequest,
++	switchTo: ImageInputRecoverySwitch | undefined,
++): Promise<ImageInputRecoveryChoice | undefined> {
++	const ui = request.dialog;
++	if (!ui) {
++		// Headless: deterministic, and never `switch` without a user decision.
++		return host.settings.getModelRole("vision") ? "describe" : "ignore";
++	}
++	const options: ImageInputRecoveryOption[] = [IMAGE_INPUT_RECOVERY_LABELS.describe, IMAGE_INPUT_RECOVERY_LABELS.ignore].map(
++		label => ({ label }),
++	);
++	if (switchTo) {
++		options.push({
++			label: IMAGE_INPUT_RECOVERY_LABELS.switch,
++			description: `${switchTo.model.provider}/${switchTo.model.id}`,
++		});
++	}
++	const activeName = request.activeModel
++		? `${request.activeModel.provider}/${request.activeModel.id}`
++		: "The active model";
++	const selected = await ui.select(`${activeName} cannot accept image input. Choose how to handle the image:`, options);
++	for (const choice of Object.keys(IMAGE_INPUT_RECOVERY_LABELS) as ImageInputRecoveryChoice[]) {
++		if (selected === IMAGE_INPUT_RECOVERY_LABELS[choice]) return choice;
++	}
++	return undefined;
++}
++
++/** Describe the images with the vision model and swap them for the description text. */
++async function describeImages(
++	host: ImageInputRecoveryHost,
++	request: ImageInputRecoveryRequest,
++	images: ImageContent[],
++): Promise<TextContent[] | undefined> {
++	const activeModel = request.activeModel ?? host.modelRegistry.getAvailable()[0];
++	if (!activeModel) return undefined;
++	try {
++		return await describeAttachedImagesForTextModel(
++			images,
++			{
++				activeModel,
++				modelRegistry: host.modelRegistry,
++				settings: host.settings,
++				localProtocolOptions: host.localProtocolOptions(),
++				activeModelString: `${activeModel.provider}/${activeModel.id}`,
++			},
++			request.signal,
++		);
++	} catch (error) {
++		logger.warn("image input recovery: vision description failed; dropping the image", {
++			error: error instanceof Error ? error.message : String(error),
++		});
++		return undefined;
++	}
++}
++
++/**
++ * Resolve the image a text-only model rejected. On `retry` the message history
++ * has already been rewritten; the caller only has to drop the failed assistant
++ * turn, announce and schedule the continuation (and apply `switchTo` first).
++ *
++ * The dialog is asked exactly once per failed turn: the caller lowers
++ * `dialog`/`decide` after this call, so a retry that fails for another reason
++ * never re-prompts. `decide` overrides the dialog (the headless default and
++ * the tests ask for one action directly).
++ */
++export async function resolveImageInputRecovery(
++	host: ImageInputRecoveryHost,
++	request: ImageInputRecoveryRequest,
++): Promise<ImageInputRecoveryResult> {
++	const imageMessage = findLatestImageUserMessage(host.messages());
++	if (!imageMessage || typeof imageMessage.content === "string") return { kind: "none", reason: "no-image-message" };
++	const images = imageMessage.content.filter((part): part is ImageContent => part.type === "image");
++	if (images.length === 0) return { kind: "none", reason: "no-image-message" };
++
++	const switchTo = await resolveVisionSwitch(host, request.activeModel);
++	let choice = request.decide;
++	if (choice === "switch" && !switchTo) choice = "ignore";
++	choice ??= await askImageInputChoice(host, request, switchTo);
++	if (!choice) return { kind: "cancelled", reason: "cancelled" };
++
++	if (switchTo && choice === "switch") return { kind: "retry", choice, switchTo };
++	if (choice === "ignore" || choice === "switch") {
++		replaceImageBlocks(imageMessage, IMAGE_IGNORED_NOTE);
++		return { kind: "retry", choice: "ignore" };
++	}
++
++	const blocks = await describeImages(host, request, images);
++	if (!blocks || blocks.length === 0) {
++		replaceImageBlocks(imageMessage, IMAGE_IGNORED_NOTE);
++		return { kind: "retry", choice: "ignore" };
++	}
++	replaceImageBlocks(imageMessage, blocks.map(block => block.text).join("\n\n"));
++	return {
++		kind: "retry",
++		choice,
++		descriptionNotice: {
++			role: "custom",
++			customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
++			content: blocks,
++			display: false,
++			attribution: "user",
++			timestamp: Date.now(),
++		},
++	};
++}
 diff --git a/src/session/retry-fallback-chains.ts b/src/session/retry-fallback-chains.ts
-index 028551c..0ed25d6 100644
+index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9a1bbf166 100644
 --- a/src/session/retry-fallback-chains.ts
 +++ b/src/session/retry-fallback-chains.ts
 @@ -1,5 +1,6 @@
@@ -174,10 +674,32 @@ index 028551c..0ed25d6 100644
  function getRetryFallbackPrimarySelector(
  	context: RetryFallbackResolutionContext,
 diff --git a/src/session/turn-recovery.ts b/src/session/turn-recovery.ts
-index a95fab3..27a6849 100644
+index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..1242759329aa96d688833ace4ca1c8c606e60672 100644
 --- a/src/session/turn-recovery.ts
 +++ b/src/session/turn-recovery.ts
-@@ -67,6 +67,7 @@ import {
+@@ -44,6 +44,8 @@ import {
+ 	resolveThinkingLevelForModel,
+ } from "@oh-my-pi/pi-tui/thinking";
+ import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
++import type { ExtensionUISelectItem } from "../extensibility/extensions";
++import type { LocalProtocolOptions } from "../internal-urls";
+ import type { AgentSessionEvent } from "./agent-session-events";
+ import type { ResetRecoveryResult } from "./codex-auto-reset";
+ import type {
+@@ -52,6 +54,12 @@ import type {
+ 	UsageFallbackConfirmer,
+ } from "./agent-session-types";
+ import { assistantTurnProducedOutput, isEmptyAssistantStop, isEmptyErrorTurn } from "./messages";
++import {
++	type ImageInputRecoveryChoice,
++	type ImageInputRecoveryResult,
++	isImageUnsupportedError,
++	resolveImageInputRecovery,
++} from "./image-input-recovery";
+ import {
+ 	type ActiveRetryFallbackState,
+ 	calculateRetryBackoffDelayMs,
+@@ -67,6 +75,7 @@ import {
  	type RetryFallbackSelector,
  	resolveRetryFallbackChainKey,
  	retryFallbackAdmits,
@@ -185,10 +707,268 @@ index a95fab3..27a6849 100644
  	type ServingModel,
  	validateRetryFallbackChains,
  } from "./retry-fallback-chains";
-@@ -2731,6 +2732,14 @@ export class TurnRecovery {
+@@ -287,6 +296,16 @@ export interface TurnRecoveryHost {
+ 	): Promise<RecoveryCompactionResult>;
+ 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
+ 	withBashBranchTransition<T>(operation: () => T): T;
++	/**
++	 * The session's `local://` roots, needed to save an image the `describe`
++	 * choice sends to the vision model.
++	 */
++	localProtocolOptions(): LocalProtocolOptions;
++	/**
++	 * The user-facing `select` dialog, or `undefined` on a headless/TUI-less
++	 * session. The image-input recovery asks its one question through this.
++	 */
++	imageInputDialog?(): { select(title: string, options: ExtensionUISelectItem[]): Promise<string | undefined> } | undefined;
+ }
+ 
+ /** Construction-time retry state restored from model selection. */
+@@ -362,6 +381,13 @@ export class TurnRecovery {
+ 	#malformedFunctionCallRetryCount = 0;
+ 	#streamStallContinueCount = 0;
+ 	#acceptTerminalEmptyStopForPrompt = false;
++	/**
++	 * The image a text-only model rejected has been resolved (described, dropped
++	 * or switched over). A repeated 404 after that is not the same fault — the
++	 * image is no longer in the request — so the turn stops asking and falls
++	 * through to the hard-error path instead of looping on the dialog.
++	 */
++	#imageInputRecoveryHandled = false;
+ 	// Three fields sit near the word "serve" and are deliberately distinct:
+ 	// `#activeRetryFallback.served` gates the one-shot `retry_fallback_succeeded`
+ 	// event for the current arm, `#fallbackRouted` says how the CURRENT model was
+@@ -830,6 +856,8 @@ export class TurnRecovery {
+ 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
+ 	resolveRetry(): void {
+ 		this.#refusalWalkTried.clear();
++		// Every end of a retry saga ends the turn's image decision window too.
++		this.#imageInputRecoveryHandled = false;
+ 		if (this.#retryResolve) {
+ 			this.#retryResolve();
+ 			this.#retryResolve = undefined;
+@@ -837,6 +865,149 @@ export class TurnRecovery {
+ 		}
+ 	}
+ 
++	/**
++	 * The turn failed because the active model cannot read an attached image
++	 * (`404 No endpoints found that support image input`). Falling back is
++	 * wrong here: the image stays in the request, so every chain hop reproduces
++	 * the same 404 and the turn wastes a whole chain (issue #163) — the fault is
++	 * the image, not the model. The user picks one of three ways out (describe
++	 * it with the vision model, drop it, or switch to a model that reads
++	 * images), the request is rewritten in place, and the SAME turn is retried.
++	 *
++	 * @returns true when a retry was scheduled (including after the `switch`,
++	 * which moved the model first); false when the turn ends — a dismissed
++	 * dialog, no image-bearing user turn left, or a fault that is not about
++	 * images, all of which leave the model exactly where it was.
++	 */
++	async handleImageInputRecovery(message: AssistantMessage): Promise<boolean> {
++		if (this.#imageInputRecoveryHandled) return false;
++		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
++		if (message.stopReason !== "error") return false;
++		if (!isImageUnsupportedError(message, this.#host.agent.state.messages)) return false;
++		if (this.#isUsagePreflightBlocked(message)) return false;
++		const retrySettings = cfgRetry.get(this.#host.settings);
++		// The choice is a recovery, not a retry loop; it runs even with retries
++		// disabled, exactly like the Fireworks Fast degrade.
++		if (!retrySettings.enabled && !retrySettings.modelFallback) return false;
++
++		const generation = this.#host.promptGeneration();
++		const activeModel = this.#host.model();
++		const signal: AbortSignal | undefined = this.#host.unexpectedStopAbortSignal?.();
++		const outcome: ImageInputRecoveryResult = await resolveImageInputRecovery(
++			{
++				messages: () => this.#host.agent.state.messages,
++				settings: this.#host.settings,
++				modelRegistry: this.#host.modelRegistry,
++				localProtocolOptions: () => this.#host.localProtocolOptions(),
++				switchCandidates: model => this.#imageSwitchCandidates(model),
++				thinkingStateBoundToProvider: model => this.#hasProviderBoundThinking(message, model),
++				sessionId: () => this.#host.sessionId(),
++			},
++			{ activeModel, dialog: this.#host.imageInputDialog?.(), signal },
++		);
++		if (outcome.kind !== "retry") return false;
++		this.#imageInputRecoveryHandled = true;
++
++		if (outcome.switchTo) {
++			const switched = await this.#applyImageRecoverySwitch(outcome.switchTo.model, activeModel);
++			if (!switched) return false;
++		}
++		// The vision round-trip's own assistant turn and tool results can make the
++		// failed turn non-terminal, so drop it by identity, and queue the
++		// description companion behind the user turn the retry replays.
++		const recoverable = this.#host.agent.state.messages.filter(candidate => candidate !== message);
++		if (outcome.descriptionNotice) recoverable.push(outcome.descriptionNotice);
++		this.#host.agent.replaceMessages(recoverable);
++
++		// Same shape as the same-model retry: a real attempt with zero backoff
++		// (there is nothing transient to wait out) and a saga the continuation
++		// closes on settle.
++		const attempt = this.#retryAttempt + 1;
++		const maxAttempts = Math.max(retrySettings.maxRetries, attempt);
++		if (!this.#retryPromise) {
++			const { promise, resolve } = Promise.withResolvers<void>();
++			this.#retryPromise = promise;
++			this.#retryResolve = resolve;
++		}
++		this.#retryAttempt = attempt;
++		const errorMessage = message.errorMessage || "Unknown error";
++		await this.#host.emitSessionEvent({
++			type: "auto_retry_start",
++			attempt,
++			maxAttempts,
++			delayMs: 0,
++			errorMessage,
++			errorId: message.errorId,
++		});
++		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
++			return this.#endCancelledRetry();
++		}
++
++		this.#host.scheduleAgentContinue({
++			source: "image-input-recovery",
++			delayMs: 1,
++			generation,
++			shouldContinue: () => this.#retryAttempt > 0,
++			onError: error =>
++				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
++					logger.error("Closing a retry saga after a failed image-input continuation threw", {
++						error: failure instanceof Error ? failure.message : String(failure),
++					}),
++				),
++		});
++		return true;
++	}
++
++	/** Model selectors the `switch` choice may move to: the active model's fallback chains, head first. */
++	#imageSwitchCandidates(activeModel: Model): string[] {
++		const currentSelector = formatRetryFallbackSelector(activeModel, this.#host.thinkingLevel());
++		const selectors: string[] = [];
++		for (const role of this.retryFallbackChainKeys(currentSelector)) {
++			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, activeModel)) {
++				selectors.push(candidate.raw);
++			}
++		}
++		return selectors;
++	}
++
++	/**
++	 * The failed turn's latest assistant message is replayed byte-identical, so
++	 * a swap inside one provider is unsafe when that turn carries signed
++	 * thinking: only a cross-provider candidate can demote it.
++	 */
++	#hasProviderBoundThinking(message: AssistantMessage, activeModel: Model): boolean {
++		const latest = this.#host.agent.state.messages.findLast(
++			(candidate): candidate is AssistantMessage =>
++				candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message),
++		);
++		if (!latest || latest.api !== "anthropic-messages" || latest.provider !== activeModel.provider) return false;
++		return latest.content.some(
++			block => (block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) || block.type === "redactedThinking",
++		);
++	}
++
++	/**
++	 * Move the turn onto a vision-capable model for the `switch` choice. This is
++	 * NEVER retry-fallback routing: no `retry_fallback_applied` frame, and the
++	 * chain's own record is left untouched so a later restore cannot undo a
++	 * user decision the same way it undoes an automatic hop.
++	 */
++	async #applyImageRecoverySwitch(target: Model, previousModel: Model | undefined): Promise<boolean> {
++		const apiKey = await this.#host.modelRegistry.getApiKey(target, this.#host.sessionId());
++		if (!apiKey) return false;
++		const previousEditMode = this.#host.resolveActiveEditMode();
++		await this.#host.setModelWithProviderSessionReset(target);
++		if (this.#host.model() !== target) return false;
++		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(target), EPHEMERAL_MODEL_CHANGE_ROLE, true);
++		this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(target));
++		await this.#host.syncAfterModelChange(previousEditMode);
++		logger.debug("image input recovery switched model", {
++			from: previousModel ? `${previousModel.provider}/${previousModel.id}` : undefined,
++			to: `${target.provider}/${target.id}`,
++		});
++		return true;
++	}
++
+ 	/**
+ 	 * Ends a retry saga: records its outcome in the session (the terminal empty
+ 	 * error turn, the annotations on the attempts it retried), publishes
+@@ -2325,6 +2496,13 @@ export class TurnRecovery {
+ 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
+ 		if (message.stopReason !== "error") return false;
+ 		if (this.#isUsagePreflightBlocked(message)) return false;
++		// The image fault is not the model's: the image stays in the request, so
++		// every chain hop reproduces the 404. The turn gets the three-way image
++		// choice instead (issue #163), and only once — a resolved image that still
++		// fails is a different problem and may fall back as usual.
++		if (!this.#imageInputRecoveryHandled && isImageUnsupportedError(message, this.#host.agent.state.messages)) {
++			return false;
++		}
+ 		const model = this.#host.model();
+ 		if (!model) return false;
+ 		const immutableAnthropicThinkingError =
+@@ -2731,64 +2909,73 @@ export class TurnRecovery {
  			/\bGoUsageLimitError\b/.test(errorMessage) &&
  			(!this.#hasReplayUnsafeOutput(message) || this.#unexecutedToolCallsReplaySafe(message));
  
+-		if (!staleOpenAIResponsesReplayError && !switchedCredential && currentSelector) {
+-			// The retry budget bounds same-model retries against a failing provider. A
+-			// classifier refusal is not that: retrying the same model reproduces it, and
+-			// the next model in the chain is one request away and often answers. Stopping
+-			// the walk at the budget ends the turn with models left untried.
+-			//
+-			// The budget was also what terminated the walk: `retryFallbackChainKeys`
+-			// consults the current model's own chain as well as the pinned one, so chains
+-			// that name each other alternate rather than loop in place, and every hop used
+-			// to spend an attempt. The walk is bounded here instead — a refusal visits any
+-			// one model at most once per turn, so A -> B -> A terminates whatever the
+-			// chains say.
+-			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
+-			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
+-			if (
+-				allowModelFallback &&
+-				retrySettings.modelFallback &&
+-				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
+-				!thinkingLoop &&
+-				!sameModelSteerReplay &&
+-				!waitForSiblingCredential &&
+-				!refusalWalkRepeats &&
+-				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
+-			) {
+-				if (classifierRefusal) {
+-					this.#refusalWalkTried.add(refusalWalkKey);
+-				} else {
+-					// A usage-limit wait already knows when this provider can serve
+-					// the session again (report reset, merged credential block,
+-					// sibling unblock); cooling down for less sends the revert back
+-					// to a still-exhausted primary. A switched credential means a
+-					// sibling is free now, and that wait covers only the spent one.
+-					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
+-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+-				}
+-				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
+-					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+-					pinFallback: classifierRefusal,
+-					refusalWalk: classifierRefusal,
+-					preserveFailedTurn,
+-					wrapAround: longUsageLimitFallback,
+-				});
+-			}
+-			// Auto fallback from a Fireworks Fast variant to its base model. Independent
+-			// of the role-fallback setting: it's intrinsic to the Fast contract (speed
+-			// best-effort, degrade to Standard on failure) and triggers on hard router
+-			// errors the generic retry classifier would otherwise reject.
+-			if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
+-				switchedModel = await this.#tryFireworksFastFallback(currentSelector);
+-			}
+-			if (switchedModel) {
+-				delayMs = 0;
+-			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
+-				delayMs = parsedRetryAfterMs;
 +	// A capability overload is a transient provider fault, not a model problem:
 +	// retrying the SAME model is one request away, while a fallback swap burns a
 +	// chain hop and its cold cache (issue #163). The gate lifts once the retry
@@ -197,50 +977,69 @@ index a95fab3..27a6849 100644
 +	const sameModelFirst =
 +		!retryBudgetExhausted && retrySameModelFirst(id, AIError.is(id, AIError.Flag.UsageLimit), classifierRefusal, accountPolicyDenial);
 +
- 	if (!staleOpenAIResponsesReplayError && !switchedCredential && currentSelector) {
- 		// The retry budget bounds same-model retries against a failing provider. A
- 		// classifier refusal is not that: retrying the same model reproduces it, and
-@@ -2753,7 +2762,8 @@ export class TurnRecovery {
- 			!sameModelSteerReplay &&
- 			!waitForSiblingCredential &&
- 			!refusalWalkRepeats &&
--			!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
++	if (!staleOpenAIResponsesReplayError && !switchedCredential && currentSelector) {
++		// The retry budget bounds same-model retries against a failing provider. A
++		// classifier refusal is not that: retrying the same model reproduces it, and
++		// the next model in the chain is one request away and often answers. Stopping
++		// the walk at the budget ends the turn with models left untried.
++		//
++		// The budget was also what terminated the walk: `retryFallbackChainKeys`
++		// consults the current model's own chain as well as the pinned one, so chains
++		// that name each other alternate rather than loop in place, and every hop used
++		// to spend an attempt. The walk is bounded here instead — a refusal visits any
++		// one model at most once per turn, so A -> B -> A terminates whatever the
++		// chains say.
++		const refusalWalkKey = this.#refusalWalkKey(currentSelector);
++		const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
++		if (
++			allowModelFallback &&
++			retrySettings.modelFallback &&
++			retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
++			!thinkingLoop &&
++			!sameModelSteerReplay &&
++			!waitForSiblingCredential &&
++			!refusalWalkRepeats &&
 +			!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted) &&
 +			!sameModelFirst
- 		) {
- 			if (classifierRefusal) {
- 				this.#refusalWalkTried.add(refusalWalkKey);
-diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
-index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..46924f28f4e681e00bb9ec65547a200f8443570e 100644
---- a/src/session/agent-session.ts
-+++ b/src/session/agent-session.ts
-@@ -10652,6 +10652,18 @@ export class AgentSession implements SettingsScope {
- 		if (hasToolCall) {
- 			return false;
- 		}
-+		// omp-web#114: a prose answer or progress report is a legitimate way to
-+		// end a plan-mode turn. Only an empty turn (no tool call, no text) is
-+		// nudged; forcing a tool call after prose silenced the agent for 100+
-+		// rounds and kept it from answering the user.
-+		const hasText = assistantMessage.content.some(
-+			content => content.type === "text" && content.text.trim().length > 0,
-+		);
-+		if (hasText) {
-+			this.#planModeReminderCount = 0;
-+			this.#planModeReminderAwaitingProgress = false;
-+			return false;
++		) {
++			if (classifierRefusal) {
++				this.#refusalWalkTried.add(refusalWalkKey);
++			} else {
++				// A usage-limit wait already knows when this provider can serve
++				// the session again (report reset, merged credential block,
++				// sibling unblock); cooling down for less sends the revert back
++				// to a still-exhausted primary. A switched credential means a
++				// sibling is free now, and that wait covers only the spent one.
++				const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
++				this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+ 			}
++			switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
++				excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
++				pinFallback: classifierRefusal,
++				refusalWalk: classifierRefusal,
++				preserveFailedTurn,
++				wrapAround: longUsageLimitFallback,
++			});
 +		}
- 		if (this.#planModeReminderAwaitingProgress) {
- 			return false;
++		// Auto fallback from a Fireworks Fast variant to its base model. Independent
++		// of the role-fallback setting: it's intrinsic to the Fast contract (speed
++		// best-effort, degrade to Standard on failure) and triggers on hard router
++		// errors the generic retry classifier would otherwise reject.
++		if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
++			switchedModel = await this.#tryFireworksFastFallback(currentSelector);
  		}
-@@ -10672,6 +10684,7 @@ export class AgentSession implements SettingsScope {
- 		this.#toolChoiceQueue.pushOnce("required", { label: "plan-mode-decision" });
- 		const reminder = prompt.render(planModeToolDecisionReminderPrompt, {
- 			askToolName: "ask",
-+			writeToolName: "write",
- 		});
- 		const reminderMessage: Message = {
- 			role: "developer",
++		if (switchedModel) {
++			delayMs = 0;
++		} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
++			delayMs = parsedRetryAfterMs;
++		}
++	}
+ 
+-		if (retryBudgetExhausted) {
++	if (retryBudgetExhausted) {
+ 			if (!switchedModel && !switchedCredential) {
+ 				const attempt = this.#retryAttempt - 1;
+ 				message.errorMessage = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${errorMessage}`;
 diff --git a/src/tools/ask.ts b/src/tools/ask.ts
 index 05fac6ec8e078e6c0c40efd7a95544e4773adec7..03649a057557c6998fe448a4335f0dcf84294369 100644
 --- a/src/tools/ask.ts
