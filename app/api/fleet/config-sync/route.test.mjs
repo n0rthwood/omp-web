@@ -348,3 +348,63 @@ test("a target answering a malformed diff or unknown findings yields none instea
   assert.equal(result.applied, undefined, "an unusable diff is dropped, not forwarded");
   assert.deepEqual(result.issues, [{ kind: "missing_key", provider: "joyai", envVar: "JOYAI_API_KEY" }]);
 });
+
+test("a target that predates agentModelOverrides is unsupported, not already in sync (issue #164)", async (t) => {
+  const dir = freshStores(t);
+  await seedUsers();
+  const agentDir = join(dir, "agent");
+  writeFileSync(join(agentDir, "models.yml"), "providers: {}\n");
+  writeFileSync(join(agentDir, "config.yml"), "modelRoles: {}\n");
+  // A pre-#164 target: a complete diff, but without the overrides field.
+  const old = await startTarget(t, {
+    replyWith: {
+      changed: false,
+      applied: {
+        providers: { added: [], updated: [], removed: [], unchanged: [] },
+        roles: { added: [], updated: [], removed: [], unchanged: ["default"] },
+        fallbackChains: { added: [], updated: [], removed: [], unchanged: [] },
+        enabledModels: { added: [], removed: [], unchanged: [] },
+      },
+      issues: [],
+      warnings: [],
+      backupPaths: [],
+    },
+  });
+  const { createMachine } = await jiti.import("@/lib/machines/machine-store.ts");
+  const machine = createMachine({ name: "Old Box", baseUrl: old.url, authMode: "none" });
+  const { POST } = await jiti.import("./route.ts");
+
+  const roles = await POST(request({ targets: [machine.id], sections: ["roles"] }, { cookie: await loginAs("root") }));
+  const { results: [roleResult] } = await roles.json();
+  assert.equal(roleResult.status, "unsupported");
+  assert.equal(roleResult.changed, false);
+  assert.match(roleResult.detail, /does not support agent model overrides/);
+
+  // The same target is fine for a section that does not carry overrides.
+  const providers = await POST(request({ targets: [machine.id], sections: ["providers"] }, { cookie: await loginAs("root") }));
+  const { results: [providerResult] } = await providers.json();
+  assert.equal(providerResult.status, "in_sync");
+});
+
+test("a current target reports the overrides diff back to the wizard", async (t) => {
+  const dir = freshStores(t);
+  await seedUsers();
+  const agentDir = join(dir, "agent");
+  writeFileSync(join(agentDir, "models.yml"), "providers: {}\n");
+  writeFileSync(join(agentDir, "config.yml"), "modelRoles: {}\ntask:\n  agentModelOverrides:\n    task: joyai/deepseek-chat\n");
+  const target = await startTarget(t);
+  const { createMachine } = await jiti.import("@/lib/machines/machine-store.ts");
+  const machine = createMachine({ name: "New Box", baseUrl: target.url, authMode: "none" });
+  const { POST } = await jiti.import("./route.ts");
+
+  const response = await POST(request({
+    targets: [machine.id],
+    sections: ["roles"],
+    dryRun: true,
+  }, { cookie: await loginAs("root") }));
+  const { results: [result] } = await response.json();
+  assert.equal(result.status, "skipped");
+  assert.deepEqual(result.applied.agentModelOverrides.added, ["task"]);
+  assert.deepEqual(result.applied.agentModelOverrides.updated, []);
+  assert.deepEqual(result.applied.agentModelOverrides.removed, []);
+});

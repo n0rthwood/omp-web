@@ -173,6 +173,39 @@ export interface RoleFallbackChain {
   inherited: boolean;
 }
 
+/**
+ * A subagent model override as stored in omp's `task.agentModelOverrides`
+ * record: one agent name mapped to a single selector or an ordered list of
+ * fallback selectors. Aliases (`@task`, `@slow`, …) and thinking suffixes are
+ * kept verbatim; only the effective projection expands them.
+ */
+export type AgentModelOverrideValue = string | string[];
+
+/**
+ * One configured `task.agentModelOverrides` entry, projected for the browser.
+ *
+ * `configured` is exactly what is persisted (scalar or ordered array, aliases
+ * intact). `effectivePatterns` is that value with role aliases expanded and
+ * unknown entries preserved, and `effective` is the first pattern that resolves
+ * to an available model. `shadows` names the lower-precedence configuration
+ * (the agent's own model definition, else the `default` role) that the
+ * override takes precedence over.
+ */
+export interface AgentModelOverrideAssignment {
+  /** Agent name the override applies to, e.g. `reviewer`. */
+  agent: string;
+  /** Raw persisted value: a single selector or an ordered array of selectors. */
+  configured: AgentModelOverrideValue;
+  /** Configured value with role aliases expanded; unknown entries kept as-is. */
+  effectivePatterns: string[];
+  /** First effective pattern that resolves to an available model. */
+  effective?: ModelRoleModelRef;
+  /** Resolver complaint for an unresolved value. */
+  warning?: string;
+  /** Human description of the lower-precedence config this override shadows. */
+  shadows: string;
+}
+
 export interface OmpWebReleaseInfo {
   version: string;
   tagName: string;

@@ -3,7 +3,8 @@
  *
  * The sync unit is the *declaration* layer only:
  *   - `models.yml` → `providers` blocks (custom/override providers)
- *   - `config.yml` → `modelRoles`, `enabledModels`, `retry.fallbackChains`
+ *   - `config.yml` → `modelRoles`, `enabledModels`, `retry.fallbackChains`,
+ *     `task.agentModelOverrides`
  *
  * Credentials never leave the machine: this module never reads a credential
  * value and never opens `agent.db`. Export withholds a no-key provider only
@@ -45,6 +46,8 @@ export interface SyncExportPayload {
   roles: Record<string, string>;
   enabledModels: string[];
   fallbackChains: Record<string, string[]>;
+  /** `config.yml` · `task.agentModelOverrides` — agent name → selector(s). */
+  agentModelOverrides: Record<string, AgentOverrideValue>;
   /** OAuth subscription providers whose blocks were withheld. */
   excludedOAuthProviders: string[];
 }
@@ -65,16 +68,23 @@ export type SyncIssue =
   | { kind: "missing_key"; provider: string; envVar: string }
   | { kind: "not_logged_in"; provider: string };
 
+/** One `task.agentModelOverrides` value: a single selector or a fallback list. */
+export type AgentOverrideValue = string | string[];
+
+/** The content diff of one apply, as the apply route reports it. */
+export interface SyncAppliedDiff {
+  providers: SyncDiff;
+  roles: SyncDiff;
+  enabledModels: { added: string[]; removed: string[]; unchanged: string[] };
+  fallbackChains: SyncDiff;
+  agentModelOverrides: SyncDiff;
+}
+
 export interface SyncApplyResult {
   dryRun: boolean;
   schemaVersion: number;
   changed: boolean;
-  applied: {
-    providers: SyncDiff;
-    roles: SyncDiff;
-    enabledModels: { added: string[]; removed: string[]; unchanged: string[] };
-    fallbackChains: SyncDiff;
-  };
+  applied: SyncAppliedDiff;
   issues: SyncIssue[];
   warnings: string[];
   backupPaths: string[];
@@ -176,6 +186,39 @@ function chainRecord(value: unknown, field: string): Record<string, string[]> {
   return out;
 }
 
+/**
+ * `task.agentModelOverrides` as declared: agent name → selector or selector
+ * list. Malformed entries are dropped rather than failing the export — a
+ * hand-edited config must not block a fleet sync.
+ */
+function readOverrides(value: unknown): Record<string, AgentOverrideValue> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, AgentOverrideValue> = {};
+  for (const [agent, entry] of Object.entries(value)) {
+    if (typeof entry === "string" && entry.length > 0) out[agent] = entry;
+    else if (Array.isArray(entry) && entry.length > 0 && entry.every((item) => typeof item === "string")) {
+      out[agent] = entry as string[];
+    }
+  }
+  return out;
+}
+
+/** Strict request-side reader: every malformed entry is a 400, never a silent drop. */
+function overrideRecord(value: unknown, field: string): Record<string, AgentOverrideValue> {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new SyncValidationError(`${field} must be an object`);
+  }
+  for (const [agent, entry] of Object.entries(value)) {
+    const valid = (typeof entry === "string" && entry.length > 0)
+      || (Array.isArray(entry) && entry.length > 0 && entry.every((item) => typeof item === "string"));
+    if (!valid) {
+      throw new SyncValidationError(`${field}.${agent} must be a non-empty string or an array of strings`);
+    }
+  }
+  return readOverrides(value);
+}
+
 /** `~/.omp/agent/.env` key names — the fleet keeps plain keys there. */
 export function readEnvKeyNames(agentDir: string): string[] {
   const names = new Set(Object.keys(process.env));
@@ -258,6 +301,13 @@ export function exportDeclarationLayer(deps: SyncDeps): SyncExportPayload {
     }
   }
 
+  const task = config.task;
+  const agentModelOverrides = readOverrides(
+    task !== null && typeof task === "object" && !Array.isArray(task)
+      ? (task as Record<string, unknown>).agentModelOverrides
+      : undefined,
+  );
+
   return {
     schemaVersion: SYNC_SCHEMA_VERSION,
     exportedAt: new Date().toISOString(),
@@ -266,6 +316,7 @@ export function exportDeclarationLayer(deps: SyncDeps): SyncExportPayload {
     roles,
     enabledModels,
     fallbackChains,
+    agentModelOverrides,
     excludedOAuthProviders: excludedOAuthProviders.sort(),
   };
 }
@@ -331,6 +382,7 @@ export function parseSyncRequest(input: SyncApplyRequest): ParsedSyncRequest {
       roles: stringRecord(body.roles, "payload.roles"),
       enabledModels: stringArray(body.enabledModels, "payload.enabledModels"),
       fallbackChains: chainRecord(body.fallbackChains, "payload.fallbackChains"),
+      agentModelOverrides: overrideRecord(body.agentModelOverrides, "payload.agentModelOverrides"),
       excludedOAuthProviders: Array.isArray(body.excludedOAuthProviders)
         ? body.excludedOAuthProviders.filter((entry): entry is string => typeof entry === "string")
         : [],
@@ -373,6 +425,9 @@ function collectIssues(sections: readonly SyncSection[], payload: SyncExportPayl
     for (const selector of Object.values(payload.roles)) referenced.add(selector.split("/")[0]);
     for (const chain of Object.values(payload.fallbackChains)) {
       for (const selector of chain) referenced.add(selector.split("/")[0]);
+    }
+    for (const value of Object.values(payload.agentModelOverrides)) {
+      for (const selector of Array.isArray(value) ? value : [value]) referenced.add(selector.split("/")[0]);
     }
   }
   if (sections.includes("enabledModels")) {
@@ -433,6 +488,11 @@ export function applyDeclarationLayer(request: ParsedSyncRequest, deps: SyncDeps
       if (Array.isArray(chain)) currentChains[key] = chain.filter((entry): entry is string => typeof entry === "string");
     }
   }
+  const currentOverrides = readOverrides(
+    config.task !== null && typeof config.task === "object" && !Array.isArray(config.task)
+      ? (config.task as Record<string, unknown>).agentModelOverrides
+      : undefined,
+  );
 
   const sections = request.sections;
   const wantProviders = sections.includes("providers");
@@ -454,6 +514,7 @@ export function applyDeclarationLayer(request: ParsedSyncRequest, deps: SyncDeps
   const nextRoles = wantRoles ? request.payload.roles : currentRoles;
   const nextEnabled = wantEnabled ? request.payload.enabledModels : currentEnabled;
   const nextChains = wantRoles ? request.payload.fallbackChains : currentChains;
+  const nextOverrides = wantRoles ? request.payload.agentModelOverrides : currentOverrides;
 
   const applied: SyncApplyResult["applied"] = {
     providers: wantProviders
@@ -472,11 +533,16 @@ export function applyDeclarationLayer(request: ParsedSyncRequest, deps: SyncDeps
     fallbackChains: wantRoles
       ? diffRecord(currentChains, nextChains)
       : { added: [], updated: [], removed: [], unchanged: Object.keys(currentChains) },
+    agentModelOverrides: wantRoles
+      ? diffRecord(currentOverrides, nextOverrides)
+      : { added: [], updated: [], removed: [], unchanged: Object.keys(currentOverrides) },
   };
 
   const providerChanges = applied.providers.added.length + applied.providers.updated.length + applied.providers.removed.length;
   const roleChanges = applied.roles.added.length + applied.roles.updated.length + applied.roles.removed.length
-    + applied.fallbackChains.added.length + applied.fallbackChains.updated.length + applied.fallbackChains.removed.length;
+    + applied.fallbackChains.added.length + applied.fallbackChains.updated.length + applied.fallbackChains.removed.length
+    + applied.agentModelOverrides.added.length + applied.agentModelOverrides.updated.length
+    + applied.agentModelOverrides.removed.length;
   const allowListChanges = applied.enabledModels.added.length + applied.enabledModels.removed.length;
   // Every requested section counts: a run whose first section is already in
   // sync must still write the section that did change.
@@ -520,6 +586,10 @@ export function applyDeclarationLayer(request: ParsedSyncRequest, deps: SyncDeps
           : {}),
         fallbackChains: nextChains,
       };
+      const currentTask = config.task !== null && typeof config.task === "object" && !Array.isArray(config.task)
+        ? config.task as Record<string, unknown>
+        : {};
+      nextConfig.task = { ...currentTask, agentModelOverrides: nextOverrides };
     }
     if (wantEnabled) nextConfig.enabledModels = nextEnabled;
     mkdirSync(dirname(configPath), { recursive: true });

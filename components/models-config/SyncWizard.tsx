@@ -32,7 +32,7 @@ export interface SyncWizardProps {
 interface TargetResult {
   machineId: string;
   machineName: string;
-  status: "applied" | "skipped" | "in_sync" | "failed";
+  status: "applied" | "skipped" | "in_sync" | "failed" | "unsupported";
   detail: string;
   changed?: boolean;
   warnings?: string[];
@@ -68,6 +68,7 @@ const STATUS_KEYS: Record<TargetResult["status"], string> = {
   skipped: "sync.status.skipped",
   in_sync: "sync.status.inSync",
   failed: "sync.status.failed",
+  unsupported: "sync.status.unsupported",
 };
 
 type Translate = (key: string, params?: TranslationParams) => string;
@@ -132,6 +133,7 @@ function PreflightStatus({ result, checking, expanded }: { result?: TargetResult
   const { t } = useI18n();
   if (!result) return checking ? <span style={{ color: TONE_COLOR.dim }}>{t("sync.checking")}</span> : null;
   if (result.status === "failed") return <span style={{ color: TONE_COLOR.bad }}>✕ {result.detail}</span>;
+  if (result.status === "unsupported") return <span style={{ color: TONE_COLOR.warn }}>⚠ {result.detail}</span>;
   if (hasIssues(result)) {
     return (
       <div style={{ color: TONE_COLOR.warn }}>
@@ -207,6 +209,7 @@ function diffRows(applied: SyncApplyResult["applied"], sections: readonly SyncSe
   if (sections.includes("roles")) {
     rows.push(row("config.yml · modelRoles", applied.roles));
     rows.push(row("config.yml · retry.fallbackChains", applied.fallbackChains));
+    rows.push(row("config.yml · task.agentModelOverrides", applied.agentModelOverrides));
   }
   if (sections.includes("enabledModels")) rows.push(row("config.yml · enabledModels", applied.enabledModels));
   return rows;
@@ -244,9 +247,9 @@ export function SyncDiffSummary({ machines, targets, sections, preflight, pushRe
               <span style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text)" }}>{machine?.name ?? machineId}</span>
               <span style={{ ...MONO, color: "var(--text-dim)", fontSize: 11 }}>{machineId}</span>
               <span style={{ flex: 1 }} />
-              <span data-testid="sync-diff-status" style={{ ...MONO, color: pushed ? (pushed.status === "failed" ? TONE_COLOR.bad : pushed.status === "skipped" ? TONE_COLOR.warn : "var(--success, #3fb950)") : undefined }}>
+              <span data-testid="sync-diff-status" style={{ ...MONO, color: pushed ? (pushed.status === "failed" ? TONE_COLOR.bad : pushed.status === "skipped" || pushed.status === "unsupported" ? TONE_COLOR.warn : "var(--success, #3fb950)") : undefined }}>
                 {pushed
-                  ? `${t(STATUS_KEYS[pushed.status])}${pushed.status === "failed" || pushed.status === "skipped" ? `: ${pushed.detail}` : ""}`
+                  ? `${t(STATUS_KEYS[pushed.status])}${pushed.status === "failed" || pushed.status === "skipped" || pushed.status === "unsupported" ? `: ${pushed.detail}` : ""}`
                   : result
                     ? <PreflightStatus result={result} checking={false} expanded={false} />
                     : t("sync.noPreflightData")}

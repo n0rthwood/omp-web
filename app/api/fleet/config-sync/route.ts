@@ -24,7 +24,7 @@ const APPLY_PATH = "/api/models-config/sync/apply";
 interface TargetResult {
   machineId: string;
   machineName: string;
-  status: "applied" | "skipped" | "in_sync" | "failed";
+  status: "applied" | "skipped" | "in_sync" | "failed" | "unsupported";
   detail: string;
   changed?: boolean;
   warnings?: string[];
@@ -80,11 +80,14 @@ function stringList(value: unknown): string[] | null {
  * Shape-guarded pass-through of a target's content diff (issue #145): the
  * wizard renders a per-machine summary from it. `undefined` when the target is
  * older, failed, or answered something that is not the documented shape.
+ *
+ * `overridesReported` is false for a target that predates `task.agentModelOverrides`
+ * (issue #164): its diff is usable, but the roles section is only partly applied.
  */
-function readApplied(value: unknown): SyncApplyResult["applied"] | undefined {
+function readApplied(value: unknown): { applied: SyncApplyResult["applied"]; overridesReported: boolean } | undefined {
   const outer = asRecord(value);
   if (!outer) return undefined;
-  const readDiff = (key: "providers" | "roles" | "fallbackChains"): SyncDiff | null => {
+  const readDiff = (key: "providers" | "roles" | "fallbackChains" | "agentModelOverrides"): SyncDiff | null => {
     const diff = asRecord(outer[key]);
     const added = stringList(diff?.added);
     const updated = stringList(diff?.updated);
@@ -100,11 +103,16 @@ function readApplied(value: unknown): SyncApplyResult["applied"] | undefined {
   const added = stringList(allow?.added);
   const removed = stringList(allow?.removed);
   if (!providers || !roles || !fallbackChains || !added || !removed) return undefined;
+  const overrides = readDiff("agentModelOverrides");
   return {
-    providers,
-    roles,
-    fallbackChains,
-    enabledModels: { added, removed, unchanged: stringList(allow?.unchanged) ?? [] },
+    applied: {
+      providers,
+      roles,
+      fallbackChains,
+      enabledModels: { added, removed, unchanged: stringList(allow?.unchanged) ?? [] },
+      agentModelOverrides: overrides ?? { added: [], updated: [], removed: [], unchanged: [] },
+    },
+    overridesReported: overrides !== null,
   };
 }
 
@@ -218,16 +226,24 @@ export async function POST(req: Request) {
     const backupPaths = Array.isArray(parsed.backupPaths)
       ? parsed.backupPaths.filter((entry): entry is string => typeof entry === "string")
       : [];
-    const applied = readApplied(parsed.applied);
+    const read = readApplied(parsed.applied);
+    const applied = read?.applied;
     const issues = readIssues(parsed.issues);
     const changed = parsed.changed === true;
+    // A target that predates the overrides field cannot apply the roles section
+    // in full: say so instead of claiming it is already in sync (issue #164).
+    const overridesUnsupported = requestedSections.includes("roles") && read !== undefined && !read.overridesReported;
     results.push({
       machineId,
       machineName,
-      status: isDryRun ? "skipped" : changed ? "applied" : "in_sync",
-      detail: isDryRun
-        ? changed ? "Dry run: changes pending" : "Dry run: already in sync"
-        : changed ? "Applied" : "Already in sync",
+      status: overridesUnsupported
+        ? "unsupported"
+        : isDryRun ? "skipped" : changed ? "applied" : "in_sync",
+      detail: overridesUnsupported
+        ? "Target does not support agent model overrides"
+        : isDryRun
+          ? changed ? "Dry run: changes pending" : "Dry run: already in sync"
+          : changed ? "Applied" : "Already in sync",
       changed,
       warnings,
       backupPaths,

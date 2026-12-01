@@ -9,6 +9,7 @@ import {
   getModelRoleThinkingOptions,
 } from "@/lib/model-role-selection";
 import { useI18n } from "@/hooks/useI18n";
+import { AgentOverrideEditor } from "./AgentOverrideEditor";
 import { FallbackChainEditor } from "./FallbackChainEditor";
 import { HealthBadge } from "./HealthBadge";
 import { ModelSearchSelect } from "./ModelSearchSelect";
@@ -317,6 +318,10 @@ export function RolesTab({ cwd, health, onModelsChanged, onSync }: {
           </tbody>
         </table>
       )}
+
+      {/* Global-only and deliberately outside the scope switch: an override
+          names one agent, so it has no project/global dimension of its own. */}
+      <AgentOverrideEditor cwd={cwd} models={models} health={health} onModelsChanged={onModelsChanged} />
     </div>
   );
 }

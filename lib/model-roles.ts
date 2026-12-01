@@ -6,7 +6,9 @@ import {
   MODEL_ROLE_IDS,
   type ModelRole,
 } from "@oh-my-pi/pi-coding-agent/config/model-roles";
-import { resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import type { Setting } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { BUNDLED_AGENTS } from "@oh-my-pi/pi-coding-agent/task";
 import {
   getRetryFallbackChains,
   isKnownProvider,
@@ -16,15 +18,24 @@ import {
   validateRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { getOmpSetting, setOmpSetting } from "@/lib/omp-setting-access";
+import { getOmpSetting, ompSetting, setOmpSetting } from "@/lib/omp-setting-access";
 import type {
+  AgentModelOverrideAssignment,
+  AgentModelOverrideValue,
   ModelRoleAssignment,
   ModelRoleModelRef,
   ModelRoleScope,
   RoleFallbackChain,
 } from "./api-types";
 
-export type { ModelRoleAssignment, ModelRoleModelRef, ModelRoleScope, RoleFallbackChain };
+export type {
+  AgentModelOverrideAssignment,
+  AgentModelOverrideValue,
+  ModelRoleAssignment,
+  ModelRoleModelRef,
+  ModelRoleScope,
+  RoleFallbackChain,
+};
 
 /**
  * omp's model roles, projected onto the web UI.
@@ -243,4 +254,78 @@ export function collectFallbackChainWarnings(
   const warnings: string[] = [];
   validateRetryFallbackChains(settings, modelRegistry, (message) => warnings.push(message));
   return warnings;
+}
+
+/**
+ * Every configured `task.agentModelOverrides` entry, projected for the browser.
+ *
+ * The record is global-only and keyed by agent name; each value is a single
+ * selector or an ordered array of selectors. Aliases (`@task`, `@slow`, …) and
+ * thinking suffixes are preserved verbatim in `configured` and expanded only in
+ * `effectivePatterns`, so an operator sees exactly what is persisted alongside
+ * what omp will actually route to. Unknown agent names and unresolved selectors
+ * are kept — the panel is the surface for fixing them.
+ *
+ * `shadows` names the lower-precedence config each override takes precedence
+ * over: the agent's own `model` frontmatter when it has one, else the
+ * `default` role.
+ */
+export function listAgentModelOverrides(
+  settings: Settings,
+  availableModels: Model<Api>[],
+): AgentModelOverrideAssignment[] {
+  const configured =
+    getOmpSetting<Record<string, AgentModelOverrideValue> | undefined>(settings, "task.agentModelOverrides") ?? {};
+  const bundled = BUNDLED_AGENTS();
+  return Object.entries(configured).map(([agent, value]) => {
+    const effectivePatterns = resolveConfiguredModelPatterns(value, settings);
+    // Resolve the first pattern that matches an available model; keep the last
+    // warning so an entirely unresolved value still explains itself.
+    let effective: ModelRoleModelRef | undefined;
+    let warning: string | undefined;
+    for (const pattern of effectivePatterns) {
+      const resolution = resolveModelRoleValue(pattern, availableModels, { settings });
+      if (resolution.model && !effective) {
+        effective = toModelRef(resolution.model, resolution.thinkingLevel);
+      } else if (!resolution.model && resolution.warning) {
+        warning = resolution.warning;
+      }
+    }
+    // The resolver stays silent for some unmatched patterns, so an override
+    // that resolves to nothing still has to explain itself in the panel.
+    if (!effective && !warning) {
+      warning = `No available model matches ${effectivePatterns.join(", ") || "(empty list)"}`;
+    }
+    const definition = bundled.find((candidate) => candidate.name === agent);
+    const shadows = definition?.model?.length
+      ? `Agent definition (${definition.model.join(", ")})`
+      : "Default role (no agent definition)";
+    return {
+      agent,
+      configured: Array.isArray(value) ? [...value] : value,
+      effectivePatterns,
+      ...(effective ? { effective } : {}),
+      ...(warning ? { warning } : {}),
+      shadows,
+    };
+  });
+}
+
+/**
+ * Write (or remove) one agent's override, leaving every sibling entry alone.
+ *
+ * Uses the SDK's per-entry record API so a single agent can be edited without
+ * flattening or dropping the rest of the record — the acceptance bar for the
+ * editor. Passing `null` removes just this agent's key.
+ */
+export function writeAgentModelOverride(
+  settings: Settings,
+  agent: string,
+  override: AgentModelOverrideValue | null,
+): void {
+  (ompSetting("task.agentModelOverrides") as Setting<Record<string, AgentModelOverrideValue>>).setEntry(
+    settings,
+    agent,
+    override === null ? undefined : override,
+  );
 }

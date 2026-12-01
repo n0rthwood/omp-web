@@ -88,7 +88,7 @@ test("every wizard string is translated in both locales", () => {
     "sync.checking", "sync.ready", "sync.readyChanges", "sync.readyInSync", "sync.hasIssues",
     "sync.issueMissingKey", "sync.issueNotLoggedIn", "sync.noPreflightData", "sync.diffChanges",
     "sync.diffInSync", "sync.status.applied", "sync.status.skipped", "sync.status.inSync", "sync.status.failed", "sync.back",
-    "sync.cancel", "sync.next", "sync.push", "sync.done",
+    "sync.cancel", "sync.next", "sync.push", "sync.done", "sync.status.unsupported",
   ];
   for (const key of keys) {
     assert.equal(typeof enLocale.messages[key], "string", `en missing ${key}`);
@@ -164,6 +164,7 @@ const APPLIED = {
   roles: { added: ["review"], updated: ["default"], removed: [], unchanged: ["fast"] },
   enabledModels: { added: ["zai/glm-5", "joyai/x"], removed: ["old/one"], unchanged: [] },
   fallbackChains: { added: [], updated: [], removed: [], unchanged: ["default"] },
+  agentModelOverrides: { added: ["review"], updated: ["task"], removed: [], unchanged: ["planner"] },
 };
 
 function summary({ sections, targets = ALL_IDS, preflight = {}, pushResults = {}, excludedOAuthProviders = [] } = {}) {
@@ -187,7 +188,8 @@ test("the summary lists one content row per selected section, with counts and th
   assert.match(block, /1 added · 1 changed · 0 removed/);
   assert.ok(block.includes("review · default"));
   assert.match(block, /config\.yml · retry\.fallbackChains/);
-  assert.match(block, /config\.yml · enabledModels/);
+  assert.match(block, /config\.yml · task\.agentModelOverrides/);
+  assert.ok(block.includes("review · task"));
   assert.match(block, /2 added · 0 changed · 1 removed/);
   assert.ok(block.includes("zai/glm-5 · joyai/x · old/one"));
   // Names that do not move are not listed.
@@ -246,6 +248,23 @@ test("an in-sync push is labeled as already in sync, not skipped", () => {
   });
   assert.match(html, /Already in sync/);
   assert.doesNotMatch(html, /Skipped/);
+});
+
+test("a target that cannot apply overrides is marked unsupported, not already in sync", () => {
+  const html = summary({
+    sections: ["roles"],
+    targets: ["box-202"],
+    pushResults: {
+      "box-202": {
+        ...READY,
+        machineId: "box-202",
+        status: "unsupported",
+        detail: "Target does not support agent model overrides",
+      },
+    },
+  });
+  assert.match(html, /Unsupported: Target does not support agent model overrides/);
+  assert.doesNotMatch(html, /Already in sync/);
 });
 
 test("excluded OAuth providers from a run are shown in the step-3 summary", async () => {
