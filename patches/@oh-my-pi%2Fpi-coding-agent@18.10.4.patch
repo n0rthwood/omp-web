@@ -1,19 +1,19 @@
-diff --git diff --git a/.bun-tag-2a0663fbed208091 b/.bun-tag-2a0663fbed208091
+diff --git a/.bun-tag-2a0663fbed208091 b/.bun-tag-2a0663fbed208091
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git diff --git a/.bun-tag-6f1c890149861eb6 b/.bun-tag-6f1c890149861eb6
+diff --git a/.bun-tag-6f1c890149861eb6 b/.bun-tag-6f1c890149861eb6
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git diff --git a/.bun-tag-ab25ef62432b0b63 b/.bun-tag-ab25ef62432b0b63
+diff --git a/.bun-tag-ab25ef62432b0b63 b/.bun-tag-ab25ef62432b0b63
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git diff --git a/.bun-tag-d0636bcaf8484d3f b/.bun-tag-d0636bcaf8484d3f
+diff --git a/.bun-tag-d0636bcaf8484d3f b/.bun-tag-d0636bcaf8484d3f
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git diff --git a/.bun-tag-e50a35f292a10098 b/.bun-tag-e50a35f292a10098
+diff --git a/.bun-tag-e50a35f292a10098 b/.bun-tag-e50a35f292a10098
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git diff --git a/src/prompts/system/manual-continue.md b/src/prompts/system/manual-continue.md
+diff --git a/src/prompts/system/manual-continue.md b/src/prompts/system/manual-continue.md
 index 8e203e4ea0b6fb7736a5cacc9479d39c93deeb3c..9a4b1b1c438de0cb241b9d8efb84d330a25806fe 100644
 --- a/src/prompts/system/manual-continue.md
 +++ b/src/prompts/system/manual-continue.md
@@ -24,7 +24,7 @@ index 8e203e4ea0b6fb7736a5cacc9479d39c93deeb3c..9a4b1b1c438de0cb241b9d8efb84d330
 -NEVER pause to summarize progress, re-confirm plan, or ask whether to proceed; continue.
 +NEVER stop to re-confirm plan or ask whether to proceed; continue. A one-line progress note alongside your next tool call is fine.
  </system-notice>
-diff --git diff --git a/src/prompts/system/plan-mode-active.md b/src/prompts/system/plan-mode-active.md
+diff --git a/src/prompts/system/plan-mode-active.md b/src/prompts/system/plan-mode-active.md
 index 88d1899670a1ae727bdfc8ef3010898aa20328ce..7f74c48e275a4a832b98ec08f19c54137b9a1a0c 100644
 --- a/src/prompts/system/plan-mode-active.md
 +++ b/src/prompts/system/plan-mode-active.md
@@ -66,7 +66,7 @@ index 88d1899670a1ae727bdfc8ef3010898aa20328ce..7f74c48e275a4a832b98ec08f19c5413
 -NEVER request plan approval via prose/{{#if askAvailable}}`{{askToolName}}`{{else}}a question{{/if}}; MUST use `xd://propose` write. MUST continue until decision-complete.
 +NEVER request plan approval via prose/{{#if askAvailable}}`{{askToolName}}`{{else}}a question{{/if}}; MUST use `xd://propose` write. Keep working toward a decision-complete plan, but NEVER at the cost of leaving the user's question unanswered.
  </critical>
-diff --git diff --git a/src/prompts/system/plan-mode-tool-decision-reminder.md b/src/prompts/system/plan-mode-tool-decision-reminder.md
+diff --git a/src/prompts/system/plan-mode-tool-decision-reminder.md b/src/prompts/system/plan-mode-tool-decision-reminder.md
 index 3031b6c6ffc7f9f75042a93e8bc44e12a9e78585..574fea953170feeafb7a42a5e91188f9a98fb650 100644
 --- a/src/prompts/system/plan-mode-tool-decision-reminder.md
 +++ b/src/prompts/system/plan-mode-tool-decision-reminder.md
@@ -84,7 +84,7 @@ index 3031b6c6ffc7f9f75042a93e8bc44e12a9e78585..574fea953170feeafb7a42a5e91188f9
 +2. Write the plan slug/title (`<slug>`, matching `local://<slug>-plan.md`) as plain text to `xd://propose` with `{{writeToolName}}` to finish planning and request approval, OR
 +3. Continue exploring — and tell the user in prose what you have found so far.
  </system-reminder>
-diff --git diff --git a/src/prompts/system/system-prompt.md b/src/prompts/system/system-prompt.md
+diff --git a/src/prompts/system/system-prompt.md b/src/prompts/system/system-prompt.md
 index fefe6689710c20f5dfdd5dcd90ecb57d966cb0c6..26babc52e18b6807d6bcb038f70e88d23e30d361 100644
 --- a/src/prompts/system/system-prompt.md
 +++ b/src/prompts/system/system-prompt.md
@@ -110,7 +110,7 @@ index fefe6689710c20f5dfdd5dcd90ecb57d966cb0c6..26babc52e18b6807d6bcb038f70e88d2
 diff --git a/dist/types/index.d.ts b/dist/types/index.d.ts
 --- a/dist/types/index.d.ts
 +++ b/dist/types/index.d.ts
-@@ -24,6 +24,7 @@
+@@ -24,7 +24,8 @@
  export * from "@oh-my-pi/pi-tui/theme";
  export * from "./sdk.js";
  export * from "./session/agent-session.js";
@@ -119,7 +119,7 @@ diff --git a/dist/types/index.d.ts b/dist/types/index.d.ts
  export * from "./session/indexed-session-storage.js";
  export * from "./session/messages.js";
  export * from "./session/redis-session-storage.js";
-diff --git diff --git a/dist/types/session/image-input-recovery.d.ts b/dist/types/session/image-input-recovery.d.ts
+diff --git a/dist/types/session/image-input-recovery.d.ts b/dist/types/session/image-input-recovery.d.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..42846e3e7a9efa0a7f6a7bc4a4e38eb2ade43c12
 --- /dev/null
@@ -216,7 +216,7 @@ index 0000000000000000000000000000000000000000..42846e3e7a9efa0a7f6a7bc4a4e38eb2
 + * the tests ask for one action directly).
 + */
 +export declare function resolveImageInputRecovery(host: ImageInputRecoveryHost, request: ImageInputRecoveryRequest): Promise<ImageInputRecoveryResult>;
-diff --git diff --git a/dist/types/session/retry-fallback-chains.d.ts b/dist/types/session/retry-fallback-chains.d.ts
+diff --git a/dist/types/session/retry-fallback-chains.d.ts b/dist/types/session/retry-fallback-chains.d.ts
 index 9919afcdb665fa5cd0be6a20e8f6c05541c9b4f0..e8cf42bbb90cb58dd1d296381de4142a78672e40 100644
 --- a/dist/types/session/retry-fallback-chains.d.ts
 +++ b/dist/types/session/retry-fallback-chains.d.ts
@@ -232,7 +232,7 @@ index 9919afcdb665fa5cd0be6a20e8f6c05541c9b4f0..e8cf42bbb90cb58dd1d296381de4142a
  /**
   * Resolve the chain key for a concrete selector by specificity: exact model,
   * longest matching wildcard, hinted role, then matching role keys with
-diff --git diff --git a/dist/types/session/turn-recovery.d.ts b/dist/types/session/turn-recovery.d.ts
+diff --git a/dist/types/session/turn-recovery.d.ts b/dist/types/session/turn-recovery.d.ts
 index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..1bce1468933f11f15c3920d44962c9c87b67f96d 100644
 --- a/dist/types/session/turn-recovery.d.ts
 +++ b/dist/types/session/turn-recovery.d.ts
@@ -293,7 +293,7 @@ diff --git a/src/index.ts b/src/index.ts
  export * from "./session/indexed-session-storage";
  export * from "./session/messages";
  export * from "./session/redis-session-storage";
-diff --git diff --git a/src/sdk.ts b/src/sdk.ts
+diff --git a/src/sdk.ts b/src/sdk.ts
 index 4ff3b7005cec812e007e18521bb9825e854db10e..89fdf07d2d60a5d5a9185e1fd041ffdf6d22d035 100644
 --- a/src/sdk.ts
 +++ b/src/sdk.ts
@@ -318,7 +318,7 @@ index 4ff3b7005cec812e007e18521bb9825e854db10e..89fdf07d2d60a5d5a9185e1fd041ffdf
  			onPayload,
  			onResponse,
  			sessionId: providerSessionId,
-diff --git diff --git a/src/session/agent-session-types.ts b/src/session/agent-session-types.ts
+diff --git a/src/session/agent-session-types.ts b/src/session/agent-session-types.ts
 index eed06874bda3833f4604242a7cb2cc6efd6b4bf1..4c1901614c839afbcb22e819c481d95d47da9107 100644
 --- a/src/session/agent-session-types.ts
 +++ b/src/session/agent-session-types.ts
@@ -337,7 +337,7 @@ index eed06874bda3833f4604242a7cb2cc6efd6b4bf1..4c1901614c839afbcb22e819c481d95d
  	/**
  	 * Prompt-cache warmer owned by the main agent loop. The session arms it per
  	 * main-loop request, settles it when the agent run finishes, and invalidates
-diff --git diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
+diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
 index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c82bed9b9 100644
 --- a/src/session/agent-session.ts
 +++ b/src/session/agent-session.ts
@@ -601,7 +601,7 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
  		});
  		const reminderMessage: Message = {
  			role: "developer",
-diff --git diff --git a/src/session/image-input-recovery.ts b/src/session/image-input-recovery.ts
+diff --git a/src/session/image-input-recovery.ts b/src/session/image-input-recovery.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..a6415bbdab25cb1bea26dd60ca8f893f790d9d61
 --- /dev/null
@@ -920,7 +920,7 @@ index 0000000000000000000000000000000000000000..a6415bbdab25cb1bea26dd60ca8f893f
 +		},
 +	};
 +}
-diff --git diff --git a/src/session/retry-fallback-chains.ts b/src/session/retry-fallback-chains.ts
+diff --git a/src/session/retry-fallback-chains.ts b/src/session/retry-fallback-chains.ts
 index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9a1bbf166 100644
 --- a/src/session/retry-fallback-chains.ts
 +++ b/src/session/retry-fallback-chains.ts
@@ -973,7 +973,7 @@ index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9
  /** Resolves the primary selector represented by a fallback-chain key. */
  function getRetryFallbackPrimarySelector(
  	context: RetryFallbackResolutionContext,
-diff --git diff --git a/src/session/turn-recovery.ts b/src/session/turn-recovery.ts
+diff --git a/src/session/turn-recovery.ts b/src/session/turn-recovery.ts
 index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7aa6b15a00 100644
 --- a/src/session/turn-recovery.ts
 +++ b/src/session/turn-recovery.ts
@@ -1340,7 +1340,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
  			if (!switchedModel && !switchedCredential) {
  				const attempt = this.#retryAttempt - 1;
  				message.errorMessage = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${errorMessage}`;
-diff --git diff --git a/src/tools/ask.ts b/src/tools/ask.ts
+diff --git a/src/tools/ask.ts b/src/tools/ask.ts
 index 05fac6ec8e078e6c0c40efd7a95544e4773adec7..03649a057557c6998fe448a4335f0dcf84294369 100644
 --- a/src/tools/ask.ts
 +++ b/src/tools/ask.ts
@@ -1383,7 +1383,7 @@ index 05fac6ec8e078e6c0c40efd7a95544e4773adec7..03649a057557c6998fe448a4335f0dcf
  					};
  				}
  				if (richResult.results.length !== params.questions.length) {
-diff --git diff --git a/src/tools/bash.ts b/src/tools/bash.ts
+diff --git a/src/tools/bash.ts b/src/tools/bash.ts
 index 69cd2d8201c2545e746114958f037b1150b8c2ac..5711c900ca23cde7d4ac8f5cd2abfd9643ed704c 100644
 --- a/src/tools/bash.ts
 +++ b/src/tools/bash.ts
@@ -1418,7 +1418,7 @@ index 69cd2d8201c2545e746114958f037b1150b8c2ac..5711c900ca23cde7d4ac8f5cd2abfd96
  		} else if (ready !== undefined) {
  			// Nothing can honour ready without a service to attach it to;
  			// running the command the caller did ask for beats failing the call.
-diff --git diff --git a/src/tools/browser.ts b/src/tools/browser.ts
+diff --git a/src/tools/browser.ts b/src/tools/browser.ts
 index 5d09ccc3908dadac92687c4a1d8b7616f3e91846..bc40fed53dbda7629b1a8388c07c4a57bd906202 100644
 --- a/src/tools/browser.ts
 +++ b/src/tools/browser.ts
@@ -1440,7 +1440,7 @@ index 5d09ccc3908dadac92687c4a1d8b7616f3e91846..bc40fed53dbda7629b1a8388c07c4a57
  	return createBrowserPreludeDefinition(session, {
  		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
  		status: describeBrowserCall,
-diff --git diff --git a/src/tools/computer.ts b/src/tools/computer.ts
+diff --git a/src/tools/computer.ts b/src/tools/computer.ts
 index b327abca23970da386ca550e597d6df7b651f905..5571f86851c3c8977a926adf560f7eb945504968 100644
 --- a/src/tools/computer.ts
 +++ b/src/tools/computer.ts
