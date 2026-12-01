@@ -1,19 +1,19 @@
-diff --git a/.bun-tag-2a0663fbed208091 b/.bun-tag-2a0663fbed208091
+diff --git diff --git a/.bun-tag-2a0663fbed208091 b/.bun-tag-2a0663fbed208091
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-6f1c890149861eb6 b/.bun-tag-6f1c890149861eb6
+diff --git diff --git a/.bun-tag-6f1c890149861eb6 b/.bun-tag-6f1c890149861eb6
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-ab25ef62432b0b63 b/.bun-tag-ab25ef62432b0b63
+diff --git diff --git a/.bun-tag-ab25ef62432b0b63 b/.bun-tag-ab25ef62432b0b63
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-d0636bcaf8484d3f b/.bun-tag-d0636bcaf8484d3f
+diff --git diff --git a/.bun-tag-d0636bcaf8484d3f b/.bun-tag-d0636bcaf8484d3f
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-e50a35f292a10098 b/.bun-tag-e50a35f292a10098
+diff --git diff --git a/.bun-tag-e50a35f292a10098 b/.bun-tag-e50a35f292a10098
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/src/prompts/system/manual-continue.md b/src/prompts/system/manual-continue.md
+diff --git diff --git a/src/prompts/system/manual-continue.md b/src/prompts/system/manual-continue.md
 index 8e203e4ea0b6fb7736a5cacc9479d39c93deeb3c..9a4b1b1c438de0cb241b9d8efb84d330a25806fe 100644
 --- a/src/prompts/system/manual-continue.md
 +++ b/src/prompts/system/manual-continue.md
@@ -24,7 +24,7 @@ index 8e203e4ea0b6fb7736a5cacc9479d39c93deeb3c..9a4b1b1c438de0cb241b9d8efb84d330
 -NEVER pause to summarize progress, re-confirm plan, or ask whether to proceed; continue.
 +NEVER stop to re-confirm plan or ask whether to proceed; continue. A one-line progress note alongside your next tool call is fine.
  </system-notice>
-diff --git a/src/prompts/system/plan-mode-active.md b/src/prompts/system/plan-mode-active.md
+diff --git diff --git a/src/prompts/system/plan-mode-active.md b/src/prompts/system/plan-mode-active.md
 index 88d1899670a1ae727bdfc8ef3010898aa20328ce..7f74c48e275a4a832b98ec08f19c54137b9a1a0c 100644
 --- a/src/prompts/system/plan-mode-active.md
 +++ b/src/prompts/system/plan-mode-active.md
@@ -66,7 +66,7 @@ index 88d1899670a1ae727bdfc8ef3010898aa20328ce..7f74c48e275a4a832b98ec08f19c5413
 -NEVER request plan approval via prose/{{#if askAvailable}}`{{askToolName}}`{{else}}a question{{/if}}; MUST use `xd://propose` write. MUST continue until decision-complete.
 +NEVER request plan approval via prose/{{#if askAvailable}}`{{askToolName}}`{{else}}a question{{/if}}; MUST use `xd://propose` write. Keep working toward a decision-complete plan, but NEVER at the cost of leaving the user's question unanswered.
  </critical>
-diff --git a/src/prompts/system/plan-mode-tool-decision-reminder.md b/src/prompts/system/plan-mode-tool-decision-reminder.md
+diff --git diff --git a/src/prompts/system/plan-mode-tool-decision-reminder.md b/src/prompts/system/plan-mode-tool-decision-reminder.md
 index 3031b6c6ffc7f9f75042a93e8bc44e12a9e78585..574fea953170feeafb7a42a5e91188f9a98fb650 100644
 --- a/src/prompts/system/plan-mode-tool-decision-reminder.md
 +++ b/src/prompts/system/plan-mode-tool-decision-reminder.md
@@ -84,7 +84,7 @@ index 3031b6c6ffc7f9f75042a93e8bc44e12a9e78585..574fea953170feeafb7a42a5e91188f9
 +2. Write the plan slug/title (`<slug>`, matching `local://<slug>-plan.md`) as plain text to `xd://propose` with `{{writeToolName}}` to finish planning and request approval, OR
 +3. Continue exploring — and tell the user in prose what you have found so far.
  </system-reminder>
-diff --git a/src/prompts/system/system-prompt.md b/src/prompts/system/system-prompt.md
+diff --git diff --git a/src/prompts/system/system-prompt.md b/src/prompts/system/system-prompt.md
 index fefe6689710c20f5dfdd5dcd90ecb57d966cb0c6..26babc52e18b6807d6bcb038f70e88d23e30d361 100644
 --- a/src/prompts/system/system-prompt.md
 +++ b/src/prompts/system/system-prompt.md
@@ -107,14 +107,26 @@ index fefe6689710c20f5dfdd5dcd90ecb57d966cb0c6..26babc52e18b6807d6bcb038f70e88d2
  - NEVER narrate/consider session limits, token/tool budgets, effort estimates, or possible completion; start unbounded: execute/delegate.
  - NEVER re-audit applied edit or routinely run git subcommands for validation. Tool results are verification.
  </critical>
-diff --git a/dist/types/session/image-input-recovery.d.ts b/dist/types/session/image-input-recovery.d.ts
+diff --git a/dist/types/index.d.ts b/dist/types/index.d.ts
+--- a/dist/types/index.d.ts
++++ b/dist/types/index.d.ts
+@@ -24,6 +24,7 @@
+ export * from "@oh-my-pi/pi-tui/theme";
+ export * from "./sdk.js";
+ export * from "./session/agent-session.js";
+ export * from "./session/auth-storage.js";
++export * from "./session/image-input-recovery.js";
+ export * from "./session/indexed-session-storage.js";
+ export * from "./session/messages.js";
+ export * from "./session/redis-session-storage.js";
+diff --git diff --git a/dist/types/session/image-input-recovery.d.ts b/dist/types/session/image-input-recovery.d.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf05305061707860f6856b49999e7ca0017d9fb9
+index 0000000000000000000000000000000000000000..42846e3e7a9efa0a7f6a7bc4a4e38eb2ade43c12
 --- /dev/null
 +++ b/dist/types/session/image-input-recovery.d.ts
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,91 @@
 +import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
++import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
 +import type { ModelRegistry } from "../config/model-registry.js";
 +import type { Settings } from "../config/settings.js";
 +import type { LocalProtocolOptions } from "../internal-urls/index.js";
@@ -157,6 +169,18 @@ index 0000000000000000000000000000000000000000..bf05305061707860f6856b49999e7ca0
 +export interface ImageInputRecoveryRequest {
 +    /** Where the turn failed. Never the model the decision moves TO. */
 +    activeModel: Model | undefined;
++    /**
++     * The user turn this decision is about, when it is not in the active context
++     * yet (the admission gate resolves a prompt before it is appended). Without
++     * it the newest image-bearing user message in `host.messages()` is used.
++     */
++    pendingMessage?: UserMessage;
++    /**
++     * True when the decision lands BEFORE the request is sent (an admission
++     * gate): the user turn can be rebranched, so a same-provider `switch` is
++     * safe and the post-send "byte-identical replay" restriction does not apply.
++     */
++    preflight?: boolean;
 +    /** The user's dialog surface, or `undefined` on a headless/TUI-less host. */
 +    dialog?: ImageInputRecoveryUi;
 +    /** Ask for one action directly instead of prompting (headless default, tests). */
@@ -192,7 +216,7 @@ index 0000000000000000000000000000000000000000..bf05305061707860f6856b49999e7ca0
 + * the tests ask for one action directly).
 + */
 +export declare function resolveImageInputRecovery(host: ImageInputRecoveryHost, request: ImageInputRecoveryRequest): Promise<ImageInputRecoveryResult>;
-diff --git a/dist/types/session/retry-fallback-chains.d.ts b/dist/types/session/retry-fallback-chains.d.ts
+diff --git diff --git a/dist/types/session/retry-fallback-chains.d.ts b/dist/types/session/retry-fallback-chains.d.ts
 index 9919afcdb665fa5cd0be6a20e8f6c05541c9b4f0..e8cf42bbb90cb58dd1d296381de4142a78672e40 100644
 --- a/dist/types/session/retry-fallback-chains.d.ts
 +++ b/dist/types/session/retry-fallback-chains.d.ts
@@ -208,8 +232,8 @@ index 9919afcdb665fa5cd0be6a20e8f6c05541c9b4f0..e8cf42bbb90cb58dd1d296381de4142a
  /**
   * Resolve the chain key for a concrete selector by specificity: exact model,
   * longest matching wildcard, hinted role, then matching role keys with
-diff --git a/dist/types/session/turn-recovery.d.ts b/dist/types/session/turn-recovery.d.ts
-index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..5de8c323e02c55d43a57e37d5d47271a327847d2 100644
+diff --git diff --git a/dist/types/session/turn-recovery.d.ts b/dist/types/session/turn-recovery.d.ts
+index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..1bce1468933f11f15c3920d44962c9c87b67f96d 100644
 --- a/dist/types/session/turn-recovery.d.ts
 +++ b/dist/types/session/turn-recovery.d.ts
 @@ -4,6 +4,8 @@ import type { ModelRegistry } from "../config/model-registry.js";
@@ -240,7 +264,7 @@ index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..5de8c323e02c55d43a57e37d5d47271a
  }
  /** Construction-time retry state restored from model selection. */
  export interface TurnRecoveryOptions {
-@@ -226,6 +240,15 @@ export declare class TurnRecovery {
+@@ -226,6 +240,17 @@ export declare class TurnRecovery {
      parseRetryAfterMsFromError(errorMessage: string): number | undefined;
      /** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
      resolveRetry(): void;
@@ -253,31 +277,136 @@ index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..5de8c323e02c55d43a57e37d5d47271a
 +     * no image-bearing user turn, or a fault that is not about images).
 +     */
 +    handleImageInputRecovery(message: AssistantMessage): Promise<boolean>;
++    /** Model selectors the image `switch` choice may move to: the active model's fallback chains, head first. */
++    imageSwitchCandidates(activeModel: Model): string[];
      removeAssistantMessageFromActiveContext(assistantMessage: AssistantMessage, reason?: string): void;
      /**
       * Drop an assistant turn from BOTH the live agent context and the persisted
-diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
-index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..c54d1984c157576c8deee7616b9c7e861b628451 100644
+diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -41,6 +41,7 @@ export * from "./sdk";
+ export * from "./session/agent-session";
+ // Auth and model registry
+ export * from "./session/auth-storage";
++export * from "./session/image-input-recovery";
+ export * from "./session/indexed-session-storage";
+ export * from "./session/messages";
+ export * from "./session/redis-session-storage";
+diff --git diff --git a/src/sdk.ts b/src/sdk.ts
+index 4ff3b7005cec812e007e18521bb9825e854db10e..89fdf07d2d60a5d5a9185e1fd041ffdf6d22d035 100644
+--- a/src/sdk.ts
++++ b/src/sdk.ts
+@@ -4171,8 +4171,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 
+ 		// Final convertToLlm: live provider replay drops API-level refusal errors,
+ 		// then applies secret obfuscation to the remaining outbound context.
++		// The last outbound view, kept on the session for hosts/tests that need to
++		// inspect what a turn actually put on the wire (image scrubbing included).
++		let lastConvertedContext: Message[] | undefined;
+ 		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
+ 			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages));
++			lastConvertedContext = converted;
+ 			if (!obfuscator?.hasSecrets()) return converted;
+ 			return obfuscateMessages(obfuscator, converted);
+ 		};
+@@ -4363,6 +4367,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			// per turn from the SessionManager.
+ 			cwdResolver: () => sessionManager.getCwd(),
+ 			convertToLlm: convertToLlmFinal,
++			lastConvertedContext: () => lastConvertedContext,
+ 			onPayload,
+ 			onResponse,
+ 			sessionId: providerSessionId,
+diff --git diff --git a/src/session/agent-session-types.ts b/src/session/agent-session-types.ts
+index eed06874bda3833f4604242a7cb2cc6efd6b4bf1..4c1901614c839afbcb22e819c481d95d47da9107 100644
+--- a/src/session/agent-session-types.ts
++++ b/src/session/agent-session-types.ts
+@@ -213,6 +213,14 @@ export interface AgentSessionConfig {
+ 	slashCommands?: FileSlashCommand[];
+ 	/** Extension runner created with wrapped tools. */
+ 	extensionRunner?: ExtensionRunner;
++	/**
++	 * The host's dialog surface, when it owns one (the RPC host installs its
++	 * browser UI through `setToolUIContext`). Consulted by the admission image
++	 * gate; the runner's own UI is the fallback.
++	 */
++	extensionUIContext?: ExtensionUIContext;
++	/** Last outbound LLM view the session's convertToLlm produced (tests and diagnostics). */
++	lastConvertedContext?: () => Message[] | undefined;
+ 	/**
+ 	 * Prompt-cache warmer owned by the main agent loop. The session arms it per
+ 	 * main-loop request, settles it when the agent run finishes, and invalidates
+diff --git diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
+index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c82bed9b9 100644
 --- a/src/session/agent-session.ts
 +++ b/src/session/agent-session.ts
-@@ -1839,6 +1839,16 @@ export class AgentSession implements SettingsScope {
+@@ -146,6 +146,7 @@ import type {
+ 	ExtensionCommandContext,
+ 	ExtensionRunner,
+ 	ExtensionUIContext,
++	ExtensionUISelectItem,
+ 	PreparedExtension,
+ 	SessionBeforeBranchResult,
+ 	SessionBeforeSwitchResult,
+@@ -425,7 +426,7 @@ import {
+ 	type SessionDumpLiveState,
+ } from "./session-dump-format";
+ import { collectSubSessions, type SubSession } from "./sub-sessions";
+-import type { BranchSummaryEntry, NewSessionOptions } from "./session-entries";
++import { EPHEMERAL_MODEL_CHANGE_ROLE, type BranchSummaryEntry, type NewSessionOptions } from "./session-entries";
+ import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
+ import {
+ 	COMPACTION_CHECK_NONE,
+@@ -443,6 +444,7 @@ import {
+ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
+ import { buildSessionMetadata } from "./session-metadata";
+ import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
++import { resolveImageInputRecovery } from "./image-input-recovery";
+ import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
+ import { SessionTools, type SessionToolsHost } from "./session-tools";
+ import { resolveOpenAIWebsocketPreference } from "./settings-stream-fn";
+@@ -494,7 +496,7 @@ import {
+ } from "./settings";
+ import { type AnthropicSlowModeController, anthropicSlowModeLanes, formatUsageLimitLabel } from "./anthropic-slow-mode";
+ import type { UsageLimitState } from "./usage-limit";
+-import { cfgInterruptMode } from "../modes/settings";
++import { cfgImagesBlockImages, cfgInterruptMode } from "../modes/settings";
+ import { cfgFollowUpMode } from "../modes/settings";
+ import { cfgSteeringMode } from "../modes/settings";
+ import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
+@@ -1126,6 +1128,10 @@ export class AgentSession implements SettingsScope {
+ 		},
+ 	};
+ 	#promptSequence = 0;
++	/** Generation whose user-turn images an interactive admission gate resolved (`describe`); 0 = none. */
++	#imageDecisionGeneration = 0;
++	/** Host-supplied dialog surface (the RPC host installs its browser UI here). */
++	#extensionUIContext: ExtensionUIContext | undefined;
+ 	#skippedPostTurnSpeculationCompletion: Promise<void> | undefined;
+ 	#pendingAgentEndEmit: AgentSessionEvent | undefined;
+ 	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
+@@ -1652,6 +1658,7 @@ export class AgentSession implements SettingsScope {
+ 		this.#modelRegistry = config.modelRegistry;
+ 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
+ 		this.#interactivePrompts = config.interactivePrompts !== false;
++		this.#extensionUIContext = config.extensionUIContext;
+ 		this.#extensionRoots =
+ 			config.extensionRoots ??
+ 			(() => ({
+@@ -1839,6 +1846,11 @@ export class AgentSession implements SettingsScope {
  				this.#maintenance.runAutoCompaction(reason, willRetry, options),
  			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
  			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 +			localProtocolOptions: () => this.#localProtocolOptions(),
-+			imageInputDialog: () => {
-+				// Same gate the other user prompts use: a runner whose UI cannot
-+				// reach a human (print mode, non-interactive spawns) is treated as
-+				// headless, and the recovery takes its deterministic default.
-+				const runner = this.#extensionRunner;
-+				if (!runner?.hasUI() || !this.#interactivePrompts) return undefined;
-+				const ui = runner.getUIContext();
-+				return { select: (title, options) => ui.select(title, options) };
-+			},
++			// Same gate the other user prompts use: a runner whose UI cannot reach a
++			// human (print mode, non-interactive spawns) is treated as headless, and
++			// the recovery takes its deterministic default.
++			imageInputDialog: () => this.#imageInputDialog(),
  		};
  		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
  		this.#recovery = new TurnRecovery(recoveryHost, {
-@@ -4342,6 +4352,17 @@ export class AgentSession implements SettingsScope {
+@@ -4342,6 +4354,17 @@ export class AgentSession implements SettingsScope {
  			// credential is still blocked or rotated exactly once.
  			await this.#recovery.recordUsageLimitOutcome(msg);
  
@@ -295,7 +424,157 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..c54d1984c157576c8deee7616b9c7e86
  			let compactionResult = COMPACTION_CHECK_NONE;
  			let checkedCompaction = false;
  			if (activeGoal) {
-@@ -10652,6 +10673,18 @@ export class AgentSession implements SettingsScope {
+@@ -7392,9 +7415,12 @@ export class AgentSession implements SettingsScope {
+ 		}
+ 		// Text-only model + image attachment: describe via a vision model and inject the
+ 		// description as a hidden companion (the image stays in the visible user message).
+-		const imageDescriptionNotice = normalizedImages?.length
+-			? await this.#buildImageDescriptionNotice(normalizedImages)
+-			: undefined;
++		// With a dialog surface the admission gate in #promptWithMessage asks the
++		// user FIRST, so this eager description would pre-empt the choice — skip it.
++		const imageDescriptionNotice =
++			normalizedImages?.length && !this.#imageInputDialog()
++				? await this.#buildImageDescriptionNotice(normalizedImages)
++				: undefined;
+ 
+ 		// abort() bumps #promptGeneration and can land while normalization and the
+ 		// vision-description call above are still in flight. #promptWithMessage below
+@@ -7887,6 +7913,14 @@ export class AgentSession implements SettingsScope {
+ 
+ 			// Build messages array (session context, eager todo prelude, then active prompt message)
+ 			const messages: AgentMessage[] = [];
++			// The admission image gate (issue #163). A prompt whose user turn carries
++			// images goes out with them stripped for any model that cannot accept
++			// image input (sdk.ts's convertToLlmWithBlockImages), so the provider
++			// never answers and the post-send 404 recovery never runs. With a UI the
++			// user decides first, through the same three-way dialog and mutations.
++			const imageGate = await this.#recoverImageInputOnAdmission(message, generation);
++			if (imageGate === "dropped") return false;
++			if (imageGate) messages.push(imageGate);
+ 			const planReferenceMessage = await this.#buildPlanReferenceMessage?.();
+ 			if (planReferenceMessage) {
+ 				messages.push(planReferenceMessage);
+@@ -8057,6 +8091,118 @@ export class AgentSession implements SettingsScope {
+ 		}
+ 	}
+ 
++	/**
++	 * The admission half of the image-input recovery (issue #163): a user turn
++	 * that carries images and a model that cannot accept image input. The
++	 * provider would never see the image (sdk.ts strips it on every request), so
++	 * the post-send 404 recovery cannot fire — ask the same three-way question
++	 * BEFORE the request, with the same mutations:
++	 *
++	 * - `describe` / `ignore`: the replayed user turn is rewritten in place, and
++	 *   the description companion (if any) is returned for this request.
++	 * - `switch`: the turn moves onto a vision-capable model; the image stays.
++	 * - dismissed: the prompt is dropped, nothing is sent.
++	 *
++	 * Headless sessions keep their existing behaviour untouched: the pre-send
++	 * description (`images.describeForTextModels`) or the silent strip, both
++	 * applied further down the normal path. `images.blockImages` keeps its hard
++	 * error and is never routed here.
++	 *
++	 * @returns `undefined` to send as-is, `"dropped"` to abandon the prompt, or
++	 * the hidden description companion to prepend to this request.
++	 */
++	async #recoverImageInputOnAdmission(
++		message: AgentMessage,
++		generation: number,
++	): Promise<AgentMessage | undefined | "dropped"> {
++		if (message.role !== "user" || typeof message.content === "string") return undefined;
++		const images = message.content.filter((part): part is ImageContent => part.type === "image");
++		const model = this.model;
++		if (images.length === 0 || !model || model.input.includes("image")) return undefined;
++		const dialogOptions = this.#imageInputDialog();
++		if (!dialogOptions) return undefined;
++		// `images.blockImages` keeps its own contract: the image never reaches the
++		// wire, so the question is moot and never asked.
++		if (cfgImagesBlockImages.get(this.settings)) return undefined;
++
++		const outcome = await resolveImageInputRecovery(
++			{
++				messages: () => this.agent.state.messages,
++				settings: this.settings,
++				modelRegistry: this.#modelRegistry,
++				localProtocolOptions: () => this.#localProtocolOptions(),
++				switchCandidates: active => this.#recovery.imageSwitchCandidates(active),
++				thinkingStateBoundToProvider: () => false,
++				sessionId: () => this.sessionId,
++			},
++			{
++				activeModel: model,
++				pendingMessage: message,
++				dialog: dialogOptions,
++				preflight: true,
++				signal: this.#promptSetupAbortController?.signal,
++			},
++		);
++		if (outcome.kind !== "retry") return outcome.kind === "cancelled" ? "dropped" : undefined;
++		if (this.#promptGeneration !== generation) return "dropped";
++
++		if (outcome.switchTo) {
++			const switched = await this.#applyImageRecoverySwitch(outcome.switchTo.model);
++			if (!switched) return undefined;
++		}
++		// The prompt message was built before any of this and is not persisted yet,
++		// so it joins the branch now, after the mutation; the replay reads the
++		// rewritten content from it.
++		this.agent.appendMessage(message);
++		this.#appendSessionMessage(message);
++		if (outcome.choice === "describe") {
++			this.#imageDecisionGeneration = generation;
++			return outcome.descriptionNotice;
++		}
++		return undefined;
++	}
++
++	/**
++	 * True while the request being built belongs to a turn whose images an
++	 * interactive admission gate already resolved. The provider boundary reads
++	 * this to keep a `describe` companion on the wire instead of scrubbing it.
++	 */
++	hasInteractiveImageDecision(): boolean {
++		return this.#imageDecisionGeneration !== 0 && this.#imageDecisionGeneration === this.#promptGeneration;
++	}
++
++	/** Move the turn onto a vision-capable model for the pre-send `switch` choice. */
++	async #applyImageRecoverySwitch(target: Model): Promise<boolean> {
++		const previous = this.model;
++		if (!(await this.#modelRegistry.getApiKey(target, this.sessionId))) return false;
++		const previousEditMode = this.#tools.resolveActiveEditMode();
++		await this.#setModelWithProviderSessionReset(target);
++		if (this.model !== target) return false;
++		const selector = `${target.provider}/${target.id}`;
++		this.sessionManager.appendModelChange(selector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
++		this.settings.getStorage()?.recordModelUsage(selector);
++		await this.#tools.syncAfterModelChange(previousEditMode);
++		logger.debug("image input recovery switched model before send", {
++			from: previous ? `${previous.provider}/${previous.id}` : undefined,
++			to: `${target.provider}/${target.id}`,
++		});
++		return true;
++	}
++
++	/**
++	 * The session's dialog surface; mirrors the recovery host's `imageInputDialog`.
++	 * `interactivePrompts` gates it (print-mode spawns cannot reach a human), and
++	 * the runner's own UI (or a host-supplied context) supplies the actual
++	 * `select`.
++	 */
++	#imageInputDialog(): { select(title: string, options: ExtensionUISelectItem[]): Promise<string | undefined> } | undefined {
++		if (!this.#interactivePrompts) return undefined;
++		const ui = this.#extensionUIContext;
++		if (!ui && !this.#extensionRunner?.hasUI()) return undefined;
++		const context = ui ?? this.#extensionRunner!.getUIContext();
++		return { select: (title, options) => context.select(title, options) };
++	}
++
+ 	/**
+ 	 * Try to execute an extension command. Returns true if command was found and executed.
+ 	 * `onRouted` fires once the command is found, before its handler runs.
+@@ -10652,6 +10798,18 @@ export class AgentSession implements SettingsScope {
  		if (hasToolCall) {
  			return false;
  		}
@@ -314,7 +593,7 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..c54d1984c157576c8deee7616b9c7e86
  		if (this.#planModeReminderAwaitingProgress) {
  			return false;
  		}
-@@ -10672,6 +10705,7 @@ export class AgentSession implements SettingsScope {
+@@ -10672,6 +10830,7 @@ export class AgentSession implements SettingsScope {
  		this.#toolChoiceQueue.pushOnce("required", { label: "plan-mode-decision" });
  		const reminder = prompt.render(planModeToolDecisionReminderPrompt, {
  			askToolName: "ask",
@@ -322,12 +601,12 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..c54d1984c157576c8deee7616b9c7e86
  		});
  		const reminderMessage: Message = {
  			role: "developer",
-diff --git a/src/session/image-input-recovery.ts b/src/session/image-input-recovery.ts
+diff --git diff --git a/src/session/image-input-recovery.ts b/src/session/image-input-recovery.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7fdd978cc4
+index 0000000000000000000000000000000000000000..a6415bbdab25cb1bea26dd60ca8f893f790d9d61
 --- /dev/null
 +++ b/src/session/image-input-recovery.ts
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,313 @@
 +/**
 + * Recovery for a request the active model refuses because it cannot read images.
 + *
@@ -400,7 +679,7 @@ index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7f
 +	localProtocolOptions(): LocalProtocolOptions;
 +	/** Model selectors to walk for `switch`: the active model's fallback chains, head first. */
 +	switchCandidates(activeModel: Model): string[];
-+	/** Whether `model` carries phased thinking state that cannot move across a provider boundary. */
++	/** Whether `model` carries phased thinking state that cannot move across a provider boundary. The post-send path replays the failed turn, so it must not change provider; the pre-send path rebranches, so it may. */
 +	thinkingStateBoundToProvider(model: Model): boolean;
 +	/** Session id the credential lookup is scoped to. */
 +	sessionId(): string;
@@ -409,6 +688,18 @@ index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7f
 +export interface ImageInputRecoveryRequest {
 +	/** Where the turn failed. Never the model the decision moves TO. */
 +	activeModel: Model | undefined;
++	/**
++	 * The user turn this decision is about, when it is not in the active context
++	 * yet (the admission gate resolves a prompt before it is appended). Without
++	 * it the newest image-bearing user message in `host.messages()` is used.
++	 */
++	pendingMessage?: UserMessage;
++	/**
++	 * True when the decision lands BEFORE the request is sent (an admission
++	 * gate): the user turn can be rebranched, so a same-provider `switch` is
++	 * safe and the post-send "byte-identical replay" restriction does not apply.
++	 */
++	preflight?: boolean;
 +	/** The user's dialog surface, or `undefined` on a headless/TUI-less host. */
 +	dialog?: ImageInputRecoveryUi;
 +	/** Ask for one action directly instead of prompting (headless default, tests). */
@@ -473,18 +764,25 @@ index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7f
 +	message.content = scrubbed.content as UserMessage["content"];
 +}
 +
-+/** The newest user message, when it still carries image blocks. */
-+function findLatestImageUserMessage(messages: readonly AgentMessage[]): UserMessage | undefined {
-+	const latest = messages.findLast(message => message.role === "user");
-+	if (!latest) return undefined;
-+	const content = latest.content;
-+	return typeof content !== "string" && content.some(part => part.type === "image") ? latest : undefined;
++/** The newest user message that carries image blocks, from the tip or from the prompt about to be sent. */
++function findLatestImageUserMessage(
++	messages: readonly AgentMessage[],
++	pending: UserMessage | undefined,
++): UserMessage | undefined {
++	if (pending) return pending;
++	return messages.findLast(
++		(message): message is UserMessage =>
++			message.role === "user" &&
++			typeof message.content !== "string" &&
++			message.content.some(part => part.type === "image"),
++	);
 +}
 +
 +/** The model the `switch` choice moves to: the vision role first, then every fallback-chain candidate. */
 +async function resolveVisionSwitch(
 +	host: ImageInputRecoveryHost,
 +	activeModel: Model | undefined,
++	preflight: boolean,
 +): Promise<ImageInputRecoverySwitch | undefined> {
 +	const available = host.modelRegistry.getAvailable();
 +	if (available.length === 0 || !activeModel) return undefined;
@@ -498,9 +796,11 @@ index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7f
 +		);
 +		if (!candidate || !sendsImageInputOnWire(candidate)) continue;
 +		if (candidate.provider === activeModel.provider && candidate.id === activeModel.id) continue;
-+		// The failed turn's assistant message must stay byte-identical, which a
++		// A post-send recovery replays the failed turn byte-identical, which a
 +		// same-provider model swap cannot guarantee for provider-bound thinking.
-+		if (candidate.provider === activeModel.provider && host.thinkingStateBoundToProvider(activeModel)) continue;
++		if (!preflight && candidate.provider === activeModel.provider && host.thinkingStateBoundToProvider(activeModel)) {
++			continue;
++		}
 +		if (!host.modelRegistry.hasConfiguredAuth(candidate)) continue;
 +		if (!(await host.modelRegistry.getApiKey(candidate, host.sessionId()))) continue;
 +		return { model: candidate };
@@ -584,12 +884,12 @@ index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7f
 +	host: ImageInputRecoveryHost,
 +	request: ImageInputRecoveryRequest,
 +): Promise<ImageInputRecoveryResult> {
-+	const imageMessage = findLatestImageUserMessage(host.messages());
++	const imageMessage = findLatestImageUserMessage(host.messages(), request.pendingMessage);
 +	if (!imageMessage || typeof imageMessage.content === "string") return { kind: "none", reason: "no-image-message" };
 +	const images = imageMessage.content.filter((part): part is ImageContent => part.type === "image");
 +	if (images.length === 0) return { kind: "none", reason: "no-image-message" };
 +
-+	const switchTo = await resolveVisionSwitch(host, request.activeModel);
++	const switchTo = await resolveVisionSwitch(host, request.activeModel, request.preflight === true);
 +	let choice = request.decide;
 +	if (choice === "switch" && !switchTo) choice = "ignore";
 +	choice ??= await askImageInputChoice(host, request, switchTo);
@@ -620,7 +920,7 @@ index 0000000000000000000000000000000000000000..8c81e4ba0856c420570cecb4dcde7a7f
 +		},
 +	};
 +}
-diff --git a/src/session/retry-fallback-chains.ts b/src/session/retry-fallback-chains.ts
+diff --git diff --git a/src/session/retry-fallback-chains.ts b/src/session/retry-fallback-chains.ts
 index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9a1bbf166 100644
 --- a/src/session/retry-fallback-chains.ts
 +++ b/src/session/retry-fallback-chains.ts
@@ -673,8 +973,8 @@ index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9
  /** Resolves the primary selector represented by a fallback-chain key. */
  function getRetryFallbackPrimarySelector(
  	context: RetryFallbackResolutionContext,
-diff --git a/src/session/turn-recovery.ts b/src/session/turn-recovery.ts
-index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..1242759329aa96d688833ace4ca1c8c606e60672 100644
+diff --git diff --git a/src/session/turn-recovery.ts b/src/session/turn-recovery.ts
+index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7aa6b15a00 100644
 --- a/src/session/turn-recovery.ts
 +++ b/src/session/turn-recovery.ts
 @@ -44,6 +44,8 @@ import {
@@ -785,7 +1085,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..1242759329aa96d688833ace4ca1c8c6
 +				settings: this.#host.settings,
 +				modelRegistry: this.#host.modelRegistry,
 +				localProtocolOptions: () => this.#host.localProtocolOptions(),
-+				switchCandidates: model => this.#imageSwitchCandidates(model),
++				switchCandidates: model => this.imageSwitchCandidates(model),
 +				thinkingStateBoundToProvider: model => this.#hasProviderBoundThinking(message, model),
 +				sessionId: () => this.#host.sessionId(),
 +			},
@@ -845,7 +1145,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..1242759329aa96d688833ace4ca1c8c6
 +	}
 +
 +	/** Model selectors the `switch` choice may move to: the active model's fallback chains, head first. */
-+	#imageSwitchCandidates(activeModel: Model): string[] {
++	imageSwitchCandidates(activeModel: Model): string[] {
 +		const currentSelector = formatRetryFallbackSelector(activeModel, this.#host.thinkingLevel());
 +		const selectors: string[] = [];
 +		for (const role of this.retryFallbackChainKeys(currentSelector)) {
@@ -1040,7 +1340,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..1242759329aa96d688833ace4ca1c8c6
  			if (!switchedModel && !switchedCredential) {
  				const attempt = this.#retryAttempt - 1;
  				message.errorMessage = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${errorMessage}`;
-diff --git a/src/tools/ask.ts b/src/tools/ask.ts
+diff --git diff --git a/src/tools/ask.ts b/src/tools/ask.ts
 index 05fac6ec8e078e6c0c40efd7a95544e4773adec7..03649a057557c6998fe448a4335f0dcf84294369 100644
 --- a/src/tools/ask.ts
 +++ b/src/tools/ask.ts
@@ -1083,7 +1383,7 @@ index 05fac6ec8e078e6c0c40efd7a95544e4773adec7..03649a057557c6998fe448a4335f0dcf
  					};
  				}
  				if (richResult.results.length !== params.questions.length) {
-diff --git a/src/tools/bash.ts b/src/tools/bash.ts
+diff --git diff --git a/src/tools/bash.ts b/src/tools/bash.ts
 index 69cd2d8201c2545e746114958f037b1150b8c2ac..5711c900ca23cde7d4ac8f5cd2abfd9643ed704c 100644
 --- a/src/tools/bash.ts
 +++ b/src/tools/bash.ts
@@ -1118,7 +1418,7 @@ index 69cd2d8201c2545e746114958f037b1150b8c2ac..5711c900ca23cde7d4ac8f5cd2abfd96
  		} else if (ready !== undefined) {
  			// Nothing can honour ready without a service to attach it to;
  			// running the command the caller did ask for beats failing the call.
-diff --git a/src/tools/browser.ts b/src/tools/browser.ts
+diff --git diff --git a/src/tools/browser.ts b/src/tools/browser.ts
 index 5d09ccc3908dadac92687c4a1d8b7616f3e91846..bc40fed53dbda7629b1a8388c07c4a57bd906202 100644
 --- a/src/tools/browser.ts
 +++ b/src/tools/browser.ts
@@ -1140,7 +1440,7 @@ index 5d09ccc3908dadac92687c4a1d8b7616f3e91846..bc40fed53dbda7629b1a8388c07c4a57
  	return createBrowserPreludeDefinition(session, {
  		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
  		status: describeBrowserCall,
-diff --git a/src/tools/computer.ts b/src/tools/computer.ts
+diff --git diff --git a/src/tools/computer.ts b/src/tools/computer.ts
 index b327abca23970da386ca550e597d6df7b651f905..5571f86851c3c8977a926adf560f7eb945504968 100644
 --- a/src/tools/computer.ts
 +++ b/src/tools/computer.ts
