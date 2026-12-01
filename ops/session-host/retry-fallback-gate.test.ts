@@ -19,7 +19,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { ModelRegistry, Settings } from "@oh-my-pi/pi-coding-agent";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Database } from "bun:sqlite";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -69,6 +69,44 @@ function createAuthStorage(): { authStorage: AuthStorage; store: SqliteAuthCrede
 	return { authStorage, store };
 }
 
+/**
+ * A scratch `models.yml` defining the two models this harness needs as
+ * custom models, so `ModelRegistry` resolves them from the file itself instead
+ * of the process-global agent dir's catalog cache (which a sibling suite may
+ * repoint mid-run). Relocating the config also moves its companion `models.db`
+ * under `dir`, so no host cache leaks in either.
+ */
+function writeScratchModels(dir: string): string {
+	const modelsPath = join(dir, "models.yml");
+	writeFileSync(
+		modelsPath,
+		[
+			"providers:",
+			"  openai-codex:",
+			"    baseUrl: https://chatgpt.com/backend-api",
+			"    apiKey: test-key",
+			"    models:",
+			"      - id: gpt-6.2-sol",
+			"        name: GPT 6.2 Sol",
+			"        api: openai-codex-responses",
+			"        input: [text, image]",
+			"        contextWindow: 400000",
+			"        maxTokens: 128000",
+			"  anthropic:",
+			"    baseUrl: https://api.anthropic.com/v1",
+			"    apiKey: test-key",
+			"    models:",
+			"      - id: claude-sonnet-5-5",
+			"        name: Claude Sonnet 5.5",
+			"        api: anthropic-messages",
+			"        input: [text, image]",
+			"        contextWindow: 200000",
+			"        maxTokens: 64000",
+		].join("\n"),
+	);
+	return modelsPath;
+}
+
 type FallbackApplied = Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>;
 type AutoRetryStart = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
 
@@ -100,7 +138,8 @@ async function createHarness(
 	// so a structural stub cannot satisfy the host contract.
 	const scratchDir = mkdtempSync(join(tmpdir(), "retry-gate-session-"));
 	const sessionManager = SessionManager.create(scratchDir, join(scratchDir, "sessions"));
-	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+	const modelsPath = writeScratchModels(scratchDir);
+	const modelRegistry = new ModelRegistry(authStorage, modelsPath, { settings });
 	const primary = modelRegistry.find("openai-codex", "gpt-6.2-sol");
 	const fallback = modelRegistry.find("anthropic", "claude-sonnet-5-5");
 	if (!primary || !fallback) throw new Error("catalog models missing");
