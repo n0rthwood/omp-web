@@ -1,3 +1,19 @@
+omp-web (0.5.63) jammy; urgency=medium
+
+  * Subagent model overrides are now visible and editable in the browser
+    (#164). `task.agentModelOverrides` used to be invisible to omp-web, so a
+    subagent could silently run on a model that no configured role named.
+    Models -> Roles gains a global-only "Per-agent model overrides" section
+    (new `GET/PUT /api/model-roles/agent-overrides`, allow-listed for the
+    fleet proxy): scalar and ordered-list values, `@role` aliases kept
+    verbatim, unknown agents preserved, effective model plus the shadowed
+    agent definition shown per row, and a warning for anything unresolved.
+    Writes go through the SDK's per-entry record API, so editing or clearing
+    one agent never disturbs its siblings. Overrides also travel with the
+    existing `roles` fleet-sync section, with an explicit
+    `config.yml · task.agentModelOverrides` diff; a target too old to report
+    that diff is marked `unsupported` instead of "already in sync".
+
 omp-web (0.5.62) jammy; urgency=medium
 
   * Plan mode: the composer now shows the mode a new chat will really start
