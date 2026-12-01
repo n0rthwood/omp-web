@@ -104,6 +104,112 @@ index fefe6689710c20f5dfdd5dcd90ecb57d966cb0c6..26babc52e18b6807d6bcb038f70e88d2
  - NEVER narrate/consider session limits, token/tool budgets, effort estimates, or possible completion; start unbounded: execute/delegate.
  - NEVER re-audit applied edit or routinely run git subcommands for validation. Tool results are verification.
  </critical>
+diff --git a/dist/types/session/retry-fallback-chains.d.ts b/dist/types/session/retry-fallback-chains.d.ts
+index 9919afc..e8cf42b 100644
+--- a/dist/types/session/retry-fallback-chains.d.ts
++++ b/dist/types/session/retry-fallback-chains.d.ts
+@@ -122,6 +122,11 @@ export declare function validateRetryFallbackChains(settings: Settings, modelReg
+ export declare function getRetryFallbackRevertPolicy(settings: Settings): RetryFallbackRevertPolicy;
+ /** Whether `retry.fallbackOn` lets a failure walk the fallback chain. */
+ export declare function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usageLimit: boolean): boolean;
++/**
++ * Whether a transient/capacity failure must be retried on the SAME model before
++ * any fallback is considered. See the source predicate for the excluded kinds.
++ */
++export declare function retrySameModelFirst(id: number | undefined, usageLimit: boolean, classifierRefusal: boolean, accountPolicy: boolean): boolean;
+ /**
+  * Resolve the chain key for a concrete selector by specificity: exact model,
+  * longest matching wildcard, hinted role, then matching role keys with
+diff --git a/src/session/retry-fallback-chains.ts b/src/session/retry-fallback-chains.ts
+index 028551c..0ed25d6 100644
+--- a/src/session/retry-fallback-chains.ts
++++ b/src/session/retry-fallback-chains.ts
+@@ -1,5 +1,6 @@
+ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+ import type { Model } from "@oh-my-pi/pi-ai";
++import * as AIError from "@oh-my-pi/pi-ai/error";
+ import type { ModelRegistry } from "../config/model-registry";
+ import { cfgModelRoles } from "../config/model-settings";
+ import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+@@ -359,6 +360,41 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
+ 	}
+ }
+ 
++/**
++ * Whether a transient/capacity failure must be retried on the SAME model before
++ * any fallback is considered. A capability overload (`server_is_overloaded`,
++ * `overloaded_error`, 5xx, capacity, socket drop, …) says nothing about the
++ * current model's health: another model is not a fresh chance but an expensive
++ * detour that can burn a whole chain (issue #163: one Codex overload cascaded
++ * into 14 Sonnet turns). Same-model backoff is bounded by `retry.maxRetries`, so
++ * the chain is still consulted as the last resort once the budget is spent.
++ *
++ * Excludes the kinds whose own retry semantics differ:
++ * - `UsageLimit` — persistent account quota: waits for a reset or rotates a
++ *   credential, and is the reason `retry.fallbackOn`/fallback chains exist.
++ * - `ThinkingLoop` — a same-model resample signal owned by its redirect guard.
++ * - `Timeout` — provider-stated pacing; retry-after and sibling waits apply.
++ * - `StaleResponsesItem` — needs the provider session reset before replaying.
++ * - `MalformedFunctionCall` — has its own corrective retry ladder.
++ * - `ClassifierRefusal` — retrying the same model reproduces it; walking the
++ *   chain is the recovery.
++ * - `AccountPolicy` — credential-scoped denial; rotation is the recovery.
++ */
++export function retrySameModelFirst(
++	id: number | undefined,
++	usageLimit: boolean,
++	classifierRefusal: boolean,
++	accountPolicy: boolean,
++): boolean {
++	if (usageLimit || classifierRefusal || accountPolicy) return false;
++	if (AIError.is(id, AIError.Flag.UsageLimit)) return false;
++	if (AIError.is(id, AIError.Flag.ThinkingLoop)) return false;
++	if (AIError.is(id, AIError.Flag.Timeout)) return false;
++	if (AIError.is(id, AIError.Flag.StaleResponsesItem)) return false;
++	if (AIError.is(id, AIError.Flag.MalformedFunctionCall)) return false;
++	return AIError.is(id, AIError.Flag.Transient);
++}
++
+ /** Resolves the primary selector represented by a fallback-chain key. */
+ function getRetryFallbackPrimarySelector(
+ 	context: RetryFallbackResolutionContext,
+diff --git a/src/session/turn-recovery.ts b/src/session/turn-recovery.ts
+index a95fab3..27a6849 100644
+--- a/src/session/turn-recovery.ts
++++ b/src/session/turn-recovery.ts
+@@ -67,6 +67,7 @@ import {
+ 	type RetryFallbackSelector,
+ 	resolveRetryFallbackChainKey,
+ 	retryFallbackAdmits,
++	retrySameModelFirst,
+ 	type ServingModel,
+ 	validateRetryFallbackChains,
+ } from "./retry-fallback-chains";
+@@ -2731,6 +2732,14 @@ export class TurnRecovery {
+ 			/\bGoUsageLimitError\b/.test(errorMessage) &&
+ 			(!this.#hasReplayUnsafeOutput(message) || this.#unexecutedToolCallsReplaySafe(message));
+ 
++	// A capability overload is a transient provider fault, not a model problem:
++	// retrying the SAME model is one request away, while a fallback swap burns a
++	// chain hop and its cold cache (issue #163). The gate lifts once the retry
++	// budget is spent, so the chain keeps its last-resort consult below.
++	// `retry.fallbackOn` keeps its meaning: this is an additive veto.
++	const sameModelFirst =
++		!retryBudgetExhausted && retrySameModelFirst(id, AIError.is(id, AIError.Flag.UsageLimit), classifierRefusal, accountPolicyDenial);
++
+ 	if (!staleOpenAIResponsesReplayError && !switchedCredential && currentSelector) {
+ 		// The retry budget bounds same-model retries against a failing provider. A
+ 		// classifier refusal is not that: retrying the same model reproduces it, and
+@@ -2753,7 +2762,8 @@ export class TurnRecovery {
+ 			!sameModelSteerReplay &&
+ 			!waitForSiblingCredential &&
+ 			!refusalWalkRepeats &&
+-			!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
++			!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted) &&
++			!sameModelFirst
+ 		) {
+ 			if (classifierRefusal) {
+ 				this.#refusalWalkTried.add(refusalWalkKey);
 diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
 index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..46924f28f4e681e00bb9ec65547a200f8443570e 100644
 --- a/src/session/agent-session.ts
