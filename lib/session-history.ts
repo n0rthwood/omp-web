@@ -728,17 +728,16 @@ function metaFromEntry(entry: Record<string, unknown>, offset: number, end: numb
         if (block.type === "text") preview = appendPreview(preview, block.text);
         if (preview.length >= PREVIEW_CAP) break;
       }
-      if (message.role === "assistant" && !preview && toolNames.length > 0) {
-        meta.toolOnly = true;
-        // #135: tool-only turns get a taxonomy category; task spawns keep
-        // their call ids so the outline can pair the receipt's job statuses.
-        const category = toolCallCategory(content);
-        if (category) meta.toolCategory = category;
-        if (category === "task") {
-          const callIds = taskToolCallIds(content);
-          if (callIds.length > 0) meta.taskCallIds = callIds;
-        }
+      // #165: taxonomy runs for every assistant turn that called a tool, not
+      // only tool-only ones — a task spawn sharing its turn with visible text
+      // still needs its call ids so the outline can pair the receipt's jobs.
+      const category = toolCallCategory(content);
+      if (category) meta.toolCategory = category;
+      if (category === "task") {
+        const callIds = taskToolCallIds(content);
+        if (callIds.length > 0) meta.taskCallIds = callIds;
       }
+      if (message.role === "assistant" && !preview && toolNames.length > 0) meta.toolOnly = true;
     }
     if (message.role === "toolResult") {
       if (typeof message.toolCallId === "string") meta.toolCallId = message.toolCallId;
@@ -1177,9 +1176,11 @@ function outlineRole(meta: JournalRecordMeta): SessionOutlineEntry["role"] | nul
   if (meta.type === "message") {
     if (meta.role === "user") return "user";
     if (meta.role === "assistant") {
-      if (meta.toolOnly === true && meta.toolCategory) {
-        return meta.toolCategory === "task" ? "subagent" : meta.toolCategory;
-      }
+      // #165: a task spawn is an async row even when its turn also carries
+      // visible text; other families still require a tool-only turn, so an
+      // ordinary text turn that also called `read` stays an assistant row.
+      if (meta.toolCategory === "task") return "subagent";
+      if (meta.toolOnly === true && meta.toolCategory) return meta.toolCategory;
       return "assistant";
     }
     if (meta.role === "toolResult" && meta.isAskResult) return "ask";
