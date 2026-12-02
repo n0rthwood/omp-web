@@ -1,3 +1,20 @@
+omp-web (0.5.64) jammy; urgency=medium
+
+  * Outline: a `task` spawn that shares its assistant turn with visible text
+    now lists as a subagent row (#165). The outline taxonomy in
+    `metaFromEntry` ran only inside the tool-only branch, so a turn that both
+    spoke and spawned recorded no `toolCategory` / `taskCallIds`; `outlineRole`
+    then kept it an `assistant` row and `outlineEntryFromMeta` had nothing to
+    attach the paired receipt's `details.progress[]` jobs to — the whole
+    spawn→delivery window showed no subagent at all. The category now runs for
+    every assistant turn with tool calls (`toolOnly` is still set only when the
+    turn has no text) and `outlineRole` upgrades on `toolCategory === "task"`;
+    the other families still need a tool-only turn, so an ordinary text turn
+    that also called `read` stays an assistant row. `entryId` / `ordinal` /
+    `preview` are unchanged — the row is re-badged, not split.
+
+ -- JoySort Release Bot <release@joysort.cc>  Wed, 02 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.63) jammy; urgency=medium
 
   * Subagent model overrides are now visible and editable in the browser
