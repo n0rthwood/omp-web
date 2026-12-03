@@ -56,18 +56,19 @@ export function parseStaticMappingCreateInput(body: Record<string, unknown>): St
   const expiresAt = optionalString(body, "expiresAt");
   const projectRoot = optionalString(body, "projectRoot");
   const sourceRoot = optionalString(body, "sourceRoot");
-  let sourceKind: "generated" | "external" | undefined;
+  let sourceKind: "generated" | "external" | "temporary-source" | undefined;
   if ("sourceKind" in body) {
-    if (typeof body.sourceKind !== "string" || !STATIC_MAPPING_SOURCE_KINDS.includes(body.sourceKind as "generated" | "external")) {
-      throw new StaticMappingError("sourceKind must be generated or external", 400, "sourceKind");
+    if (typeof body.sourceKind !== "string" || !STATIC_MAPPING_SOURCE_KINDS.includes(body.sourceKind as "generated" | "external" | "temporary-source")) {
+      throw new StaticMappingError("sourceKind must be generated, external, or temporary-source", 400, "sourceKind");
     }
-    sourceKind = body.sourceKind as "generated" | "external";
+    sourceKind = body.sourceKind as "generated" | "external" | "temporary-source";
   }
-  if (projectRoot === undefined && sourceRoot === undefined && sourceKind !== "external") {
+  if (projectRoot === undefined && sourceRoot === undefined
+    && sourceKind !== "external" && sourceKind !== "temporary-source") {
     throw new StaticMappingError("projectRoot is required and must be an absolute path", 400, "projectRoot");
   }
-  if (sourceKind === "external" && sourceRoot === undefined) {
-    throw new StaticMappingError("sourceRoot is required for external mappings", 400, "sourceRoot");
+  if ((sourceKind === "external" || sourceKind === "temporary-source") && sourceRoot === undefined) {
+    throw new StaticMappingError("sourceRoot is required for source mappings", 400, "sourceRoot");
   }
   return {
     id: optionalString(body, "id"),

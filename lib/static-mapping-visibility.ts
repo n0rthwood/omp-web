@@ -24,7 +24,7 @@ type ProjectAnchored = Pick<StaticMappingRecord, "projectRoot">;
  */
 export function canManageStaticMapping(user: WebUser, mapping: ProjectAnchored & { sourceKind?: string }): boolean {
   if (isAdmin(user)) return true;
-  if (mapping.sourceKind === "external") return true;
+  if (mapping.sourceKind && mapping.sourceKind !== "generated") return true;
   const root = mapping.projectRoot;
   if (typeof root !== "string" || root.length === 0) return false;
   return isPathVisible(user, root);

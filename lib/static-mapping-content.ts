@@ -118,15 +118,7 @@ function parseRange(value: string | null, size: number): ByteRange | null | "inv
   return { start, end: Math.min(end, size - 1) };
 }
 
-/**
- * Static bytes are streamed without injecting a document policy. The server
- * never executes files under a mapping root.
- */
-export const STATIC_DOCUMENT_CSP = "";
-
-function isStaticDocumentType(_type: string): boolean {
-  return false;
-}
+/** Static bytes are streamed without a document policy and never executed. */
 
 function commonHeaders(stat: Stats, type: string): Headers {
   return new Headers({

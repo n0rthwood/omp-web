@@ -126,7 +126,7 @@ test("a granted user can read local static content without a project grant", asy
     params({ machineId: "joysort187", mappingId: "local-report", path: ["index.html"] }),
   );
   assert.equal(response.status, 200);
-  assert.match(response.headers.get("content-security-policy"), /script-src 'self'/);
+  assert.equal(response.headers.get("content-security-policy"), null);
 
   // The same row is NOT discoverable through the project-filtered management
   // list — discovery and direct serving are different boundaries.
@@ -160,7 +160,7 @@ test("a machine-granted user streams remote static bytes without forwarding brow
       params({ machineId: "gpu-1", mappingId: "remote-report", path: ["index.html"] }),
     );
     assert.equal(response.status, 200);
-    assert.match(response.headers.get("content-security-policy"), /script-src 'self'/);
+    assert.equal(response.headers.get("content-security-policy"), null);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "http://gpu-1.local/api/static/remote-report/index.html");
     const outbound = new Headers(calls[0].init.headers);
@@ -207,7 +207,7 @@ test("a bare mapping URL redirects to its index document", async (t) => {
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "<h1>html wins</h1>");
   assert.match(response.headers.get("content-type"), /text\/html/);
-  assert.match(response.headers.get("content-security-policy"), /script-src 'self'/);
+  assert.equal(response.headers.get("content-security-policy"), null);
 
   // Explicit asset paths keep their exact behavior.
   const explicit = await route.GET(
@@ -303,7 +303,7 @@ test("a directory path redirects to its index document and the document loads wi
   );
   assert.equal(document.status, 200);
   assert.match(document.headers.get("content-type"), /text\/html/);
-  assert.match(document.headers.get("content-security-policy"), /script-src 'self'/);
+  assert.equal(document.headers.get("content-security-policy"), null);
   assert.match(await document.text(), /id="customers"/);
 
   // The asset the page reaches through `../assets/site.css` is inside the
@@ -378,7 +378,7 @@ test("a bare remote mapping URL forwards the bare internal path and passes a rem
     );
     assert.equal(response.status, 200);
     assert.equal(await response.text(), "<h1>remote index</h1>");
-    assert.match(response.headers.get("content-security-policy"), /script-src 'self'/);
+    assert.equal(response.headers.get("content-security-policy"), null);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "http://gpu-1.local/api/static/remote-bare");
     const outbound = new Headers(calls[0].init.headers);

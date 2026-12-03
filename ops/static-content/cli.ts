@@ -86,7 +86,7 @@ function commandName(request: StaticContentCommandRequest): StaticContentCommand
   if (!["create", "list", "list-roots", "update", "renew", "revoke"].includes(first)) {
     throw new StaticMappingError("command must be create, list, list-roots, update, renew, or revoke", 400, "command");
   }
-  return first;
+  return first as StaticContentCommand;
 }
 
 function nestedInput(request: StaticContentCommandRequest): Record<string, unknown> | undefined {

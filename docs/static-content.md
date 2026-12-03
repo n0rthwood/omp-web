@@ -36,7 +36,8 @@ request and does not need browser credentials.
 
 Commands are `list-roots`, `create`, `list`, `update`, `renew`, and `revoke`.
 Use the `publicPath` returned by create/update/renew; never construct a host,
-origin, machine ID, or URL yourself.
+origin, machine ID, or URL yourself. Origin-relative links keep readers on the
+authenticated origin; hard-coded domains can force cross-domain re-authentication.
 
 ### Generated mapping
 
@@ -64,21 +65,23 @@ printf '%s\n' '{"command":"create","label":"published-report","sourceKind":"exte
 
 External mappings do not require `projectRoot` or a project grant. Their
 metadata includes `sourceRoot`, `sourceKind: "external"`, and `publicPath`;
-there is no generated `writeDir`. They may be persistent or temporary. A
-temporary external mapping has `lifecycle: "temporary"` and a positive TTL,
-with a hard maximum of 24 hours:
+there is no generated `writeDir`. They may be persistent or temporary.
+
+For a temporary source directory such as `src` outside the allowed roots, use
+`sourceKind: "temporary-source"`. It is always temporary and has a hard
+maximum of 24 hours:
 
 ```sh
-printf '%s\n' '{"command":"create","label":"review","sourceKind":"external","sourceRoot":"/opt/report/review-42","lifecycle":"temporary","ttlSeconds":86400}' \
+printf '%s\n' '{"command":"create","label":"src-review","sourceKind":"temporary-source","sourceRoot":"/opt/workspace/project/src","entryFile":"index.html","ttlSeconds":86400}' \
   | bun --bun "$STATIC_CONTENT_CLI"
 ```
 
-Temporary external mappings cannot become persistent. Renew them with the
+Temporary-source mappings cannot become persistent. Renew them with the
 dedicated command; renewal may reactivate an expired mapping and never changes
 or deletes the source directory:
 
 ```sh
-printf '%s\n' '{"command":"renew","id":"review","ttlSeconds":3600}' \
+printf '%s\n' '{"command":"renew","id":"src-review","ttlSeconds":3600}' \
   | bun --bun "$STATIC_CONTENT_CLI"
 ```
 
@@ -106,12 +109,14 @@ The authenticated API is the Settings/Gateway management surface:
   as applicable, plus `publicPath`.
 - `POST /api/static-mappings` accepts generated fields or external
   `{ "sourceKind":"external", "sourceRoot":"/opt/report/run-1", "entryFile":"index.html" }`.
-  Add `lifecycle:"temporary"` and `ttlSeconds` (maximum 86400) for a
-  temporary external mapping.
+  External mappings may be persistent or temporary. Use
+  `sourceKind:"temporary-source"` for a source directory outside the allowed
+  roots; it is always temporary and has a maximum TTL of 86400 seconds.
 - `GET/PATCH /api/static-mappings/:id` reads or updates supported metadata;
-  temporary external mappings cannot become persistent.
-- `POST /api/static-mappings/:id/renew` renews a temporary external mapping,
-  including an expired one. Its optional `ttlSeconds` is capped at 86400.
+  temporary-source mappings cannot become persistent.
+- `POST /api/static-mappings/:id/renew` renews a temporary external or
+  temporary-source mapping, including an expired one. Its optional
+  `ttlSeconds` is capped at 86400.
 - `DELETE /api/static-mappings/:id?content=retain` revokes a mapping. External
   source paths are never deleted; generated mappings retain `retain|delete`.
 - `GET /api/static/:mappingId/:asset...` is the authenticated machine route;
@@ -125,8 +130,8 @@ code; omp-web only streams bytes.
 
 ## Report folder and symlink workflow
 
-Prepare a report folder under `/opt/report`, link assets from another approved
-location, and register the report folder directly:
+Prepare a report folder under `/opt/report`, link assets from any location, and
+register the report folder directly:
 
 ```sh
 mkdir -p /opt/report/customer-42

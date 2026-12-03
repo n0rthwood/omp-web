@@ -55,6 +55,7 @@ async function gateStaticMappingCreate(
   }
 
   let parsed: ReturnType<typeof parseStaticMappingCreateInput>;
+  let projectRoot: string;
   try {
     parsed = parseStaticMappingCreateInput(body);
   } catch (error) {

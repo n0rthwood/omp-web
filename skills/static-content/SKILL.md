@@ -9,7 +9,7 @@ Use this skill when the user needs HTML, CSS, JavaScript, images, reports, or
 other static bytes served by omp-web. There are two mapping modes:
 
 - **Generated mappings** store content below the server-managed agent static
-a  directory. They retain the existing project-aware behavior.
+  directory. They retain the existing project-aware behavior.
 - **External mappings** bind a directory that an operator has explicitly put
   under an allowed root. They are useful for reports and other files produced
   outside the agent static directory. External mappings are machine-managed;
@@ -28,23 +28,27 @@ its source directory has passed the registration check.
 - Generated mappings use the returned `writeDir`; never guess the server's
   storage directory. External mappings use their existing `sourceRoot` and do
   not return a writable directory.
-- External `sourceRoot` must be an absolute directory lexically below one of
-  the operator's allowed roots. The default roots are `/opt/imagedb` and
-  `/opt/report`; operators may override them with `OMP_WEB_STATIC_ALLOWED_ROOTS`
-  (a path-list separated by the platform path separator). Registration is the
-  boundary: do not assume a project grant or attempt to add another root.
-- Use `sourceKind: "external"` with an absolute `sourceRoot` for an
-  operator-approved directory. A temporary external mapping uses
-  `lifecycle: "temporary"` and a positive TTL; it is capped at 24 hours and
-  cannot become persistent.
-- Expiry and revoke of an external mapping only unbind metadata. They never
+- External `sourceRoot` must be an absolute directory below one of the
+  operator's allowed roots. The default roots are `/opt/imagedb` and
+  `/opt/report`; operators may override them with
+  `OMP_WEB_STATIC_ALLOWED_ROOTS` (the platform path-list separator). This
+  registration check is the only external-directory boundary.
+- Use `sourceKind: "external"` for an operator-approved directory. External
+  mappings may be persistent or temporary. Use
+  `sourceKind: "temporary-source"` for a source directory such as `src`
+  outside the allowed roots; it is always temporary and capped at 24 hours.
+- Once registered, an external mapping serves all files and symlink targets
+  normally. Do not scan or filter the mapped directory.
+- Expiry and revoke of any external mapping only unbind metadata. They never
   delete `sourceRoot`, files, or symlink targets. For generated mappings, use
   the explicit content behavior documented below.
 - The local CLI is a same-user session-host API. It does not make an HTTP
   request and never needs browser credentials. HTTP examples require the
   current authenticated origin and normal auth/session path.
 - Generated output must use relative asset links or origin-relative
-  `/static/...` links. Never hard-code a hostname or protocol URL.
+  `/static/...` links. Never hard-code a hostname or protocol URL. An
+  origin-relative link keeps the reader on the authenticated origin; a
+  hard-coded domain can force cross-domain re-authentication.
 - In the final response, return only the returned `publicPath` link.
 
 ## Primary CLI path
@@ -122,30 +126,31 @@ printf '%s\n' '{"command":"create","label":"published-report","sourceKind":"exte
 
 The source directory must already exist and be below an allowed root. The
 response reports `sourceRoot`, `sourceKind`, and `publicPath`; it does not
-provide a `writeDir` for an external source. Symlinks inside the directory are
-served as ordinary filesystem links, including targets reached outside the
-source directory, subject to the operator's allowed-root registration model.
+provide a generated `writeDir` for an external source. Symlinks inside the
+directory are served as ordinary filesystem links, including targets reached
+outside the source directory.
 
 External mappings do not require `projectRoot`. They may be persistent or
 temporary. Revoke them with `content: "retain"` (or omit `content`); external
 source paths are always retained.
 
-### Temporary external directory and renewal
+### Temporary source directory and renewal
 
-Use an external source with `lifecycle: "temporary"` when the source should be
-available only for a short window. The server caps the lifetime at 24 hours:
+Use `sourceKind: "temporary-source"` for a source directory such as `src`
+that is not under an allowed root. It is always temporary and the server caps
+its lifetime at 24 hours:
 
 ```sh
-printf '%s\n' '{"command":"create","label":"review","sourceKind":"external","sourceRoot":"/opt/report/review-42","lifecycle":"temporary","ttlSeconds":86400}' \
+printf '%s\n' '{"command":"create","label":"src-review","sourceKind":"temporary-source","sourceRoot":"/opt/workspace/project/src","entryFile":"index.html","ttlSeconds":86400}' \
   | bun --bun "$STATIC_CONTENT_CLI"
 ```
 
-A temporary external mapping cannot be changed to `persistent`. Renew it with
-its dedicated command; renewal may reactivate an expired mapping but never
-modifies or deletes the source directory:
+It cannot be changed to `persistent`. Renew it with its dedicated command;
+renewal may reactivate an expired mapping but never modifies or deletes the
+source directory:
 
 ```sh
-printf '%s\n' '{"command":"renew","id":"review","ttlSeconds":3600}' \
+printf '%s\n' '{"command":"renew","id":"src-review","ttlSeconds":3600}' \
   | bun --bun "$STATIC_CONTENT_CLI"
 ```
 
@@ -178,13 +183,14 @@ project-aware visibility.
   `publicPath` where applicable.
 - `POST /api/static-mappings` accepts generated fields or an external
   `{ "sourceKind":"external", "sourceRoot":"/opt/report/run-1", "entryFile":"index.html" }`.
-  A temporary external source also sets `lifecycle:"temporary"` and a positive
-  `ttlSeconds` (maximum 86400).
+  External mappings may be persistent or temporary. Use
+  `sourceKind:"temporary-source"` for a source directory outside the allowed
+  roots; it is always temporary and has a maximum TTL of 86400 seconds.
 - `GET/PATCH /api/static-mappings/:id` reads or updates supported metadata.
-  Temporary external mappings cannot become persistent.
-- `POST /api/static-mappings/:id/renew` renews a temporary external mapping
-  and may reactivate an expired one. Its optional `ttlSeconds` is capped at
-  86400.
+  Temporary-source mappings cannot become persistent.
+- `POST /api/static-mappings/:id/renew` renews a temporary external or
+  temporary-source mapping and may reactivate an expired one. Its optional
+  `ttlSeconds` is capped at 86400.
 - `DELETE /api/static-mappings/:id?content=retain` revokes a mapping. External
   source paths are never deleted; generated mappings retain their existing
   `retain|delete` behavior.

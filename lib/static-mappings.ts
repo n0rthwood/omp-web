@@ -6,7 +6,7 @@
 export const STATIC_MAPPING_LIFECYCLES = ["persistent", "temporary"] as const;
 export type StaticMappingLifecycle = typeof STATIC_MAPPING_LIFECYCLES[number];
 
-export const STATIC_MAPPING_SOURCE_KINDS = ["generated", "external"] as const;
+export const STATIC_MAPPING_SOURCE_KINDS = ["generated", "external", "temporary-source"] as const;
 export type StaticMappingSourceKind = typeof STATIC_MAPPING_SOURCE_KINDS[number];
 
 export const STATIC_MAPPING_STATES = ["active", "revoked", "expired"] as const;

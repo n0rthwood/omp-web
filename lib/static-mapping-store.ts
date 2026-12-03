@@ -10,7 +10,7 @@ import {
   unlinkSync,
   type Stats,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@oh-my-pi/pi-coding-agent";
 import { withFileLockSync, writePrivateFileAtomicSync } from "./atomic-file";
@@ -136,7 +136,7 @@ export function getStaticAllowedRoots(): string[] {
   const raw = process.env[STATIC_ALLOWED_ROOTS_ENV];
   const values = raw === undefined || raw.trim() === ""
     ? [...DEFAULT_STATIC_ALLOWED_ROOTS]
-    : raw.split(/[,\n]/g);
+    : raw.split(delimiter);
   return [...new Set(values.map(normalizeAllowedRoot).filter((value): value is string => value !== null))];
 }
 
@@ -151,16 +151,16 @@ function sourceRootAllowed(sourceRoot: string): boolean {
   });
 }
 
-function normalizeSourceRoot(input: unknown): string {
+function normalizeSourceRoot(input: unknown, requireAllowedRoot = true): string {
   if (typeof input !== "string" || input.trim().length === 0 || input.length > MAX_SOURCE_ROOT_LENGTH) {
-    throw new StaticMappingError("sourceRoot must be an absolute allowed directory", 400, "sourceRoot");
+    throw new StaticMappingError("sourceRoot must be an absolute directory", 400, "sourceRoot");
   }
   const trimmed = input.trim();
   if (!trimmed.startsWith("/") || /[\\\u0000]/.test(trimmed)) {
     throw new StaticMappingError("sourceRoot must be an absolute path", 400, "sourceRoot");
   }
   const normalized = resolve(trimmed);
-  if (!sourceRootAllowed(normalized)) {
+  if (requireAllowedRoot && !sourceRootAllowed(normalized)) {
     throw new StaticMappingError("sourceRoot is outside the configured static roots", 400, "sourceRoot");
   }
   try {
@@ -388,16 +388,18 @@ function parseStoredRecord(value: unknown): StaticMappingRecord | null {
     projectRoot = undefined;
   }
   let sourceRoot: string | undefined;
-  const sourceKind: StaticMappingSourceKind = record.sourceKind === "external" ? "external" : "generated";
-  if (sourceKind === "external" && typeof record.sourceRoot === "string") {
+  const sourceKind: StaticMappingSourceKind = record.sourceKind === "temporary-source"
+    ? "temporary-source"
+    : record.sourceKind === "external" ? "external" : "generated";
+  if (sourceKind !== "generated" && typeof record.sourceRoot === "string") {
     try {
       const normalized = resolve(record.sourceRoot);
-      if (sourceRootAllowed(normalized)) sourceRoot = normalized;
+      if (normalized.startsWith("/") && !/[\\\u0000]/.test(normalized)) sourceRoot = normalized;
     } catch {
       sourceRoot = undefined;
     }
   }
-  if (sourceKind === "external" && !sourceRoot) return null;
+  if (sourceKind !== "generated" && !sourceRoot) return null;
   return {
     id: record.id,
     label: typeof record.label === "string" && record.label.length > 0
@@ -552,23 +554,29 @@ function removeMappingContent(id: string): boolean {
   }
 }
 
-function parseCreateExpiry(input: StaticMappingCreateInput, lifecycle: StaticMappingLifecycle, nowMs: number, external = false): string | undefined {
-  if (external && lifecycle === "persistent") {
-    throw new StaticMappingError("external source mappings must be temporary", 400, "lifecycle");
+function parseCreateExpiry(
+  input: StaticMappingCreateInput,
+  lifecycle: StaticMappingLifecycle,
+  nowMs: number,
+  sourceKind: StaticMappingSourceKind = "generated",
+): string | undefined {
+  if (sourceKind === "temporary-source" && lifecycle === "persistent") {
+    throw new StaticMappingError("temporary source mappings must be temporary", 400, "lifecycle");
   }
   if (lifecycle === "persistent") return undefined;
   if (input.ttlSeconds !== undefined && input.expiresAt !== undefined) {
     throw new StaticMappingError("provide ttlSeconds or expiresAt, not both", 400, "expiresAt");
   }
-  const maxMs = nowMs + (external ? MAX_EXTERNAL_TTL_SECONDS : MAX_TTL_SECONDS) * 1000;
+  const shortLived = sourceKind === "temporary-source" || sourceKind === "external";
+  const maxMs = nowMs + (shortLived ? MAX_EXTERNAL_TTL_SECONDS : MAX_TTL_SECONDS) * 1000;
   if (input.ttlSeconds !== undefined) {
     const ttl = ttlExpiry(input.ttlSeconds, nowMs);
-    if (external && Date.parse(ttl) > maxMs) throw new StaticMappingError("external source TTL cannot exceed 24 hours", 400, "ttlSeconds");
+    if (shortLived && Date.parse(ttl) > maxMs) throw new StaticMappingError("source mapping TTL cannot exceed 24 hours", 400, "ttlSeconds");
     return ttl;
   }
   if (input.expiresAt !== undefined) {
     const expiry = parseIsoDate(input.expiresAt, "expiresAt");
-    if (external && Date.parse(expiry) > maxMs) throw new StaticMappingError("external source TTL cannot exceed 24 hours", 400, "expiresAt");
+    if (shortLived && Date.parse(expiry) > maxMs) throw new StaticMappingError("source mapping TTL cannot exceed 24 hours", 400, "expiresAt");
     return expiry;
   }
   return defaultExpiry(nowMs);
@@ -608,7 +616,7 @@ function toRecordResponse(record: StaticMappingRecord): StaticMapping {
   return {
     ...cloneRecord(record),
     persistent: record.lifecycle === "persistent",
-    writeDir: record.sourceKind === "external" ? (record.sourceRoot as string) : getStaticMappingRoot(record.id),
+    writeDir: record.sourceKind === "generated" ? getStaticMappingRoot(record.id) : (record.sourceRoot as string),
     publicPath: `/static/${encodeURIComponent(machineId)}/${encodeURIComponent(record.id)}/${entrySegments.join("/")}`,
   };
 }
@@ -640,7 +648,7 @@ export function sweepExpiredStaticMappings(nowMs = Date.now()): number {
       && Date.parse(mapping.expiresAt) <= nowMs,
     );
     const staleExpired = mappings.filter((mapping) =>
-      mapping.state === "expired" && !mapping.contentRetained && mapping.sourceKind !== "external");
+      mapping.state === "expired" && !mapping.contentRetained && mapping.sourceKind === "generated");
     if (expired.length === 0) {
       for (const mapping of staleExpired) removeMappingContent(mapping.id);
       return 0;
@@ -651,13 +659,13 @@ export function sweepExpiredStaticMappings(nowMs = Date.now()): number {
       ? {
         ...mapping,
         state: "expired" as const,
-        contentRetained: mapping.sourceKind === "external" ? true : false,
+        contentRetained: mapping.sourceKind !== "generated",
         updatedAt: now,
       }
       : mapping);
     writeMappingsFile(next);
     for (const mapping of [...expired, ...staleExpired]) {
-      if (mapping.sourceKind !== "external") removeMappingContent(mapping.id);
+      if (mapping.sourceKind === "generated") removeMappingContent(mapping.id);
     }
     return expired.length;
   });
@@ -680,21 +688,26 @@ export function createStaticMapping(input: StaticMappingCreateInput): StaticMapp
   const id = input.id === undefined ? randomUUID().replace(/_/g, "-") : input.id;
   validateStaticMappingId(id);
   const hasTemporaryFields = input.ttlSeconds !== undefined || input.expiresAt !== undefined;
-  const external = input.sourceKind === "external" || input.sourceRoot !== undefined;
-  const sourceKind: StaticMappingSourceKind = external ? "external" : "generated";
-  const lifecycle = lifecycleFromInput(input.lifecycle, input.persistent, "temporary", hasTemporaryFields);
+  const sourceKind: StaticMappingSourceKind = input.sourceRoot !== undefined
+    ? input.sourceKind === "temporary-source" ? "temporary-source" : "external"
+    : input.sourceKind ?? "generated";
+  const sourceMapping = sourceKind !== "generated";
+  const lifecycleFallback = sourceKind === "external" ? "persistent" : "temporary";
+  const lifecycle = lifecycleFromInput(input.lifecycle, input.persistent, lifecycleFallback, hasTemporaryFields);
   const label = normalizeLabel(input.label, id);
   const entryFile = normalizeEntryFile(input.entryFile);
   const sessionId = normalizeSessionId(input.sessionId);
-  const sourceRoot = external ? normalizeSourceRoot(input.sourceRoot) : undefined;
-  const projectRoot = external ? undefined : normalizeStaticProjectRoot(input.projectRoot);
-  const expiresAt = parseCreateExpiry(input, lifecycle, nowMs, external);
+  const sourceRoot = sourceMapping
+    ? normalizeSourceRoot(input.sourceRoot, sourceKind !== "temporary-source")
+    : undefined;
+  const projectRoot = sourceMapping ? undefined : normalizeStaticProjectRoot(input.projectRoot);
+  const expiresAt = parseCreateExpiry(input, lifecycle, nowMs, sourceKind);
   return withFileLockSync(mappingLockPath(), () => {
     const mappings = readMappingsFile();
     if (mappings.some((mapping) => mapping.id === id)) {
       throw new StaticMappingError("mapping id already exists", 409, "id");
     }
-    if (!external) ensureMappingRoot(id, true);
+    if (!sourceMapping) ensureMappingRoot(id, true);
     const now = new Date(nowMs).toISOString();
     const mapping: StaticMappingRecord = {
       id,
@@ -714,7 +727,7 @@ export function createStaticMapping(input: StaticMappingCreateInput): StaticMapp
     try {
       writeMappingsFile([...mappings, mapping]);
     } catch (error) {
-      if (!external) removeMappingContent(id);
+      if (!sourceMapping) removeMappingContent(id);
       throw error;
     }
     return cloneRecord(mapping);
@@ -740,25 +753,29 @@ export function updateStaticMapping(id: string, input: StaticMappingPatchInput):
     const lifecycle = clearsExpiry
       ? "persistent"
       : lifecycleFromInput(input.lifecycle, input.persistent, current.lifecycle, hasTemporaryFields);
-    if (current.sourceKind === "external" && lifecycle === "persistent") {
-      throw new StaticMappingError("external source mappings must be temporary", 400, "lifecycle");
+    if (current.sourceKind === "temporary-source" && lifecycle === "persistent") {
+      throw new StaticMappingError("temporary source mappings must be temporary", 400, "lifecycle");
     }
     const label = normalizeLabel(input.label, current.label);
     const entryFile = normalizeEntryFile(input.entryFile ?? current.entryFile);
     const expiresAt = parsePatchExpiry(input, lifecycle, current, nowMs);
-    if (current.sourceKind === "external" && expiresAt && Date.parse(expiresAt) > nowMs + MAX_EXTERNAL_TTL_SECONDS * 1000) {
-      throw new StaticMappingError("external source TTL cannot exceed 24 hours", 400, "expiresAt");
+    if (current.sourceKind !== "generated" && lifecycle === "temporary" && expiresAt
+      && Date.parse(expiresAt) > nowMs + MAX_EXTERNAL_TTL_SECONDS * 1000) {
+      throw new StaticMappingError("source mapping TTL cannot exceed 24 hours", 400, "expiresAt");
     }
     const reactivating = current.state === "expired"
-      && expiresAt !== undefined && Date.parse(expiresAt) > nowMs;
-    if (reactivating && current.sourceKind !== "external") ensureMappingRoot(id);
+      && (
+        (lifecycle === "persistent" && current.sourceKind !== "temporary-source")
+        || (expiresAt !== undefined && Date.parse(expiresAt) > nowMs)
+      );
+    if (reactivating && current.sourceKind === "generated") ensureMappingRoot(id);
     const updated: StaticMappingRecord = {
       ...current,
       label,
       lifecycle,
       entryFile,
       state: reactivating ? "active" : current.state,
-      contentRetained: current.sourceKind === "external" ? true : reactivating ? true : current.contentRetained,
+      contentRetained: current.sourceKind !== "generated" ? true : reactivating ? true : current.contentRetained,
       updatedAt: new Date(nowMs).toISOString(),
       ...(expiresAt ? { expiresAt } : {}),
     };
@@ -776,8 +793,8 @@ export function renewStaticMapping(id: string, ttlSeconds = DEFAULT_TTL_SECONDS)
     const mappings = readMappingsFile();
     const current = mappings.find((mapping) => mapping.id === id);
     if (!current) return null;
-    if (current.sourceKind !== "external") {
-      throw new StaticMappingError("only external source mappings can be renewed", 400, "id");
+    if (current.sourceKind === "generated" || current.lifecycle === "persistent") {
+      throw new StaticMappingError("only temporary source mappings can be renewed", 400, "id");
     }
     const nowMs = Date.now();
     const updated: StaticMappingRecord = {
@@ -811,24 +828,22 @@ export function revokeStaticMapping(id: string, content: "delete" | "retain" = "
       state: "revoked",
       revokedAt: current.revokedAt ?? now,
       updatedAt: now,
-      contentRetained: content === "delete" ? false : current.contentRetained,
+      contentRetained: current.sourceKind === "generated" && content === "delete"
+        ? false : current.contentRetained,
     };
     // Revocation is an unbind operation: remove metadata first so a failed
     // content delete cannot leave an active mapping behind.
     writeMappingsFile(mappings.filter((mapping) => mapping.id !== id));
-    const contentDeleted = current.sourceKind === "external" ? false : content === "delete" ? removeMappingContent(id) : false;
+    const contentDeleted = current.sourceKind === "generated" && content === "delete" ? removeMappingContent(id) : false;
     return { mapping: cloneRecord(snapshot), contentDeleted };
   });
 }
 
 /**
- * Resolve an existing file while enforcing registered active state, realpath
- * containment, and symlink rejection. This is the only fs path resolver used
- * by the internal and public static routes. A bare mapping URL resolves to
- * index.html, then index.htm; any other path resolves to the exact file, then
- * `<path>.html` / `<path>.htm` when it carries no extension, then
- * `<path>/index.html` / `<path>/index.htm`. If nothing matches it resolves to
- * null (404). Directories are never listed.
+ * Resolve an existing file while enforcing registered active state. Generated
+ * mappings retain realpath containment; external mappings deliberately serve
+ * symlink targets normally. A bare mapping URL resolves to index.html, then
+ * index.htm; any other path resolves to the exact file, then HTML fallbacks.
  *
  * `resolvedSegments` is the candidate that matched. It is longer than the
  * request when an index file was appended, which is how callers know a
@@ -847,14 +862,14 @@ export function resolveStaticMappingFile(
   if (segments.length > 0) validateStaticAssetSegments(segments);
   const mapping = getStaticMapping(id);
   if (!mapping || mapping.state !== "active" || !mapping.contentRetained) return null;
-  const external = mapping.sourceKind === "external";
-  const root = external ? mapping.sourceRoot as string : getStaticMappingRoot(id);
+  const generated = mapping.sourceKind === "generated";
+  const root = generated ? getStaticMappingRoot(id) : mapping.sourceRoot as string;
   let realRoot: string;
   let realStaticRoot: string | undefined;
   try {
     const rootStat = lstatSync(root);
-    if (!rootStat.isDirectory() || (!external && rootStat.isSymbolicLink())) return null;
-    if (!external) {
+    if (!rootStat.isDirectory() || (generated && rootStat.isSymbolicLink())) return null;
+    if (generated) {
       const staticRootPath = resolve(getStaticRootPath());
       const staticRootStat = lstatSync(staticRootPath);
       if (!staticRootStat.isDirectory() || staticRootStat.isSymbolicLink()) return null;
@@ -864,7 +879,7 @@ export function resolveStaticMappingFile(
   } catch {
     return null;
   }
-  if (!external) {
+  if (generated) {
     const rootRel = relative(realStaticRoot as string, realRoot);
     if (rootRel.startsWith("..") || isAbsolute(rootRel) || rootRel === "") return null;
   }
@@ -878,7 +893,7 @@ export function resolveStaticMappingFile(
     } catch {
       continue;
     }
-    if (!external) {
+    if (generated) {
       const rel = relative(realRoot, realFile);
       if (rel.startsWith("..") || isAbsolute(rel) || rel === "") continue;
     }
