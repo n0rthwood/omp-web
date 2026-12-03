@@ -128,7 +128,10 @@ export function resolveLocalFilePath(filePath: string | undefined, baseDir?: str
   // Tool write/edit arguments are filesystem paths, not URI destinations.
   // Keep drive-letter paths (for example C:\repo\file.ts) in the
   // filesystem path branch below.
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(filePath)) {
+  const isWindowsDrivePath = /^[a-zA-Z]:[\\/]/.test(filePath);
+  const hasUriScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(filePath);
+  const isLineReference = /(?:^|[/\\])[^/\\:]+:\d+(?::\d+)?$/.test(filePath);
+  if (!isWindowsDrivePath && hasUriScheme && !isLineReference) {
     return null;
   }
 
