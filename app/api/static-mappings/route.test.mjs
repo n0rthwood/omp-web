@@ -20,6 +20,7 @@ const ENV_KEYS = [
   "OMP_WEB_STATIC_MAPPINGS_FILE",
   "OMP_WEB_STATIC_ROOT",
   "OMP_WEB_MACHINE_ID",
+  "OMP_WEB_STATIC_ALLOWED_ROOTS",
 ];
 const SAVED_ENV = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
 
@@ -43,6 +44,7 @@ function setup() {
   process.env.OMP_WEB_STATIC_ROOT = join(dir, "static");
   process.env.OMP_WEB_MACHINE_ID = "joysort187";
   delete process.env.OMP_WEB_PASSWORD;
+  delete process.env.OMP_WEB_STATIC_ALLOWED_ROOTS;
   globalThis.__ompWebUsersCache = undefined;
   globalThis.__ompWebSessions = undefined;
   globalThis.__ompWebMachinesCache = undefined;
@@ -324,4 +326,43 @@ test("GET list orders rows by createdAt descending with malformed dates last", a
   const response = await route.GET(request("/api/static-mappings", { cookie: await loginAs("alice") }));
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).mappings.map((m) => m.id), ["row-new", "row-old", "row-bad-date"]);
+});
+
+test("POST renew reactivates an expired temporary-source mapping without touching its source", async (t) => {
+  t.after(restoreEnv);
+  const dir = setup();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await seed();
+  const { mappings } = await loadLibs();
+  const source = join(dir, "outside-allowlist");
+  mkdirSync(source);
+  writeFileSync(join(source, "report.txt"), "source bytes");
+  const mapping = mappings.createStaticMapping({
+    id: "route-renew-source",
+    sourceRoot: source,
+    sourceKind: "temporary-source",
+    ttlSeconds: 1,
+  });
+  assert.equal(mappings.sweepExpiredStaticMappings(Date.parse(mapping.expiresAt) + 1), 1);
+  assert.equal(mappings.getStaticMapping(mapping.id).state, "expired");
+
+  const renewRoute = await jiti.import("./[id]/renew/route.ts");
+  const cookie = await loginAs("root");
+  const response = await renewRoute.POST(
+    request("/api/static-mappings/route-renew-source/renew", {
+      method: "POST",
+      cookie,
+      body: { ttlSeconds: 60 },
+    }),
+    params({ id: mapping.id }),
+  );
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.mapping.id, mapping.id);
+  assert.equal(body.mapping.state, "active");
+  assert.equal(body.mapping.lifecycle, "temporary");
+  assert.equal(body.mapping.sourceKind, "temporary-source");
+  assert.equal(body.mapping.writeDir, source);
+  assert.ok(Date.parse(body.mapping.expiresAt) > Date.now());
+  assert.equal(readFileSync(join(source, "report.txt"), "utf8"), "source bytes");
 });
