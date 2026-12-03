@@ -915,7 +915,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     let messagesLoaded = false;
     try {
       if (showLoading) setLoading(true);
-      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tail: String(INITIAL_HISTORY_WINDOW) });
+      const params = new URLSearchParams({ deferThinking: "1", tail: String(INITIAL_HISTORY_WINDOW) });
       if (boundaryAnchor) params.set("anchor", JSON.stringify(boundaryAnchor));
       const res = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sid)}?${params}`));
       if (res.status === 404) {
@@ -978,7 +978,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const deltaAnchor = page.anchor;
         let firstPage = true;
         for (;;) {
-          const deltaParams = new URLSearchParams({ deferThinking: "1", deferMedia: "1", limit: "100" });
+          const deltaParams = new URLSearchParams({ deferThinking: "1", limit: "100" });
           if (afterCursor) deltaParams.set("after", afterCursor);
           deltaParams.set("anchor", JSON.stringify(deltaAnchor));
           const deltaRes = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sid)}/context?${deltaParams}`));
@@ -1133,7 +1133,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const loadContext = useCallback(async (sid: string, leafId: string | null) => {
     const generation = historyLoadGenRef.current;
     try {
-      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tail: String(INITIAL_HISTORY_WINDOW) });
+      const params = new URLSearchParams({ deferThinking: "1", tail: String(INITIAL_HISTORY_WINDOW) });
       if (leafId) params.set("leafId", leafId);
       const url = apiPath(`/api/sessions/${encodeURIComponent(sid)}/context?${params}`);
       const res = await fetch(url);
@@ -1202,7 +1202,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     try {
       const params = new URLSearchParams({
         deferThinking: "1",
-        deferMedia: "1",
         before: base.headEntryId,
         limit: String(EARLIER_PAGE_SIZE),
         anchor: JSON.stringify(base.anchor),
@@ -1303,7 +1302,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         around: entryId,
         limit: String(EARLIER_PAGE_SIZE),
         deferThinking: "1",
-        deferMedia: "1",
       });
       if (anchor) params.set("anchor", JSON.stringify(anchor));
       if (leafId !== null) params.set("leafId", leafId);
@@ -1383,7 +1381,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     try {
       const params = new URLSearchParams({
         deferThinking: "1",
-        deferMedia: "1",
         before: base.headEntryId,
         limit: String(EARLIER_PAGE_SIZE),
         anchor: JSON.stringify(base.anchor),

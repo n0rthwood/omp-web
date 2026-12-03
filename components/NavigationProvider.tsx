@@ -260,7 +260,7 @@ export function NavigationProvider({ children }: { children: React.ReactNode }):
       let res: Response;
       try {
         // Navigation consumes only info; never pull full transcript bodies.
-        res = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sessionId)}?tail=1&deferThinking=1&deferMedia=1`, machineId), { cache: "no-store" });
+        res = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sessionId)}?tail=1&deferThinking=1`, machineId), { cache: "no-store" });
       } catch {
         throw new NavOfflineError(`Machine unreachable: ${machineId}`);
       }

@@ -317,13 +317,30 @@ export function applyRefreshedWindow(
   const durableCount = Math.min(prevEntryIds.length, prevMessages.length);
   const live = prevMessages.slice(durableCount);
   const known = new Set(prevEntryIds);
+  // A deferred durable copy can omit tool-result images even though the live
+  // copy still has them. Keep those images on the one durable row while the
+  // bounded window retires its live counterpart.
+  const liveByKey = new Map<string, AgentMessage[]>();
+  for (const message of live) {
+    const key = messageContentKey(message);
+    const candidates = liveByKey.get(key);
+    if (candidates) candidates.push(message);
+    else liveByKey.set(key, [message]);
+  }
+  const messages = windowMessages.map((message, index) => {
+    const id = windowEntryIds[index];
+    if (typeof id !== "string" || known.has(id)) return message;
+    const key = messageContentKey(message);
+    const liveMatch = liveByKey.get(key)?.shift();
+    return mergeToolResultImages(message, liveMatch);
+  });
   // Multiplicity-aware promotion by NEWLY durable entries only: one new
   // durable copy retires exactly one live copy.
   const promotedCounts = new Map<string, number>();
-  for (let index = 0; index < windowMessages.length; index += 1) {
+  for (let index = 0; index < messages.length; index += 1) {
     const id = windowEntryIds[index];
     if (typeof id !== "string" || known.has(id)) continue;
-    const key = messageContentKey(windowMessages[index]);
+    const key = messageContentKey(messages[index]);
     promotedCounts.set(key, (promotedCounts.get(key) ?? 0) + 1);
   }
   let cut = -1;
@@ -338,7 +355,25 @@ export function applyRefreshedWindow(
   const kept = live.slice(cut + 1).filter(
     (message) => !(message.role === "custom" && message.customType === "command"),
   );
-  return { messages: [...windowMessages, ...kept], entryIds: [...windowEntryIds] };
+  return { messages: [...messages, ...kept], entryIds: [...windowEntryIds] };
+}
+
+function mergeToolResultImages(durable: AgentMessage, live: AgentMessage | undefined): AgentMessage {
+  if (durable.role !== "toolResult" || live?.role !== "toolResult") return durable;
+  const liveImages = live.content.filter((block) => block.type === "image");
+  if (liveImages.length === 0) return durable;
+  const existing = new Set(
+    durable.content
+      .filter((block) => block.type === "image")
+      .map((block) => JSON.stringify(block)),
+  );
+  const additions = liveImages.filter((block) => {
+    const key = JSON.stringify(block);
+    if (existing.has(key)) return false;
+    existing.add(key);
+    return true;
+  });
+  return additions.length === 0 ? durable : { ...durable, content: [...durable.content, ...additions] };
 }
 
 /** Latest-wins guard (#124): true when a refresh response may install. */
