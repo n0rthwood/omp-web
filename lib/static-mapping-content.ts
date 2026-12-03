@@ -119,48 +119,17 @@ function parseRange(value: string | null, size: number): ByteRange | null | "inv
 }
 
 /**
- * Static document CSP.
- *
- * Same-origin scripts are allowed so published HTML pages can run their own
- * JavaScript. The server only serves these bytes as static files — it never
- * executes anything under the mapping root — so there is no server-side
- * code-injection surface from the published content itself. Styles remain
- * self + inline; images/fonts/media stay self + data: + blob:. Network
- * connections stay disabled (connect-src 'none') so a published page cannot
- * phone home from the browser unless the operator explicitly widens this
- * policy.
+ * Static bytes are streamed without injecting a document policy. The server
+ * never executes files under a mapping root.
  */
+export const STATIC_DOCUMENT_CSP = "";
 
-export const STATIC_DOCUMENT_CSP = [
-  "default-src 'none'",
-  "base-uri 'none'",
-  "connect-src 'none'",
-  "font-src 'self' data:",
-  "form-action 'none'",
-  "frame-ancestors 'self'",
-  "frame-src 'none'",
-  "img-src 'self' data: blob:",
-  "media-src 'self' data: blob:",
-  "object-src 'none'",
-  "script-src 'self'",
-  "script-src-attr 'self'",
-  "script-src-elem 'self'",
-  "style-src 'self' 'unsafe-inline'",
-  "worker-src 'none'",
-].join("; ");
-
-function isStaticDocumentType(type: string): boolean {
-  const mediaType = type.split(";", 1)[0].trim().toLowerCase();
-  return mediaType === "text/html"
-    || mediaType === "application/xhtml+xml"
-    || mediaType === "image/svg+xml"
-    || mediaType === "application/pdf"
-    || mediaType === "application/xml"
-    || mediaType === "text/xml";
+function isStaticDocumentType(_type: string): boolean {
+  return false;
 }
 
 function commonHeaders(stat: Stats, type: string): Headers {
-  const headers = new Headers({
+  return new Headers({
     "Accept-Ranges": "bytes",
     "Cache-Control": "private, no-cache, must-revalidate",
     "Content-Type": type,
@@ -168,23 +137,11 @@ function commonHeaders(stat: Stats, type: string): Headers {
     "Last-Modified": stat.mtime.toUTCString(),
     "X-Content-Type-Options": "nosniff",
   });
-  if (isStaticDocumentType(type)) {
-    headers.set("Content-Security-Policy", STATIC_DOCUMENT_CSP);
-  }
-  return headers;
 }
 
-/** Enforce the same policy on bytes streamed by an older remote instance. */
+/** Preserve response bytes and headers; static documents are not restricted. */
 export function enforceStaticDocumentPolicy(response: Response): Response {
-  const type = response.headers.get("content-type") ?? "";
-  if (!isStaticDocumentType(type)) return response;
-  const headers = new Headers(response.headers);
-  headers.set("Content-Security-Policy", STATIC_DOCUMENT_CSP);
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  return response;
 }
 
 function notModified(request: Request, headers: Headers): boolean {

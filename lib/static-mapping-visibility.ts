@@ -22,8 +22,9 @@ type ProjectAnchored = Pick<StaticMappingRecord, "projectRoot">;
  * without a project key passes only admins; otherwise the registered root
  * must be visible under the user's `visibleProjects` prefixes.
  */
-export function canManageStaticMapping(user: WebUser, mapping: ProjectAnchored): boolean {
+export function canManageStaticMapping(user: WebUser, mapping: ProjectAnchored & { sourceKind?: string }): boolean {
   if (isAdmin(user)) return true;
+  if (mapping.sourceKind === "external") return true;
   const root = mapping.projectRoot;
   if (typeof root !== "string" || root.length === 0) return false;
   return isPathVisible(user, root);

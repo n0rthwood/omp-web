@@ -52,7 +52,9 @@ export async function POST(request: Request) {
 
   try {
     const parsed = parseStaticMappingCreateInput(body);
-    const input = { ...parsed, projectRoot: await resolveStaticProjectRoot(parsed.projectRoot) };
+    const input = parsed.sourceKind === "external" || parsed.sourceRoot !== undefined
+      ? parsed
+      : { ...parsed, projectRoot: await resolveStaticProjectRoot(parsed.projectRoot) };
     // Registration is project-gated too: a non-admin may only register under
     // a root they can see, so they can never create an undiscoverable row.
     const user = await getWebUserOrSynthetic(request);

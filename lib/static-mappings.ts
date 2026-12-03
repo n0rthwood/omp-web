@@ -6,6 +6,9 @@
 export const STATIC_MAPPING_LIFECYCLES = ["persistent", "temporary"] as const;
 export type StaticMappingLifecycle = typeof STATIC_MAPPING_LIFECYCLES[number];
 
+export const STATIC_MAPPING_SOURCE_KINDS = ["generated", "external"] as const;
+export type StaticMappingSourceKind = typeof STATIC_MAPPING_SOURCE_KINDS[number];
+
 export const STATIC_MAPPING_STATES = ["active", "revoked", "expired"] as const;
 export type StaticMappingState = typeof STATIC_MAPPING_STATES[number];
 
@@ -22,6 +25,9 @@ export interface StaticMapping {
    * historical rows; those are admin-only in discovery and management.
    */
   projectRoot?: string;
+  /** Operator-allowlisted external directory source. */
+  sourceRoot?: string;
+  sourceKind: StaticMappingSourceKind;
   /** Session provenance only; it is never an authorization boundary. */
   sessionId?: string;
   /** Relative entry file used to form `publicPath`. */
@@ -63,14 +69,14 @@ export interface StaticMappingCreateInput {
   id?: string;
   label?: string;
   lifecycle?: StaticMappingLifecycle;
-  /** Alias accepted by the API and skill for lifecycle selection. */
   persistent?: boolean;
   ttlSeconds?: number;
   expiresAt?: string;
   sessionId?: string | null;
   entryFile?: string;
-  /** Required: absolute main-project root; worktree roots collapse to the main checkout. */
-  projectRoot: string;
+  projectRoot?: string;
+  sourceRoot?: string;
+  sourceKind?: StaticMappingSourceKind;
 }
 
 export interface StaticMappingPatchInput {

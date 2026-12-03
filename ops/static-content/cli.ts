@@ -1,6 +1,9 @@
 import {
+  getStaticAllowedRoots,
   getStaticPublicMachineId,
+  getStaticReportRoot,
   listStaticMappings,
+  renewStaticMapping,
   revokeStaticMapping,
   staticMappingResponse,
   StaticMappingError,
@@ -11,7 +14,7 @@ import {
 } from "../../lib/static-mapping-store";
 import { parseStaticMappingCreateInput, parseStaticMappingPatchInput } from "../../lib/static-mapping-http";
 
-export type StaticContentCommand = "create" | "list" | "update" | "revoke";
+export type StaticContentCommand = "create" | "list" | "update" | "revoke" | "list-roots" | "renew";
 export interface StaticContentCommandRequest {
   command?: unknown;
   op?: unknown;
@@ -35,6 +38,8 @@ const CREATE_FIELDS: Record<string, true> = {
   sessionId: true,
   entryFile: true,
   projectRoot: true,
+  sourceRoot: true,
+  sourceKind: true,
 };
 const PATCH_FIELDS: Record<string, true> = {
   label: true,
@@ -54,19 +59,12 @@ function mergeFields(...fields: Record<string, true>[]): Record<string, true> {
 
 
 const COMMAND_FIELDS: Record<StaticContentCommand, Record<string, true>> = {
-  create: mergeFields(
-    { command: true, op: true, action: true, input: true, patch: true, mapping: true },
-    CREATE_FIELDS,
-  ),
+  create: mergeFields({ command: true, op: true, action: true, input: true, patch: true, mapping: true }, CREATE_FIELDS),
   list: { command: true, op: true, action: true },
-  update: mergeFields(
-    { command: true, op: true, action: true, input: true, patch: true, mapping: true, id: true, mappingId: true },
-    PATCH_FIELDS,
-  ),
-  revoke: mergeFields(
-    { command: true, op: true, action: true, input: true, patch: true, mapping: true, id: true, mappingId: true },
-    REVOKE_FIELDS,
-  ),
+  update: mergeFields({ command: true, op: true, action: true, input: true, patch: true, mapping: true, id: true, mappingId: true }, PATCH_FIELDS),
+  revoke: mergeFields({ command: true, op: true, action: true, input: true, patch: true, mapping: true, id: true, mappingId: true }, REVOKE_FIELDS),
+  "list-roots": { command: true, op: true, action: true },
+  renew: { command: true, op: true, action: true, input: true, patch: true, mapping: true, id: true, mappingId: true, ttlSeconds: true },
 };
 
 
@@ -79,14 +77,14 @@ function rejectUnknownFields(value: Record<string, unknown>, allowed: Record<str
 function commandName(request: StaticContentCommandRequest): StaticContentCommand {
   const values = [request.command, request.op, request.action].filter((value) => value !== undefined);
   if (values.length === 0 || values.some((value) => typeof value !== "string")) {
-    throw new StaticMappingError("command must be create, list, update, or revoke", 400, "command");
+    throw new StaticMappingError("command must be create, list, list-roots, update, renew, or revoke", 400, "command");
   }
   const first = values[0] as string;
   if (values.some((value) => value !== first)) {
     throw new StaticMappingError("command, op, and action must agree", 400, "command");
   }
-  if (first !== "create" && first !== "list" && first !== "update" && first !== "revoke") {
-    throw new StaticMappingError("command must be create, list, update, or revoke", 400, "command");
+  if (!["create", "list", "list-roots", "update", "renew", "revoke"].includes(first)) {
+    throw new StaticMappingError("command must be create, list, list-roots, update, renew, or revoke", 400, "command");
   }
   return first;
 }
@@ -160,6 +158,9 @@ export async function executeStaticContentCommand(value: unknown): Promise<Recor
   const command = commandName(request);
   rejectUnknownFields(value as Record<string, unknown>, COMMAND_FIELDS[command], "command");
 
+  if (command === "list-roots") {
+    return { roots: getStaticAllowedRoots(), reportRoot: getStaticReportRoot() };
+  }
   if (command === "list") {
     return {
       machineId: getStaticPublicMachineId(),
@@ -170,8 +171,10 @@ export async function executeStaticContentCommand(value: unknown): Promise<Recor
   if (command === "create") {
     const input = mutationInput(request, CREATE_FIELDS);
     const parsed = parseStaticMappingCreateInput(input);
-    const projectRoot = await resolveStaticProjectRoot(parsed.projectRoot);
-    const mapping = staticMappingResponse(createStaticMapping({ ...parsed, projectRoot }));
+    const projectRoot = parsed.sourceKind === "external" || parsed.sourceRoot !== undefined
+      ? undefined
+      : await resolveStaticProjectRoot(parsed.projectRoot);
+    const mapping = staticMappingResponse(createStaticMapping({ ...parsed, ...(projectRoot ? { projectRoot } : {}) }));
     return { mapping, writeDir: mapping.writeDir, publicPath: mapping.publicPath };
   }
 
@@ -184,6 +187,16 @@ export async function executeStaticContentCommand(value: unknown): Promise<Recor
     return { mapping: response, writeDir: response.writeDir, publicPath: response.publicPath };
   }
 
+  if (command === "renew") {
+    const id = mappingId(request);
+    const nested = nestedInput(request);
+    const ttl = request.ttlSeconds ?? nested?.ttlSeconds;
+    if (ttl !== undefined && typeof ttl !== "number") throw new StaticMappingError("ttlSeconds must be a number", 400, "ttlSeconds");
+    const mapping = renewStaticMapping(id, ttl === undefined ? undefined : ttl);
+    if (!mapping) throw new StaticMappingError("Static mapping not found", 404, "id");
+    const response = staticMappingResponse(mapping);
+    return { mapping: response, writeDir: response.writeDir, publicPath: response.publicPath };
+  }
   const id = mappingId(request);
   const content = revokeContent(request);
   const result = revokeStaticMapping(id, content);
@@ -213,7 +226,7 @@ async function readRequest(): Promise<unknown> {
     return JSON.parse(input) as unknown;
   }
   if (args.length === 1) return JSON.parse(args[0]) as unknown;
-  if (args.length === 2 && ["create", "list", "update", "revoke"].includes(args[0])) {
+  if (args.length === 2 && ["create", "list", "list-roots", "update", "renew", "revoke"].includes(args[0])) {
     const parsed = JSON.parse(args[1]) as unknown;
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new StaticMappingError("command JSON must be an object", 400, "command");

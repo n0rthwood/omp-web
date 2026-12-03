@@ -22,11 +22,13 @@ import {
   type StaticMappingCreateInput,
   type StaticMappingLifecycle,
   type StaticMappingPatchInput,
+  type StaticMappingSourceKind,
   type StaticMappingState,
 } from "./static-mappings";
 
 const DEFAULT_TTL_SECONDS = 24 * 60 * 60;
 const MAX_TTL_SECONDS = 365 * 24 * 60 * 60;
+const MAX_EXTERNAL_TTL_SECONDS = 24 * 60 * 60;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const MAPPING_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const MACHINE_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
@@ -34,6 +36,9 @@ const ENTRY_SEGMENT_RE = /^[^\\/\u0000]+$/;
 const MAX_LABEL_LENGTH = 200;
 const MAX_SESSION_ID_LENGTH = 256;
 const MAX_PROJECT_ROOT_LENGTH = 4096;
+const MAX_SOURCE_ROOT_LENGTH = 4096;
+const DEFAULT_STATIC_ALLOWED_ROOTS = ["/opt/imagedb", "/opt/report"] as const;
+const STATIC_ALLOWED_ROOTS_ENV = "OMP_WEB_STATIC_ALLOWED_ROOTS";
 
 export const LOCAL_STATIC_MACHINE_ID = "local";
 
@@ -47,6 +52,8 @@ export interface StaticMappingRecord {
    * historical rows; those are admin-only in discovery and management.
    */
   projectRoot?: string;
+  sourceRoot?: string;
+  sourceKind: StaticMappingSourceKind;
   /** Provenance only. Never use this value for authorization. */
   sessionId?: string;
   entryFile: string;
@@ -118,6 +125,50 @@ export function getStaticMappingsFilePath(): string {
 
 export function getStaticRootPath(): string {
   return process.env.OMP_WEB_STATIC_ROOT ?? join(getAgentDir(), "static");
+}
+function normalizeAllowedRoot(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("/") || /[\\\u0000]/.test(trimmed)) return null;
+  return resolve(trimmed);
+}
+
+export function getStaticAllowedRoots(): string[] {
+  const raw = process.env[STATIC_ALLOWED_ROOTS_ENV];
+  const values = raw === undefined || raw.trim() === ""
+    ? [...DEFAULT_STATIC_ALLOWED_ROOTS]
+    : raw.split(/[,\n]/g);
+  return [...new Set(values.map(normalizeAllowedRoot).filter((value): value is string => value !== null))];
+}
+
+export function getStaticReportRoot(): string {
+  return getStaticAllowedRoots().includes("/opt/report") ? "/opt/report" : getStaticAllowedRoots()[0] ?? "/opt/report";
+}
+
+function sourceRootAllowed(sourceRoot: string): boolean {
+  return getStaticAllowedRoots().some((root) => {
+    const rel = relative(root, sourceRoot);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  });
+}
+
+function normalizeSourceRoot(input: unknown): string {
+  if (typeof input !== "string" || input.trim().length === 0 || input.length > MAX_SOURCE_ROOT_LENGTH) {
+    throw new StaticMappingError("sourceRoot must be an absolute allowed directory", 400, "sourceRoot");
+  }
+  const trimmed = input.trim();
+  if (!trimmed.startsWith("/") || /[\\\u0000]/.test(trimmed)) {
+    throw new StaticMappingError("sourceRoot must be an absolute path", 400, "sourceRoot");
+  }
+  const normalized = resolve(trimmed);
+  if (!sourceRootAllowed(normalized)) {
+    throw new StaticMappingError("sourceRoot is outside the configured static roots", 400, "sourceRoot");
+  }
+  try {
+    if (!statSync(normalized).isDirectory()) throw new Error("not directory");
+  } catch {
+    throw new StaticMappingError("sourceRoot must be an existing directory", 400, "sourceRoot");
+  }
+  return normalized;
 }
 
 /** The stable fleet-visible identity used in publicPath and /static URLs. */
@@ -336,6 +387,17 @@ function parseStoredRecord(value: unknown): StaticMappingRecord | null {
   } catch {
     projectRoot = undefined;
   }
+  let sourceRoot: string | undefined;
+  const sourceKind: StaticMappingSourceKind = record.sourceKind === "external" ? "external" : "generated";
+  if (sourceKind === "external" && typeof record.sourceRoot === "string") {
+    try {
+      const normalized = resolve(record.sourceRoot);
+      if (sourceRootAllowed(normalized)) sourceRoot = normalized;
+    } catch {
+      sourceRoot = undefined;
+    }
+  }
+  if (sourceKind === "external" && !sourceRoot) return null;
   return {
     id: record.id,
     label: typeof record.label === "string" && record.label.length > 0
@@ -343,6 +405,8 @@ function parseStoredRecord(value: unknown): StaticMappingRecord | null {
       : record.id,
     lifecycle,
     state,
+    sourceKind,
+    ...(sourceRoot ? { sourceRoot } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(projectRoot ? { projectRoot } : {}),
     entryFile,
@@ -488,13 +552,25 @@ function removeMappingContent(id: string): boolean {
   }
 }
 
-function parseCreateExpiry(input: StaticMappingCreateInput, lifecycle: StaticMappingLifecycle, nowMs: number): string | undefined {
+function parseCreateExpiry(input: StaticMappingCreateInput, lifecycle: StaticMappingLifecycle, nowMs: number, external = false): string | undefined {
+  if (external && lifecycle === "persistent") {
+    throw new StaticMappingError("external source mappings must be temporary", 400, "lifecycle");
+  }
   if (lifecycle === "persistent") return undefined;
   if (input.ttlSeconds !== undefined && input.expiresAt !== undefined) {
     throw new StaticMappingError("provide ttlSeconds or expiresAt, not both", 400, "expiresAt");
   }
-  if (input.ttlSeconds !== undefined) return ttlExpiry(input.ttlSeconds, nowMs);
-  if (input.expiresAt !== undefined) return parseIsoDate(input.expiresAt, "expiresAt");
+  const maxMs = nowMs + (external ? MAX_EXTERNAL_TTL_SECONDS : MAX_TTL_SECONDS) * 1000;
+  if (input.ttlSeconds !== undefined) {
+    const ttl = ttlExpiry(input.ttlSeconds, nowMs);
+    if (external && Date.parse(ttl) > maxMs) throw new StaticMappingError("external source TTL cannot exceed 24 hours", 400, "ttlSeconds");
+    return ttl;
+  }
+  if (input.expiresAt !== undefined) {
+    const expiry = parseIsoDate(input.expiresAt, "expiresAt");
+    if (external && Date.parse(expiry) > maxMs) throw new StaticMappingError("external source TTL cannot exceed 24 hours", 400, "expiresAt");
+    return expiry;
+  }
   return defaultExpiry(nowMs);
 }
 
@@ -532,7 +608,7 @@ function toRecordResponse(record: StaticMappingRecord): StaticMapping {
   return {
     ...cloneRecord(record),
     persistent: record.lifecycle === "persistent",
-    writeDir: getStaticMappingRoot(record.id),
+    writeDir: record.sourceKind === "external" ? (record.sourceRoot as string) : getStaticMappingRoot(record.id),
     publicPath: `/static/${encodeURIComponent(machineId)}/${encodeURIComponent(record.id)}/${entrySegments.join("/")}`,
   };
 }
@@ -563,7 +639,8 @@ export function sweepExpiredStaticMappings(nowMs = Date.now()): number {
       && typeof mapping.expiresAt === "string"
       && Date.parse(mapping.expiresAt) <= nowMs,
     );
-    const staleExpired = mappings.filter((mapping) => mapping.state === "expired" && !mapping.contentRetained);
+    const staleExpired = mappings.filter((mapping) =>
+      mapping.state === "expired" && !mapping.contentRetained && mapping.sourceKind !== "external");
     if (expired.length === 0) {
       for (const mapping of staleExpired) removeMappingContent(mapping.id);
       return 0;
@@ -571,10 +648,17 @@ export function sweepExpiredStaticMappings(nowMs = Date.now()): number {
     const expiredIds = new Set(expired.map((mapping) => mapping.id));
     const now = new Date(nowMs).toISOString();
     const next = mappings.map((mapping) => expiredIds.has(mapping.id)
-      ? { ...mapping, state: "expired" as const, contentRetained: false, updatedAt: now }
+      ? {
+        ...mapping,
+        state: "expired" as const,
+        contentRetained: mapping.sourceKind === "external" ? true : false,
+        updatedAt: now,
+      }
       : mapping);
     writeMappingsFile(next);
-    for (const mapping of [...expired, ...staleExpired]) removeMappingContent(mapping.id);
+    for (const mapping of [...expired, ...staleExpired]) {
+      if (mapping.sourceKind !== "external") removeMappingContent(mapping.id);
+    }
     return expired.length;
   });
 }
@@ -596,26 +680,31 @@ export function createStaticMapping(input: StaticMappingCreateInput): StaticMapp
   const id = input.id === undefined ? randomUUID().replace(/_/g, "-") : input.id;
   validateStaticMappingId(id);
   const hasTemporaryFields = input.ttlSeconds !== undefined || input.expiresAt !== undefined;
+  const external = input.sourceKind === "external" || input.sourceRoot !== undefined;
+  const sourceKind: StaticMappingSourceKind = external ? "external" : "generated";
   const lifecycle = lifecycleFromInput(input.lifecycle, input.persistent, "temporary", hasTemporaryFields);
   const label = normalizeLabel(input.label, id);
   const entryFile = normalizeEntryFile(input.entryFile);
   const sessionId = normalizeSessionId(input.sessionId);
-  const projectRoot = normalizeStaticProjectRoot(input.projectRoot);
-  const expiresAt = parseCreateExpiry(input, lifecycle, nowMs);
+  const sourceRoot = external ? normalizeSourceRoot(input.sourceRoot) : undefined;
+  const projectRoot = external ? undefined : normalizeStaticProjectRoot(input.projectRoot);
+  const expiresAt = parseCreateExpiry(input, lifecycle, nowMs, external);
   return withFileLockSync(mappingLockPath(), () => {
     const mappings = readMappingsFile();
     if (mappings.some((mapping) => mapping.id === id)) {
       throw new StaticMappingError("mapping id already exists", 409, "id");
     }
-    ensureMappingRoot(id, true);
+    if (!external) ensureMappingRoot(id, true);
     const now = new Date(nowMs).toISOString();
     const mapping: StaticMappingRecord = {
       id,
       label,
       lifecycle,
       state: "active",
+      sourceKind,
+      ...(sourceRoot ? { sourceRoot } : {}),
       ...(sessionId ? { sessionId } : {}),
-      projectRoot,
+      ...(projectRoot ? { projectRoot } : {}),
       entryFile,
       createdAt: now,
       updatedAt: now,
@@ -625,7 +714,7 @@ export function createStaticMapping(input: StaticMappingCreateInput): StaticMapp
     try {
       writeMappingsFile([...mappings, mapping]);
     } catch (error) {
-      removeMappingContent(id);
+      if (!external) removeMappingContent(id);
       throw error;
     }
     return cloneRecord(mapping);
@@ -651,26 +740,54 @@ export function updateStaticMapping(id: string, input: StaticMappingPatchInput):
     const lifecycle = clearsExpiry
       ? "persistent"
       : lifecycleFromInput(input.lifecycle, input.persistent, current.lifecycle, hasTemporaryFields);
+    if (current.sourceKind === "external" && lifecycle === "persistent") {
+      throw new StaticMappingError("external source mappings must be temporary", 400, "lifecycle");
+    }
     const label = normalizeLabel(input.label, current.label);
     const entryFile = normalizeEntryFile(input.entryFile ?? current.entryFile);
     const expiresAt = parsePatchExpiry(input, lifecycle, current, nowMs);
+    if (current.sourceKind === "external" && expiresAt && Date.parse(expiresAt) > nowMs + MAX_EXTERNAL_TTL_SECONDS * 1000) {
+      throw new StaticMappingError("external source TTL cannot exceed 24 hours", 400, "expiresAt");
+    }
     const reactivating = current.state === "expired"
-      && (
-        lifecycle === "persistent"
-        || (expiresAt !== undefined && Date.parse(expiresAt) > nowMs)
-      );
-    if (reactivating) ensureMappingRoot(id);
+      && expiresAt !== undefined && Date.parse(expiresAt) > nowMs;
+    if (reactivating && current.sourceKind !== "external") ensureMappingRoot(id);
     const updated: StaticMappingRecord = {
       ...current,
       label,
       lifecycle,
       entryFile,
       state: reactivating ? "active" : current.state,
-      contentRetained: reactivating ? true : current.contentRetained,
+      contentRetained: current.sourceKind === "external" ? true : reactivating ? true : current.contentRetained,
       updatedAt: new Date(nowMs).toISOString(),
       ...(expiresAt ? { expiresAt } : {}),
     };
     if (!expiresAt) delete updated.expiresAt;
+    writeMappingsFile(mappings.map((mapping) => mapping.id === id ? updated : mapping));
+    return cloneRecord(updated);
+  });
+}
+export function renewStaticMapping(id: string, ttlSeconds = DEFAULT_TTL_SECONDS): StaticMappingRecord | null {
+  validateStaticMappingId(id);
+  if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds > MAX_EXTERNAL_TTL_SECONDS) {
+    throw new StaticMappingError("external source TTL must be 1..86400 seconds", 400, "ttlSeconds");
+  }
+  return withFileLockSync(mappingLockPath(), () => {
+    const mappings = readMappingsFile();
+    const current = mappings.find((mapping) => mapping.id === id);
+    if (!current) return null;
+    if (current.sourceKind !== "external") {
+      throw new StaticMappingError("only external source mappings can be renewed", 400, "id");
+    }
+    const nowMs = Date.now();
+    const updated: StaticMappingRecord = {
+      ...current,
+      lifecycle: "temporary",
+      state: "active",
+      contentRetained: true,
+      expiresAt: new Date(nowMs + ttlSeconds * 1000).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+    };
     writeMappingsFile(mappings.map((mapping) => mapping.id === id ? updated : mapping));
     return cloneRecord(updated);
   });
@@ -699,7 +816,7 @@ export function revokeStaticMapping(id: string, content: "delete" | "retain" = "
     // Revocation is an unbind operation: remove metadata first so a failed
     // content delete cannot leave an active mapping behind.
     writeMappingsFile(mappings.filter((mapping) => mapping.id !== id));
-    const contentDeleted = content === "delete" ? removeMappingContent(id) : false;
+    const contentDeleted = current.sourceKind === "external" ? false : content === "delete" ? removeMappingContent(id) : false;
     return { mapping: cloneRecord(snapshot), contentDeleted };
   });
 }
@@ -730,38 +847,41 @@ export function resolveStaticMappingFile(
   if (segments.length > 0) validateStaticAssetSegments(segments);
   const mapping = getStaticMapping(id);
   if (!mapping || mapping.state !== "active" || !mapping.contentRetained) return null;
-  const root = getStaticMappingRoot(id);
+  const external = mapping.sourceKind === "external";
+  const root = external ? mapping.sourceRoot as string : getStaticMappingRoot(id);
   let realRoot: string;
-  let realStaticRoot: string;
+  let realStaticRoot: string | undefined;
   try {
     const rootStat = lstatSync(root);
-    const staticRootPath = resolve(getStaticRootPath());
-    const staticRootStat = lstatSync(staticRootPath);
-    if (
-      !rootStat.isDirectory()
-      || rootStat.isSymbolicLink()
-      || !staticRootStat.isDirectory()
-      || staticRootStat.isSymbolicLink()
-    ) return null;
-    realStaticRoot = realpathSync(staticRootPath);
+    if (!rootStat.isDirectory() || (!external && rootStat.isSymbolicLink())) return null;
+    if (!external) {
+      const staticRootPath = resolve(getStaticRootPath());
+      const staticRootStat = lstatSync(staticRootPath);
+      if (!staticRootStat.isDirectory() || staticRootStat.isSymbolicLink()) return null;
+      realStaticRoot = realpathSync(staticRootPath);
+    }
     realRoot = realpathSync(root);
   } catch {
     return null;
   }
-  const rootRel = relative(realStaticRoot, realRoot);
-  if (rootRel.startsWith("..") || isAbsolute(rootRel) || rootRel === "") return null;
+  if (!external) {
+    const rootRel = relative(realStaticRoot as string, realRoot);
+    if (rootRel.startsWith("..") || isAbsolute(rootRel) || rootRel === "") return null;
+  }
   const candidates = staticPathCandidates(segments);
   for (const candidate of candidates) {
     const requested = resolve(root, ...candidate);
-    if (!requested.startsWith(`${root}/`)) continue;
+    if (!requested.startsWith(`${root}/`) && requested !== root) continue;
     let realFile: string;
     try {
       realFile = realpathSync(requested);
     } catch {
       continue;
     }
-    const rel = relative(realRoot, realFile);
-    if (rel.startsWith("..") || isAbsolute(rel) || rel === "") continue;
+    if (!external) {
+      const rel = relative(realRoot, realFile);
+      if (rel.startsWith("..") || isAbsolute(rel) || rel === "") continue;
+    }
     let stat: Stats;
     try {
       stat = statSync(realFile);

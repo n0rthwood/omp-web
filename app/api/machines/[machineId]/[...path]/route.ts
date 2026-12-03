@@ -54,9 +54,25 @@ async function gateStaticMappingCreate(
     return { denied: jsonError(400, "Invalid JSON body") };
   }
 
-  let projectRoot: string;
+  let parsed: ReturnType<typeof parseStaticMappingCreateInput>;
   try {
-    const parsed = parseStaticMappingCreateInput(body);
+    parsed = parseStaticMappingCreateInput(body);
+  } catch (error) {
+    if (isStaticMappingError(error)) {
+      return { denied: NextResponse.json({ error: error.message, ...(error.field ? { field: error.field } : {}) }, { status: error.status, headers: NO_STORE }) };
+    }
+    throw error;
+  }
+  if (parsed.sourceKind === "external" || parsed.sourceRoot !== undefined) {
+    const forward = new Request(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: JSON.stringify(body),
+      signal: req.signal,
+    });
+    return { forward };
+  }
+  try {
     projectRoot = await resolveStaticProjectRoot(parsed.projectRoot);
   } catch (error) {
     if (isStaticMappingError(error)) {
