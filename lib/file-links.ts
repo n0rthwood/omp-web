@@ -125,6 +125,12 @@ export function resolveLocalFileHref(
 /** Resolve a filesystem path without applying URL or source-location syntax. */
 export function resolveLocalFilePath(filePath: string | undefined, baseDir?: string): string | null {
   if (!filePath) return null;
+  // Tool write/edit arguments are filesystem paths, not URI destinations.
+  // Keep drive-letter paths (for example C:\repo\file.ts) in the
+  // filesystem path branch below.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(filePath)) {
+    return null;
+  }
 
   const windowsStyle = /^[a-zA-Z]:[\\/]/.test(filePath) ||
     filePath.startsWith("\\\\") ||
