@@ -1,3 +1,16 @@
+omp-web (0.5.65) jammy; urgency=medium
+
+  * Static content: add trusted operator-managed directory mappings, renewal
+    for temporary source mappings, and fleet-safe static serving for approved
+    roots (#166).
+  * Chat history: preserve tool-result images through bounded durable refresh,
+    reload, and around navigation, including hydrated blob-backed images (#167).
+  * Written-file references: reject internal and non-filesystem URI schemes
+    while preserving real relative, absolute, Windows, and line-suffixed paths
+    (#168).
+
+ -- JoySort Release Bot <release@joysort.cc>  Fri, 04 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.64) jammy; urgency=medium
 
   * Outline: a `task` spawn that shares its assistant turn with visible text
