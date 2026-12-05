@@ -1007,7 +1007,7 @@ export const zhCNLocale: LocalePlugin = {
     "staticContent.tree.sourceGenerated": "生成",
     "staticContent.tree.sourceExternal": "外部目录",
     "staticContent.tree.sourceTemporary": "临时源目录",
-    "staticContent.tree.persistent": "持久",
+    "staticContent.tree.expires": "{date} 到期",
     "staticContent.tree.open": "打开",
     "staticContent.aggregate.description": "汇总你有权访问的所有机器上的静态内容，按创建时间从新到旧排列。仅列出你可见项目中的映射。",
     "staticContent.aggregate.empty": "你的账户目前没有可见的静态内容。",

@@ -1007,7 +1007,7 @@ export const enLocale: LocalePlugin = {
     "staticContent.tree.sourceGenerated": "Generated",
     "staticContent.tree.sourceExternal": "External directory",
     "staticContent.tree.sourceTemporary": "Temporary source",
-    "staticContent.tree.persistent": "Persistent",
+    "staticContent.tree.expires": "Expires {date}",
     "staticContent.tree.open": "Open",
     "staticContent.aggregate.description": "Static content across every machine granted to your account, newest first. Only mappings in projects visible to you are listed.",
     "staticContent.aggregate.empty": "No static content is visible to your account yet.",

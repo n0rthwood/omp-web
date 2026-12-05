@@ -412,7 +412,6 @@
 .staticTreeConvHint { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--text-dim); font: 10px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .staticTreeMeta { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
 .staticTreeLifecycle { color: var(--text-muted); font: 10px var(--font-mono); white-space: nowrap; }
-.staticTreeLifecycle[data-persistent="true"] { color: var(--text-dim); }
 .staticTreeCreated { color: var(--text-dim); font: 9px var(--font-mono); white-space: nowrap; }
 .staticTreeOpen { display: grid; flex: 0 0 auto; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: var(--text-muted); }
 .staticTreeOpen:hover { background: var(--bg-hover); color: var(--accent); }

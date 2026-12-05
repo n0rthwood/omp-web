@@ -20,6 +20,7 @@ import {
   accessVariant,
   aggregatePublicHref,
   formatDate,
+  formatShortDate,
   groupStaticMappingsByProject,
   request,
   staticMappingTitle,
@@ -261,10 +262,10 @@ export function StaticContentConfig() {
           </button>
           <div className={styles.staticTreeMeta}>
             {mapping.state !== "active" && <span className={styles.sourceBadge} data-status={mapping.state}>{t(`staticContent.state.${mapping.state}`)}</span>}
-            <span className={styles.staticTreeLifecycle} data-persistent={mapping.lifecycle === "persistent"}>
-              {mapping.lifecycle === "persistent" ? t("staticContent.tree.persistent") : formatDate(mapping.expiresAt)}
-            </span>
-            <span className={styles.staticTreeCreated}>{formatDate(mapping.createdAt)}</span>
+            {mapping.lifecycle === "temporary" && (
+              <span className={styles.staticTreeLifecycle}>{t("staticContent.tree.expires", { date: formatShortDate(mapping.expiresAt) })}</span>
+            )}
+            <span className={styles.staticTreeCreated}>{formatShortDate(mapping.createdAt)}</span>
             <a className={styles.staticTreeOpen} href={href} target="_blank" rel="noreferrer" aria-label={t("staticContent.tree.open")} title={t("staticContent.tree.open")}>
               <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d={OPEN_PATH} fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
             </a>
