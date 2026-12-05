@@ -346,6 +346,7 @@ export const zhCNLocale: LocalePlugin = {
     "toolName.more": "… 更多",
     "toolName.moreCount": "另有 {count} 个",
     "chat.waitingModel": "正在等待模型...",
+    "chat.waitElapsed": "{seconds}s",
     "chat.runningCommand": "正在运行命令...",
     "chat.thinking": "正在思考...",
     "chat.contextUsageLabel": "上下文",

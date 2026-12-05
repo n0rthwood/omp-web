@@ -29,6 +29,7 @@ import { ProviderStatusStrip } from "./ProviderStatusStrip";
 import { OmpWordmark } from "./OmpWordmark";
 import { useI18n } from "@/hooks/useI18n";
 import { useAgentSession, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
+import { formatWaitSeconds, useWaitElapsed } from "@/hooks/useWaitElapsed";
 import { useDragDrop } from "@/hooks/useDragDrop";
 import type { SessionStatsInfo } from "@/lib/omp-types";
 import type { ProviderStatusSnapshot } from "@/lib/provider-status";
@@ -172,6 +173,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     return () => onRespondSideDialog?.(null);
   }, [respondToExtensionUi, onRespondSideDialog]);
   const sessionBusy = agentRunning || bashRunning;
+  // #170: one clock for both waiting labels (transcript + history pill). Model
+  // output streaming ends the wait even though the phase stays waiting_model.
+  const waitElapsedMs = useWaitElapsed(agentRunning && agentPhase?.kind === "waiting_model" && !streamState.streamingMessage);
 
   const isEmptyNew = isNew && messages.length === 0 && !streamState.isStreaming && !sessionBusy;
   const messageCwd = session?.cwd ?? newSessionCwd ?? undefined;
@@ -772,6 +776,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               <span className="inline-block h-2 w-2 flex-shrink-0 animate-[pulse_1.5s_infinite] rounded-full" style={{ background: "var(--accent)" }} aria-hidden="true" />
               <span className="max-w-[260px] truncate">
                 {isCompacting ? t("chat.compacting") : (phaseLabel(agentPhase, t) ?? t("outline.liveActivity"))}
+                {!isCompacting && waitElapsedMs !== null && (
+                  <span className="ml-1 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
+                )}
               </span>
             </span>
           )}
@@ -1055,6 +1062,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
             {!historyBrowsing && agentRunning && !streamState.streamingMessage && agentPhase && (
               <div className="py-2 text-[13px] text-text-muted">
                 <span className="animate-[pulse_1.5s_infinite]">{phaseLabel(agentPhase, t)}</span>
+                {waitElapsedMs !== null && (
+                  <span data-testid="wait-elapsed" className="ml-1.5 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
+                )}
               </div>
             )}
 

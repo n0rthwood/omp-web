@@ -2309,7 +2309,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // reconcile) — they would resurrect a ghost streaming bubble.
         if (!agentRunningRef.current) break;
         const msg = event.message as Partial<AgentMessage> | undefined;
-        if (msg?.role === "user") {
+        // Custom messages (e.g. the hidden eager-task-prelude injected at turn
+        // start) are not model output: message_end upserts them, and clearing
+        // the phase here would end and restart the model wait (#170).
+        if (msg?.role === "user" || msg?.role === "custom") {
           break;
         }
         if (msg) {

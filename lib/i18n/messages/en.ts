@@ -346,6 +346,7 @@ export const enLocale: LocalePlugin = {
     "toolName.more": "… more",
     "toolName.moreCount": "+{count} more",
     "chat.waitingModel": "Waiting for model...",
+    "chat.waitElapsed": "{seconds}s",
     "chat.runningCommand": "Running command...",
     "chat.thinking": "Thinking...",
     "chat.contextUsageLabel": "Context",
