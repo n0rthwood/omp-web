@@ -5,6 +5,8 @@ omp-web (0.5.68) jammy; urgency=medium
     wait starts at 0.0 and the clock hides once output streams (#170).
   * Chat: hidden turn-start custom messages no longer clear and restart the
     waiting indicator (#170).
+  * Build: cap Next.js build workers at 4; the default of one per core (27)
+    was OOM-killed on the self-hosted release runner (#171).
 
  -- JoySort Release Bot <release@joysort.cc>  Sat, 05 Dec 2026 00:00:00 +0000
 

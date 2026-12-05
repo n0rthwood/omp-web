@@ -83,6 +83,12 @@ const nextConfig: NextConfig = {
     NEXT_PUBLIC_APP_VERSION: version,
     NEXT_PUBLIC_OMP_VERSION: ompVersion,
   },
+  // Next defaults to os.cpus()-1 build workers (27 on the 28-core self-hosted
+  // runner). Each static-generation worker holds ~3.5 GB, so the release build
+  // for 0.5.68 was killed by a host-wide OOM. Next's own fallback is 4.
+  experimental: {
+    cpus: 4,
+  },
 };
 
 export default nextConfig;
