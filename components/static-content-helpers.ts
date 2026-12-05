@@ -147,3 +147,92 @@ export function aggregateStaticMappings(results: StaticMachineResult[]): StaticA
   });
   return entries;
 }
+
+/** Presentation grouping for the Settings static-content tree (issue #169).
+ *  A mapping with a non-empty `projectRoot` always groups under that exact
+ *  root, whatever its `sourceKind`; only rows without one fall back to the
+ *  external/legacy split. */
+export type StaticMappingGroupKind = "project" | "external" | "legacy";
+
+export interface StaticMappingGroup {
+  /** `project:${projectRoot}` for project groups, else the fixed kind key. */
+  key: string;
+  kind: StaticMappingGroupKind;
+  /** The exact `projectRoot`; only set for `kind === "project"`. */
+  root?: string;
+  /** Newest `createdAt` first; unparseable dates last; ties by id asc. */
+  mappings: StaticMapping[];
+}
+
+/** Row label: the stored label, else the conversation title, else the id.
+ *  Whitespace-only values count as empty. */
+export function staticMappingTitle(mapping: StaticMapping, conversationTitle?: string): string {
+  const label = mapping.label?.trim();
+  if (label) return label;
+  const conversation = conversationTitle?.trim();
+  if (conversation) return conversation;
+  return mapping.id;
+}
+
+function compareMappingsNewestFirst(a: StaticMapping, b: StaticMapping): number {
+  const aTime = createdAtMs(a);
+  const bTime = createdAtMs(b);
+  if (aTime !== bTime) {
+    if (aTime === null) return 1;
+    if (bTime === null) return -1;
+    return bTime - aTime;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+function newestGroupCreatedMs(group: StaticMappingGroup): number | null {
+  let newest: number | null = null;
+  for (const mapping of group.mappings) {
+    const time = createdAtMs(mapping);
+    if (time !== null && (newest === null || time > newest)) newest = time;
+  }
+  return newest;
+}
+
+/** Group mappings for the Settings tree, groups ordered by their newest
+ *  `createdAt` (newest first, undated groups last, ties by key asc) — the
+ *  same recency-first ordering the sidebar uses for projects. */
+export function groupStaticMappingsByProject(mappings: StaticMapping[]): StaticMappingGroup[] {
+  const groups = new Map<string, StaticMappingGroup>();
+  for (const mapping of mappings) {
+    const root = mapping.projectRoot?.trim();
+    let key: string;
+    let kind: StaticMappingGroupKind;
+    let groupRoot: string | undefined;
+    if (root) {
+      key = `project:${root}`;
+      kind = "project";
+      groupRoot = root;
+    } else if (mapping.sourceKind === "external" || mapping.sourceKind === "temporary-source") {
+      key = "external";
+      kind = "external";
+    } else {
+      key = "legacy";
+      kind = "legacy";
+    }
+    let group = groups.get(key);
+    if (!group) {
+      group = groupRoot === undefined ? { key, kind, mappings: [] } : { key, kind, root: groupRoot, mappings: [] };
+      groups.set(key, group);
+    }
+    group.mappings.push(mapping);
+  }
+  const list = [...groups.values()];
+  for (const group of list) group.mappings.sort(compareMappingsNewestFirst);
+  list.sort((a, b) => {
+    const aTime = newestGroupCreatedMs(a);
+    const bTime = newestGroupCreatedMs(b);
+    if (aTime !== bTime) {
+      if (aTime === null) return 1;
+      if (bTime === null) return -1;
+      return bTime - aTime;
+    }
+    return a.key.localeCompare(b.key);
+  });
+  return list;
+}

@@ -390,12 +390,46 @@
 .staticMappingMeta > div { min-width: 0; }
 .staticMappingMeta dt { margin-bottom: 4px; color: var(--text-dim); font: 9px var(--font-mono); text-transform: uppercase; }
 .staticMappingMeta dd { margin: 0; overflow: hidden; color: var(--text-muted); font: 10px/1.4 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-.staticMappingControls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 240px) auto; align-items: end; gap: 12px; padding: 13px 16px; border-top: 1px solid var(--border); }
-.staticMappingControlGroup { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.staticMappingExpiry { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
-.staticMappingRevoke { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 13px 16px 15px; border-top: 1px solid var(--border); }
-.staticMappingActions { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
-.staticMappingActions .dangerButton { height: 30px; padding-inline: 9px; font-size: 10px; }
+/* Project-grouped static-content tree (issue #169) — Settings only. */
+.staticTree { display: flex; flex-direction: column; gap: 6px; }
+.staticTreeToolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.staticTreeSummary { color: var(--text-dim); font: 10px var(--font-mono); }
+.staticTreeGroup { overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-panel); }
+.staticTreeGroupRow { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px; border: 0; background: transparent; color: var(--text); font: 600 12px var(--font-mono); text-align: left; cursor: pointer; }
+.staticTreeGroupRow:hover { background: var(--bg-hover); }
+.staticTreeChevron { display: inline-flex; flex: 0 0 auto; color: var(--text-dim); transition: transform .12s ease; }
+.staticTreeChevron[data-open="true"] { transform: rotate(90deg); }
+.staticTreeGroupName { flex: 0 0 auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.staticTreeGroupRoot { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--text-dim); font: 10px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.staticTreeCount { flex: 0 0 auto; margin-left: auto; padding: 1px 6px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-muted); font: 9px var(--font-mono); }
+.staticTreeMappings { position: relative; display: flex; flex-direction: column; border-top: 1px solid var(--border); }
+.staticTreeMappings::before { position: absolute; top: 0; bottom: 0; left: 8px; width: 1px; background: var(--border); content: ""; }
+.staticTreeMapping + .staticTreeMapping { border-top: 1px solid var(--border); }
+.staticTreeMappingRow { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 0 8px 0 18px; }
+.staticTreeMappingRow:hover { background: var(--bg-hover); }
+.staticTreeMappingToggle { display: flex; flex: 1 1 auto; align-items: center; gap: 7px; min-width: 0; height: 28px; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.staticTreeMappingTitle { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--text); font: 600 12px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.staticTreeConvHint { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--text-dim); font: 10px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.staticTreeMeta { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
+.staticTreeLifecycle { color: var(--text-muted); font: 10px var(--font-mono); white-space: nowrap; }
+.staticTreeLifecycle[data-persistent="true"] { color: var(--text-dim); }
+.staticTreeCreated { color: var(--text-dim); font: 9px var(--font-mono); white-space: nowrap; }
+.staticTreeOpen { display: grid; flex: 0 0 auto; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: var(--text-muted); }
+.staticTreeOpen:hover { background: var(--bg-hover); color: var(--accent); }
+.staticTreeDetails { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px 18px; border-top: 1px dashed var(--border); background: var(--bg-subtle); }
+.staticTreePath { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.staticTreePath a { overflow: hidden; color: var(--accent); font: 10px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.staticTreeMetaGrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 14px; margin: 0; }
+.staticTreeMetaGrid > div { min-width: 0; }
+.staticTreeMetaGrid dt { margin-bottom: 3px; color: var(--text-dim); font: 8px var(--font-mono); text-transform: uppercase; }
+.staticTreeMetaGrid dd { margin: 0; overflow: hidden; color: var(--text-muted); font: 10px/1.4 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.staticTreeMetaGrid dd code { display: block; overflow: hidden; color: var(--text-dim); font: 9px var(--font-mono); text-overflow: ellipsis; }
+.staticTreeControls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(170px, 220px) auto; align-items: end; gap: 10px; }
+.staticTreeControlGroup { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
+.staticTreeExpiry { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.staticTreeRevoke { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; border-top: 1px solid var(--border); }
+.staticTreeActions { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.staticTreeActions .dangerButton { height: 28px; padding-inline: 9px; font-size: 10px; }
 
 /* Aggregate discovery list (issue #136) — /static landing + Home Static tab. */
 .staticAggregateBody { display: flex; flex-direction: column; gap: 14px; }
@@ -424,9 +458,12 @@
   .themeGrid { grid-template-columns: 1fr; }
   .mcpLayout { grid-template-columns: 1fr; }
   .mcpList { min-height: 180px; border-right: 0; border-bottom: 1px solid var(--border); }
-  .staticMappingHeader, .staticMappingRevoke { align-items: stretch; flex-direction: column; }
-  .staticMappingBadges, .staticMappingActions { justify-content: flex-start; }
+  .staticMappingHeader { align-items: stretch; flex-direction: column; }
+  .staticMappingBadges { justify-content: flex-start; }
   .staticMappingMeta { grid-template-columns: 1fr 1fr; }
-  .staticMappingControls { grid-template-columns: 1fr; align-items: stretch; }
-  .staticMappingActions .dangerButton { flex: 1 1 auto; }
+  .staticTreeMetaGrid { grid-template-columns: 1fr 1fr; }
+  .staticTreeControls { grid-template-columns: 1fr; align-items: stretch; }
+  .staticTreeRevoke { align-items: stretch; flex-direction: column; }
+  .staticTreeActions { justify-content: flex-start; }
+  .staticTreeCreated, .staticTreeGroupRoot { display: none; }
 }
