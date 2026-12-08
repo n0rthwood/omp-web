@@ -71,7 +71,9 @@ export async function POST(req: Request) {
 
   const upstreamForm = new FormData();
   const name = audio instanceof File && audio.name ? audio.name : "audio.webm";
-  upstreamForm.append("audio", audio, name);
+  // OpenAI-compatible transcription endpoints expect the file field named
+  // `file`; the client-facing field stays `audio` per the frozen contract.
+  upstreamForm.append("file", audio, name);
   upstreamForm.append("model", model);
   if (language) upstreamForm.append("language", language);
 
