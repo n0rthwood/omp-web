@@ -186,6 +186,17 @@ type NoticeAction =
   | { type: "mark_oldest_exiting" }
   | { type: "remove"; id: string };
 
+/**
+ * Ephemeral idle-recap notice (#175): the session host ran a recap while this
+ * session sat idle and pushed the side-turn reply as a "recap" frame
+ * (HostRecapFrame). Rendered at the transcript tail only — never journaled
+ * client-side, never carried across a session switch.
+ */
+export interface RecapNotice {
+  id: string;
+  text: string;
+}
+
 export type AgentPhase =
   | { kind: "waiting_model" }
   | { kind: "running_command" }
@@ -561,6 +572,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>([]);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [noticeState, dispatchNotice] = useReducer(noticeReducer, { visible: [], pending: [] });
+  // #175 idle recaps: ephemeral transcript-tail notices. ChatWindow is keyed
+  // per session (AppShell sessionKey), so every session switch remounts this
+  // hook and starts empty; the session-load effect clears defensively.
+  const [recapNotices, setRecapNotices] = useState<RecapNotice[]>([]);
   const [sessionStatsOverride, setSessionStatsOverride] = useState<SessionStatsInfo | null>(null);
   const [extensionDialog, setExtensionDialog] = useState<ExtensionUiDialogRequest | null>(null);
   const [extensionCustomUi, setExtensionCustomUi] = useState<ExtensionUiCustomRequest | null>(null);
@@ -2316,6 +2331,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (title && (!eventSessionId || eventSessionId === sessionIdRef.current)) onSessionRenamed?.(title);
         break;
       }
+      case "recap": {
+        // Idle recap from the session host (#175): an ephemeral side-turn
+        // reply pushed as a "recap" frame. Strict session-id guard (the frame
+        // contract always carries sessionId): a stale or foreign frame must
+        // never surface in this transcript.
+        const text = event.text as string | undefined;
+        const eventSessionId = event.sessionId as string | undefined;
+        if (!text || eventSessionId !== sessionIdRef.current) break;
+        setRecapNotices((prev) => [...prev, { id: createClientId(), text }]);
+        break;
+      }
       case "extension_ui_cancelled":
         if (typeof event.requestId === "string") {
           setExtensionDialog((cur) => cur?.id === event.requestId ? null : cur);
@@ -3307,6 +3333,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     clearHistoricView();
     setOutline([]);
     setOutlineUserMessages(0);
+    // #175: recap notices are ephemeral — this effect runs on every mount,
+    // which IS the session switch (ChatWindow remounts per session).
+    setRecapNotices([]);
     outlineAnchorRef.current = null;
     const generation = historyLoadGenRef.current;
     const current = () => sessionIdRef.current === sid && historyLoadGenRef.current === generation;
@@ -3522,7 +3551,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode,
-    notices: noticeState.visible, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
+    notices: noticeState.visible, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection: isNew && newSessionModel === null,
     agentPhase,
     isNew,

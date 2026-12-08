@@ -143,7 +143,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode,
-    notices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
+    notices, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection,
     agentPhase,
     isNew,
@@ -1075,6 +1075,26 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                 </>
               );
             })()}
+            {/* #175 idle recaps: ephemeral notices at the transcript tail,
+                stacked in arrival order. No sound, no scroll side-effects. */}
+            {recapNotices.map((notice) => (
+              <div
+                key={notice.id}
+                data-testid="recap-notice"
+                title="Recap while you were away"
+                style={{
+                  fontSize: 13,
+                  fontStyle: "italic",
+                  color: "var(--text-muted)",
+                  padding: "8px 0",
+                  whiteSpace: "pre-wrap",
+                  overflowWrap: "break-word",
+                }}
+              >
+                {"※ recap: "}
+                {notice.text}
+              </div>
+            ))}
             {/* #104: while browsing history, live-only streaming/pending
                 content is hidden from the transcript body. Global agent
                 activity still shows in the header controls + composer. */}
