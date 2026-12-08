@@ -1,7 +1,6 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Settings } from "@oh-my-pi/pi-coding-agent";
 import { setOmpSetting } from "@/lib/omp-setting-access";
-import { formatRoleSelector } from "./model-roles";
 
 export interface ExplicitStartupPreferences {
   model?: { provider: string; modelId: string };
@@ -21,9 +20,15 @@ export interface EffectiveStartupPreferences {
  * level. Calling setModel()/setThinkingLevel() again would append duplicate
  * session entries and emit duplicate extension events.
  *
- * A model picked in the browser is stored as omp's `default` model role, which
- * is the same slot the TUI's `/model` writes — so the next `omp` run in a
- * terminal starts on the model the browser last selected, and vice versa.
+ * The browser NEVER rewrites omp's configuration: a model picked in the
+ * browser is a per-session choice only, and a new session's model comes from
+ * the composer pick or — with no pick — from the configured `modelRoles.default`
+ * resolved at startup. The TUI's `/model` may still write that role, which is
+ * why the browser and the TUI are now asymmetric: the TUI mutates the default,
+ * the browser does not.
+ *
+ * Thinking level is still persisted as omp's `defaultThinkingLevel` setting,
+ * matching the effective level the session actually applied.
  */
 export async function persistExplicitStartupPreferences(
   settings: Settings,
@@ -34,17 +39,10 @@ export async function persistExplicitStartupPreferences(
     return { modelDefaultChanged: false };
   }
 
-  let modelDefaultChanged = false;
-
-  if (
-    explicit.model
-    && effective.model
-    && explicit.model.provider === effective.model.provider
-    && explicit.model.modelId === effective.model.modelId
-  ) {
-    settings.setModelRole("default", formatRoleSelector(effective.model));
-    modelDefaultChanged = true;
-  }
+  // A browser model pick is a per-session choice; it must not touch
+  // modelRoles.default (see module doc). modelDefaultChanged therefore stays
+  // false, but the flag still rides session_info so the web-side cache
+  // invalidation plumbing stays exercised.
 
   if (
     explicit.thinkingLevel
@@ -54,5 +52,5 @@ export async function persistExplicitStartupPreferences(
   }
 
   await settings.flush();
-  return { modelDefaultChanged };
+  return { modelDefaultChanged: false };
 }
