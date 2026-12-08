@@ -91,6 +91,19 @@ export interface HostAttachAckFrame {
 	boundary?: HostHistoryBoundary;
 }
 
+/**
+ * Idle recap delivered to the web tier (#175). The session host ran an
+ * ephemeral side-channel turn (`recap.*`, same pipeline as `/btw`) after the
+ * session sat idle past `recap.idleSeconds`, and journaled the full text via
+ * `SessionManager.recordRecap` (history.db only). The client treats it as an
+ * ephemeral transcript notice — it is never written into the session file.
+ */
+export interface HostRecapFrame {
+	type: "recap";
+	text: string;
+	sessionId: string;
+}
+
 export function isHostJournalAnchor(value: unknown): value is HostJournalAnchor {
 	if (typeof value !== "object" || value === null) return false;
 	const anchor = value as Record<string, unknown>;
