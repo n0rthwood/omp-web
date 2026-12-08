@@ -51,9 +51,13 @@ export type NavTargetSelection = "defaults" | "none";
 
 export interface NavRunOptions {
   /**
-   * Only meaningful for `{ project: null, session: null }`. Supplying
-   * `"none"` for a project or session target is normalized to `"defaults"`
-   * so a project deeplink without a session still chooses `defaultSession()`.
+   * `"none"` selects nothing: a blank target opens the machine shell, and a
+   * project target without a session opens the project's new-session composer
+   * instead of `defaultSession()` (issue #172 — Home's "New Conversation"
+   * navigates with this intent). Only interactive `navigate()` callers can
+   * carry it for a project target — URL ingress keeps `"defaults"` there, so
+   * deeplinks and refreshes still choose `defaultSession()`. A session target
+   * ignores this field (the session is validated explicitly).
    */
   selection?: NavTargetSelection;
 }
@@ -79,11 +83,13 @@ const DEFAULT_TARGET: NavigationTarget = { machineId: LOCAL_MACHINE_ID, project:
  */
 export function resolveIntent(parsed: ParsedLocation, options: NavRunOptions = {}): NavIntent {
   if (parsed.kind === "target") {
-    const selection = options.selection === "none"
-      && parsed.target.project === null
-      && parsed.target.session === null
-      ? "none"
-      : "defaults";
+    // An explicit "none" means select-nothing at every target shape: a blank
+    // target opens the machine shell, and a project target without a session
+    // keeps the new-session intent instead of being normalized back to
+    // "defaults" (issue #172). URL ingress never supplies "none" for a project
+    // target (selectionAtLocationIngress), so deeplinks and refreshes keep the
+    // defaults behaviour.
+    const selection = options.selection === "none" ? "none" : "defaults";
     return { target: parsed.target, source: "url", home: false, selection };
   }
   return { home: true };

@@ -60,8 +60,9 @@ import { createContext, useContext } from "react";
 export interface NavigationNavigateOptions {
   history: "push" | "replace";
   /**
-   * `"none"` means a blank target opens only the machine shell. Callers that
-   * deliberately want a blank target to choose remembered defaults must opt
+   * `"none"` means select-nothing: a blank target opens only the machine
+   * shell, and a project target opens the project's new-session composer
+   * (issue #172). Callers that deliberately want remembered defaults must opt
    * into `"defaults"` so it remains distinct from the URL shape.
    */
   selection?: NavTargetSelection;

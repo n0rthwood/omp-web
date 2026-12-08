@@ -438,6 +438,39 @@ type SlashCommandsResponse = {
   commands?: SlashCommandInfo[];
 };
 
+/**
+ * The POST /api/agent/new body for a deferred new session (issue #172).
+ * Only explicit user overrides ride along: with a composer pick, provider +
+ * modelId travel together so the host starts on that model via --model; with
+ * no pick neither is sent and the server resolves the configured
+ * modelRoles.default. The route rejects a half-sent pick (provider XOR
+ * modelId), so the pair is never split.
+ */
+export function buildNewSessionRequestBody(
+  cwd: string,
+  overrides: {
+    toolNames: string[];
+    selectedModel: SelectedModel | null;
+    selectedThinkingLevel?: Exclude<ThinkingLevelOption, "auto"> | null;
+  },
+): {
+  cwd: string;
+  type: "ensure_session";
+  toolNames: string[];
+  provider?: string;
+  modelId?: string;
+  thinkingLevel?: Exclude<ThinkingLevelOption, "auto">;
+} {
+  const { toolNames, selectedModel, selectedThinkingLevel } = overrides;
+  return {
+    cwd,
+    type: "ensure_session",
+    toolNames,
+    ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
+    ...(selectedThinkingLevel ? { thinkingLevel: selectedThinkingLevel } : {}),
+  };
+}
+
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
     session, newSessionCwd, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSessionRenamed,
@@ -1486,15 +1519,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const res = await fetch(apiPath("/api/agent/new"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          cwd: newSessionCwd,
-          type: "ensure_session",
-          toolNames,
-          ...(selectedModel ? { provider: selectedModel.provider, modelId: selectedModel.modelId } : {}),
-          ...(selectedThinkingLevel
-            ? { thinkingLevel: selectedThinkingLevel }
-            : {}),
-        }),
+        body: JSON.stringify(buildNewSessionRequestBody(newSessionCwd, { toolNames, selectedModel, selectedThinkingLevel })),
       });
       const result = await res.json().catch(() => null) as {
         sessionId?: string;

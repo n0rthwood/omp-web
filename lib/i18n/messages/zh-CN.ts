@@ -1050,7 +1050,6 @@ export const zhCNLocale: LocalePlugin = {
     "home.collapseProject": "收起 {project}",
     "home.newConversation": "新对话",
     "home.newConversationChoose": "在以下位置创建：",
-    "home.newConversationFailed": "无法在 {name} 开始对话：{reason}",
     "home.contentTab": "内容",
     "home.tabConversations": "对话",
     "home.tabStatic": "静态内容",

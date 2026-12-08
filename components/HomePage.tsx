@@ -13,7 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionInfo } from "@/lib/types";
 import { mostRecentProjectRoots } from "@/lib/project-recency";
 import { formatRelativeTime } from "@/lib/i18n/format";
-import { apiPath, machineStorageKey } from "@/lib/api-path";
+import { machineStorageKey } from "@/lib/api-path";
 import { useI18n } from "@/hooks/useI18n";
 import { useMachines } from "@/lib/machine-context";
 import { useSessionList } from "@/lib/session-list-context";
@@ -127,8 +127,6 @@ export function HomePage() {
   const [shownAllGroupKeys, setShownAllGroupKeys] = useState<Set<string>>(() => new Set<string>());
   const aggregateGroupRefs = useRef(new Map<string, HTMLElement>());
   const [expandedGroupsStorageKey, setExpandedGroupsStorageKey] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [newConvError, setNewConvError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [chooserKey, setChooserKey] = useState<string | null>(null);
 
@@ -178,30 +176,18 @@ export function HomePage() {
     setRefreshing(false);
   }, [machines, machinesLoading, fetchSessionsFor]);
 
+  // Navigate with a new-session INTENT — no session id and no pre-created
+  // session (issue #172). ChatWindow mounts with isNew === true, so a
+  // composer model pick made before the first prompt is recorded into
+  // newSessionModelOverrideRef and the deferred ensure_new_session POST
+  // carries provider/modelId to the host; with no pick the host starts on the
+  // configured default. The resolver validates machine/project and surfaces
+  // failures through the nav error gate, like every other navigation.
   const createConversation = useCallback(
-    async (machineId: string, projectRoot: string, machineName: string) => {
-      setCreating(true);
-      setNewConvError(null);
-      try {
-        const res = await fetch(apiPath("/api/agent/new", machineId), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ cwd: projectRoot, type: "ensure_session" }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data?.success || !data.sessionId) {
-          const reason = data?.error ?? `Request failed (${res.status})`;
-          setNewConvError(t("home.newConversationFailed", { name: machineName, reason }));
-          return;
-        }
-        navigate({ machineId, project: projectRoot, session: data.sessionId }, { history: "push" });
-      } catch (err) {
-        setNewConvError(err instanceof Error ? err.message : "Request failed");
-      } finally {
-        setCreating(false);
-      }
+    (machineId: string, projectRoot: string) => {
+      navigate({ machineId, project: projectRoot, session: null }, { history: "push", selection: "none" });
     },
-    [navigate, t],
+    [navigate],
   );
 
   const setPickerOpen = (key: string | null) => {
@@ -681,37 +667,6 @@ export function HomePage() {
           <StaticContentList reloadKey={reloadKey} />
         ) : (
         <>
-        {newConvError && (
-          <div
-            role="alert"
-            style={{
-              display: "flex",
-              alignItems: "flex-start",
-              gap: 8,
-              padding: "8px 10px",
-              borderRadius: 7,
-              border: "1px solid var(--danger)",
-              background: "var(--bg-hover)",
-              marginBottom: 16,
-            }}
-          >
-            <span style={{ flex: 1, fontSize: 13, color: "var(--danger)" }}>{newConvError}</span>
-            <button
-              type="button"
-              aria-label="Dismiss"
-              onClick={() => setNewConvError(null)}
-              style={{
-                background: "transparent",
-                border: "none",
-                color: "var(--text-muted)",
-                cursor: "pointer",
-                fontSize: 16,
-                lineHeight: 1,
-                padding: 0,
-              }}
-            >×</button>
-          </div>
-        )}
         {viewMode === "aggregate" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
             <section
@@ -854,14 +809,14 @@ export function HomePage() {
                       <div style={{ position: "relative", display: "inline-flex", flexShrink: 0, marginLeft: 8 }}>
                         <button
                           type="button"
-                          disabled={creating || (pairs.length === 1 && pairs[0].machineOffline)}
+                          disabled={pairs.length === 1 && pairs[0].machineOffline}
                           title={pairs.length === 1 ? ncTarget : t("home.newConversation")}
                           aria-label={pairs.length === 1 ? ncTarget : t("home.newConversation")}
                           onClick={(event) => {
                             event.stopPropagation();
                             if (pairs.length === 1) {
                               if (pairs[0].machineOffline) return;
-                              void createConversation(pairs[0].machineId, pairs[0].projectRoot, pairs[0].machineName);
+                              createConversation(pairs[0].machineId, pairs[0].projectRoot);
                             } else {
                               setPickerOpen(chooserKey === group.key ? null : group.key);
                             }
@@ -878,10 +833,10 @@ export function HomePage() {
                             border: "1px solid var(--border)",
                             background: "var(--bg-hover)",
                             color: "var(--accent)",
-                            cursor: creating ? "progress" : "pointer",
+                            cursor: "pointer",
                           }}
                         >
-                          {creating ? <LoaderIcon size={12} /> : <PlusIcon />}
+                          <PlusIcon />
                           <span>{t("home.newConversation")}</span>
                           {pairs.length > 1 && <ChevronIcon open={chooserKey === group.key} />}
                         </button>
@@ -911,12 +866,12 @@ export function HomePage() {
                                 key={`${pair.machineId}\u0000${pair.projectRoot}`}
                                 type="button"
                                 role="menuitem"
-                                disabled={creating || pair.machineOffline}
+                                disabled={pair.machineOffline}
                           title={`${pair.machineName} · ${pair.projectRoot}`}
                                 onClick={(event) => {
                                   event.stopPropagation();
                                   setPickerOpen(null);
-                                  void createConversation(pair.machineId, pair.projectRoot, pair.machineName);
+                                  createConversation(pair.machineId, pair.projectRoot);
                                 }}
                                 style={{
                                   display: "flex",
@@ -928,7 +883,7 @@ export function HomePage() {
                                   borderRadius: 6,
                                   background: "transparent",
                                   color: "inherit",
-                                  cursor: creating || pair.machineOffline ? "progress" : "pointer",
+                                  cursor: pair.machineOffline ? "not-allowed" : "pointer",
                                   textAlign: "left",
                                   fontSize: 13,
                                 }}
