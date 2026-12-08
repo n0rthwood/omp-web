@@ -49,7 +49,8 @@ export interface IdleRecapOptions {
 export interface IdleRecap {
   /** Arm the idle timer after a terminal agent_end; cancels any pending arm. */
   arm(): void;
-  /** Cancel the pending timer AND abort an in-flight ephemeral recap turn. */
+  /** Cancel the pending timer AND abort an in-flight ephemeral recap turn.
+   *  Keeps the buffered text (arm() calls it too): see clearBuffered(). */
   cancel(): void;
   /** True while a recap is due: the idle timer is armed or its ephemeral turn
    *  is in flight. The idle reaper must not reap the host while this holds
@@ -58,6 +59,9 @@ export interface IdleRecap {
   /** Latest recap text for host_attach redelivery; undefined until one lands.
    *  A new recap replaces the buffer; delivery does not clear it. */
   bufferedRecap(): string | undefined;
+  /** Drop the buffered text: new work superseded it, so a host that stays
+   *  alive must not replay an hours-old recap on a later mount. */
+  clearBuffered(): void;
   /** Final teardown: cancel the timer and any in-flight turn. */
   dispose(): void;
 }
@@ -171,6 +175,9 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
     cancel,
     pending: () => timer !== undefined || abort !== undefined,
     bufferedRecap: () => buffered,
+    clearBuffered: () => {
+      buffered = undefined;
+    },
     dispose,
   };
 }

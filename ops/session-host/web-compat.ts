@@ -1505,8 +1505,11 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     if (disposed) return;
     if (type === "agent_start") {
       // A new turn (or a queued continuation draining after a non-terminal
-      // agent_end) supersedes any pending idle recap.
+      // agent_end) supersedes any pending recap AND its text: cancel() keeps
+      // the buffer, so a host that stays alive would otherwise replay an
+      // hours-old recap on a later mount.
       recap.cancel();
+      recap.clearBuffered();
     } else if (type === "agent_end") {
       recap.arm();
     } else if (type === "auto_compaction_start") {
