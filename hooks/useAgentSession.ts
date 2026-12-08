@@ -2229,6 +2229,44 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
   }, [agentRunning, reconcileAgentState]);
 
+
+  // Idle recap recovery for a tab that stayed open (#175). The live stream is
+  // closed EVENT_STREAM_IDLE_GRACE_MS after a settled turn, so a recap firing
+  // at recap.idleSeconds finds no listener, and the mount handshake never
+  // reruns on that tab. Reopen the stream on return-to-foreground or network
+  // recovery and ask the host to re-emit its buffered recap. No history
+  // reload: a recap renders from its own event, not from the message window.
+  useEffect(() => {
+    let cancelled = false;
+    const redeliverIfStreamClosed = () => {
+      if (cancelled || document.visibilityState !== "visible") return;
+      const sid = sessionIdRef.current;
+      if (!sid || eventSourceRef.current) return;
+      void (async () => {
+        try {
+          const connection = await connectEvents(sid);
+          if (cancelled) return;
+          if (connection.status === "connected") await requestRecapRedelivery(sid);
+          if (connection.status !== "connected" && connection.source.readyState !== EventSource.OPEN) {
+            connection.source.close();
+          }
+        } catch {
+          // Best effort: the next visible/online tick retries.
+        }
+      })();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") redeliverIfStreamClosed();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", redeliverIfStreamClosed);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", redeliverIfStreamClosed);
+    };
+  }, [connectEvents]);
+
   useEffect(() => {
     agentRunningRef.current = agentRunning;
   }, [agentRunning]);
