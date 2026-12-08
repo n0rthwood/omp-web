@@ -1,12 +1,23 @@
 // Issue #172 regression: a new session created with an explicit composer pick
-// must never reach POST /api/agent/new without provider+modelId — the pick is
-// what starts the host on the chosen model (--model), and the route rejects a
-// half-sent pick (provider XOR modelId). The body is built by
-// buildNewSessionRequestBody, the single source for that POST's body, so the
-// pick invariant is tested there.
+// must reach POST /api/agent/new carrying provider+modelId, because that pair
+// is what starts the host on the chosen model (`--model`); with no pick the
+// request must carry neither, so the server resolves the configured
+// `modelRoles.default` rather than a model left over from another conversation.
+//
+// The serialize tests pin buildNewSessionRequestBody, the single source of that
+// POST's body. The wiring test pins the production callsite: the original #172
+// failure was ensureNewSession sending a body with no model at all, which a
+// helper-only test cannot catch.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { buildNewSessionRequestBody } from "./useAgentSession.ts";
+
+const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
+const ensureSource = source.slice(
+  source.indexOf("const ensureNewSession = useCallback"),
+  source.indexOf("const uploadSessionFiles = useCallback"),
+);
 
 test("a pick always serializes as provider+modelId together", () => {
   const body = buildNewSessionRequestBody("/work/proj", {
@@ -47,4 +58,30 @@ test("an explicit thinking level survives only when set", () => {
     selectedThinkingLevel: null,
   });
   assert.ok(!("thinkingLevel" in without));
+});
+
+test("the real new-session POST is built from the composer pick", () => {
+  assert.ok(ensureSource.length > 0, "ensureNewSession must exist");
+
+  // The POST must go through the builder — an inline body is exactly how the
+  // pick got dropped in #172.
+  assert.match(
+    ensureSource,
+    /body: JSON\.stringify\(buildNewSessionRequestBody\(newSessionCwd, \{ toolNames, selectedModel, selectedThinkingLevel \}\)\)/,
+    "ensureNewSession must build its body with buildNewSessionRequestBody",
+  );
+  assert.doesNotMatch(
+    ensureSource,
+    /body: JSON\.stringify\(\{\s*cwd: newSessionCwd/,
+    "ensureNewSession must not hand-roll the request body",
+  );
+
+  // The pick comes from the user's override ref only. Reading a displayed or
+  // remembered default here would leak a previous conversation's model.
+  assert.match(
+    ensureSource,
+    /const selectedModel = newSessionModelOverrideRef\.current;/,
+    "the pick must come from newSessionModelOverrideRef",
+  );
+  assert.match(ensureSource, /if \(selectedModel\) setPendingModel\(selectedModel\);/);
 });

@@ -275,10 +275,24 @@ export function NavigationProvider({ children }: { children: React.ReactNode }):
     onMachineCommit: (machineId: string) => machinesRef.current.commitMachineId(machineId),
   }), []);
 
-  const runCurrentLocation = useCallback(() => {
+  /**
+   * Selection intent of the navigation that produced the URL currently shown,
+   * captured per write. URL ingress alone cannot recover it: issue #172's Home
+   * "New Conversation" opens a project target with `"none"` (the composer),
+   * a shape indistinguishable from a project deeplink, whose ingress is
+   * `"defaults"` (the project's default session). A retry of a failed
+   * interactive navigation must therefore re-run the intent the caller asked
+   * for, not the intent the address bar would imply.
+   */
+  const interactiveSelectionRef = useRef<{ url: string; selection: NavTargetSelection } | null>(null);
+
+  const runCurrentLocation = useCallback((selectionOverride?: NavTargetSelection) => {
     const { pathname, search } = currentLocation();
+    const url = pathname + search;
     const parsed = parseLocation(pathname, search);
-    const selection = selectionAtLocationIngress(parsed, search);
+    const selection = selectionOverride
+      ?? (interactiveSelectionRef.current?.url === url ? interactiveSelectionRef.current.selection : undefined)
+      ?? selectionAtLocationIngress(parsed, search);
     resolverRef.current!.run(parsed, buildDeps(), { selection });
   }, [buildDeps]);
 
@@ -291,6 +305,8 @@ export function NavigationProvider({ children }: { children: React.ReactNode }):
   // The nav module is the only popstate handler in the app.
   useEffect(() => {
     const onPopState = () => {
+      // Back/forward is URL ingress: drop any interactive intent it replaced.
+      interactiveSelectionRef.current = null;
       runCurrentLocation();
     };
     window.addEventListener("popstate", onPopState);
@@ -313,6 +329,9 @@ export function NavigationProvider({ children }: { children: React.ReactNode }):
     const selection = options.selection ?? "none";
     const url = buildUrl(next);
     writeAddressBar(url, options.history);
+    // Remember what the caller asked for, so a retry of a failed resolution
+    // re-runs this intent rather than the one the URL would imply (#172).
+    interactiveSelectionRef.current = { url, selection };
 
     if (resultRef.current.phase !== "error" && resultRef.current.home && next.session) {
       // Home has no mounted AppShellBody to pre-seed with the clicked
@@ -337,6 +356,7 @@ export function NavigationProvider({ children }: { children: React.ReactNode }):
   }, [buildDeps]);
 
   const goHome = useCallback(() => {
+    interactiveSelectionRef.current = null;
     writeAddressBar("/", "push");
     resolverRef.current!.run(parseLocation("/", ""), buildDeps());
   }, [buildDeps]);
