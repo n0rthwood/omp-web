@@ -1,3 +1,14 @@
+omp-web (0.5.70) jammy; urgency=medium
+
+  * Web sessions now support idle recap: after a configurable idle period,
+    the host generates a tool-free recap and delivers it as a transcript
+    notice, with buffering and redelivery across page mounts (#175).
+  * Chat: the voice input microphone is also available in the streaming
+    Steer/Follow-up composer and transient busy welcome state, not only the
+    normal Send composer (#174).
+
+ -- JoySort Release Bot <release@joysort.cc>  Tue, 08 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.69) jammy; urgency=medium
 
   * Chat: voice input in the composer — a mic button records via
