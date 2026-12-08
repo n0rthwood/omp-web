@@ -631,6 +631,15 @@ release/systemd/
   NEVER reaps turns, queues, subagents or background bash. Next message
   transparently re-spawns. Concurrent `startRpcSession()` calls share a
   single start Promise (`globalThis.__ompStartLocks`).
+- **Idle recap (#175)** is HOST-side: after a settled turn the host waits
+  `recap.idleSeconds` (default 240, clamped 1–3600), runs a tool-free ephemeral
+  side turn, journals it with `SessionManager.recordRecap` (history.db only)
+  and emits a `recap` frame (`HostRecapFrame`). Trap: arm/cancel are driven by
+  the decode-free `onOutboundType` transport channel
+  (`WebCompat.handleOutboundType`), NEVER by `onOutboundFrame`: that tap only
+  decodes frames ≤ 1 KiB (plus `OUTBOUND_FULL_FRAME_TYPES`) and a real
+  `agent_end` carries `messages`, so an arm site there silently never fires —
+  do not add `agent_end` to the full-decode set.
 - **Socket key ≠ session id.** `/api/agent/new` spawns under a temp key
   `__new__<uuid>`; socket/unit/marker are keyed by it while the registry and
   all routes use the real session id. Discovery resolves real id → socket

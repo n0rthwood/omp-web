@@ -11,7 +11,9 @@
  *   adapter ALWAYS accepts (#98): the host owns bounded buffering (droppable
  *   transient-progress lane + must-deliver queue) so the SDK writer never
  *   spools command responses behind a progress flood,
- * - an activity-whitelist tap used only for idle-reap bookkeeping,
+ * - an activity-whitelist tap used only for idle-reap bookkeeping, plus a
+ *   decode-free report of every outbound frame's TYPE (#175) for host
+ *   lifecycle bookkeeping that must hold for frames of any size,
  * - feeding accepted client frames into the shell-owned input ReadableStream.
  *
  * The shell NEVER interprets business commands: web-compat intercepts and the
@@ -60,7 +62,9 @@ const PROMPT_COMMAND_TYPES: Record<string, true> = { prompt: true, abort_and_pro
  * (extensionsReady) and carries the full slash-command catalog (tens of KiB);
  * prompt_result carries the final message for auto-title; subagent frames are
  * remembered for history. Streaming message frames are deliberately absent —
- * they are the multi-MiB writes the prefix bound exists to keep undecoded.
+ * they are the multi-MiB writes the prefix bound exists to keep undecoded —
+ * and so is agent_end (`messages` array, tens of MiB in long sessions): its
+ * lifecycle signal rides the decode-free onOutboundType channel instead (#175).
  */
 const OUTBOUND_FULL_FRAME_TYPES: Record<string, true> = {
   available_commands_update: true,
@@ -163,6 +167,26 @@ export function classifyOutboundLine(line: string): OutboundFrameInfo {
   };
 }
 
+/** First base64 characters of an rpc_chunk `data` field; 128 chars = 96 payload bytes. */
+const CHUNK_HEAD_BASE64 = /"data":"([A-Za-z0-9+/]{4,128})/;
+
+/**
+ * Logical type of a protocol-v2 chunk sequence, from its FIRST chunk (#175): a
+ * frame past MAX_RPC_FRAME_BYTES ships as rpc_chunk lines, so the line's own
+ * type says nothing about the frame inside. Decodes at most 96 bytes of the
+ * base64 head — never the payload — and applies the same leading-type rule as
+ * classifyOutboundLine.
+ */
+export function chunkedFrameType(line: string): string | undefined {
+  const head = CHUNK_HEAD_BASE64.exec(line)?.[1];
+  if (head === undefined) return undefined;
+  try {
+    return classifyOutboundLine(atob(head.slice(0, head.length - (head.length % 4)))).type;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface SessionTransportOptions {
   /** Requested key naming the socket (HostStartOptions.sessionId). */
   sessionId: string;
@@ -185,6 +209,18 @@ export interface SessionTransportOptions {
   onJournalAttach?: () => HostHistoryBoundary | Promise<HostHistoryBoundary>;
   /** Activity-whitelist tap hit (agent/prompt/subagent lifecycle). */
   onActivity?: (frameType: string) => void;
+  /**
+   * TYPE of every outbound SDK frame, reported once per logical frame without
+   * decoding its body (#175). Read from the bounded tap prefix — or, for a
+   * protocol-v2 chunk sequence, from the first chunk's base64 head — so it
+   * holds for frames of ANY size. This is the channel for lifecycle signals
+   * that need only the type: a real `agent_end` carries `messages`, routinely
+   * exceeds TAP_PREFIX_BYTES (tens of MiB in long sessions) and therefore
+   * never reaches the size-gated `onOutboundFrame`. Fires BEFORE
+   * `onOutboundFrame` for the same write; a throwing callback is swallowed
+   * (the tap never throws into the SDK writer).
+   */
+  onOutboundType?: (frameType: string) => void;
   /** Tap a parsed SDK outbound frame AFTER it was queued (response overlays). */
   onOutboundFrame?: (frame: unknown) => void;
 }
@@ -385,6 +421,18 @@ export async function createSessionTransport(options: SessionTransportOptions): 
       // RpcClient.start() consumes the first ready line or times out).
       if (type === "ready" && readyBytes === undefined && line.endsWith("}") && bytes.length <= TAP_PREFIX_BYTES) {
         readyBytes = TEXT_ENCODER.encode(`${line}\n`);
+      }
+      // #175: report the TYPE without decoding the body, so lifecycle signals
+      // (agent_end arms the idle recap) hold for frames of any size — the
+      // full-decode gate below deliberately skips everything past the prefix.
+      // Chunk sequences report their logical type once, at the first chunk.
+      if (options.onOutboundType) {
+        const frameType = type === "rpc_chunk" ? (cls.seqStart ? chunkedFrameType(line) : undefined) : type;
+        if (frameType !== undefined) {
+          try {
+            options.onOutboundType(frameType);
+          } catch { /* tap never throws */ }
+        }
       }
       if (ACTIVITY_FRAME_TYPES[type]) {
         if (type === "prompt_result") {

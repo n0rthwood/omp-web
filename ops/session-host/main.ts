@@ -365,6 +365,10 @@ async function main(): Promise<void> {
       cwd: sessionCwd,
       onFrame: (frame) => compat.handleInboundFrame(frame),
       onOutboundFrame: (frame) => compat.handleOutboundFrame(frame),
+      // #175: decode-free frame TYPE of every SDK write — drives the idle
+      // recap lifecycle for frames the size-gated onOutboundFrame never sees
+      // (a real agent_end carries `messages`).
+      onOutboundType: (type) => compat.handleOutboundType(type),
       onAttach: () => {
         compat.emitSessionInfo();
         // #175: re-deliver the buffered idle recap to every attaching client.

@@ -117,7 +117,7 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
         // An abort is the supersede path, not a failure. Real errors (e.g. a
         // model that rejects tools:false) log only; no frame is emitted.
         if (!controller.signal.aborted) {
-          console.error("[pi-web] idle recap turn failed:", error instanceof Error ? error.message : String(error));
+          console.error("[pi-web] idle recap turn failed:", error instanceof Error ? (error.stack ?? error.message) : String(error));
         }
       } finally {
         if (abort === controller) abort = undefined;

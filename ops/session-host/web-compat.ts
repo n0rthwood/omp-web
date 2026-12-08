@@ -357,6 +357,14 @@ interface OutboundResponse {
 
 export interface WebCompat {
   handleInboundFrame(frame: unknown): void;
+  /**
+   * Decode-free outbound frame TYPE (#175): the transport reports the type of
+   * EVERY SDK write, whatever its size, and this drives the idle-recap
+   * lifecycle (agent_end arms; agent_start / compaction cancel). It exists
+   * because handleOutboundFrame is size-gated: a real agent_end carries
+   * `messages` and never reaches it.
+   */
+  handleOutboundType(type: string): void;
   handleOutboundFrame(frame: unknown): void;
   emitSessionInfo(): void;
   hasLiveSubagents(): boolean;
@@ -1484,6 +1492,25 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // Outbound observation (tap on SDK output; host frames bypass the tap).
   // -------------------------------------------------------------------------
 
+  /**
+   * Decode-free outbound frame TYPE tap (#175). Drives the idle-recap
+   * lifecycle for frames of ANY size; it cannot ride handleOutboundFrame,
+   * which only sees frames within the transport's tap prefix (a real
+   * agent_end carries `messages`, tens of MiB in long sessions).
+   */
+  function handleOutboundType(type: string): void {
+    if (disposed) return;
+    if (type === "agent_start") {
+      // A new turn (or a queued continuation draining after a non-terminal
+      // agent_end) supersedes any pending idle recap.
+      recap.cancel();
+    } else if (type === "agent_end") {
+      recap.arm();
+    } else if (type === "auto_compaction_start") {
+      recap.cancel();
+    }
+  }
+
   function handleOutboundFrame(frame: unknown): void {
     if (disposed || !frame || typeof frame !== "object" || !("type" in frame)) return;
     const type = frame.type;
@@ -1543,20 +1570,9 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       return;
     }
 
-    if (type === "agent_start") {
-      // #175: a new turn (or a queued continuation draining after a
-      // non-terminal agent_end) supersedes any pending idle recap.
-      recap.cancel();
-      return;
-    }
-
     if (type === "agent_end" || type === "session_settled" || type === "session_renamed"
       || type === "auto_compaction_start" || type === "auto_compaction_end") {
       if (type === "agent_end" || type === "session_settled") activePartial = undefined;
-      // #175: terminal turn-end arms the idle recap; auto-compaction start
-      // cancels any pending arm or in-flight recap turn.
-      if (type === "agent_end") recap.arm();
-      if (type === "auto_compaction_start") recap.cancel();
       emitSessionInfo();
       return;
     }
@@ -1611,6 +1627,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   return {
     handleInboundFrame,
     handleOutboundFrame,
+    handleOutboundType,
     emitSessionInfo,
     hasLiveSubagents: () => subagents.getSubagents().length > 0,
     captureHistoryBoundary: () => captureDurableJournalBoundary(session, sessionManager, () => transport.currentSeq()),
