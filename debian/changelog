@@ -1,3 +1,18 @@
+omp-web (0.5.69) jammy; urgency=medium
+
+  * Chat: voice input in the composer — a mic button records via
+    MediaRecorder and inserts the polished transcript (fleet dictation
+    gateway: ASR + intent polish, routed through LiteLLM dictate-polish)
+    at the cursor; never auto-sent. Disabled with HTTPS guidance on
+    non-secure origins (#174).
+  * Chat: show the full session title in a small footer below the
+    composer (#173).
+  * New conversations from Home carry the composer's model pick; browser
+    model picks no longer rewrite modelRoles.default; the new-session
+    intent survives a failed navigation retry (#172).
+
+ -- JoySort Release Bot <release@joysort.cc>  Tue, 08 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.68) jammy; urgency=medium
 
   * Chat: show an elapsed timer (0.1 s precision) next to "Waiting for
