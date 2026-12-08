@@ -365,7 +365,11 @@ async function main(): Promise<void> {
       cwd: sessionCwd,
       onFrame: (frame) => compat.handleInboundFrame(frame),
       onOutboundFrame: (frame) => compat.handleOutboundFrame(frame),
-      onAttach: () => compat.emitSessionInfo(),
+      onAttach: () => {
+        compat.emitSessionInfo();
+        // #175: re-deliver the buffered idle recap to every attaching client.
+        compat.deliverBufferedRecap();
+      },
       onJournalAttach: () => {
         // #88 on the #99 journal-mode attach: ring replay no longer carries
         // host_prompt_identity, so re-emit identities of prompts still in

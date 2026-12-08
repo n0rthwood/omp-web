@@ -58,7 +58,8 @@ import type {
   SessionStatus,
   SubagentSnapshot,
 } from "../../lib/types";
-import { boundActivePartial, type HostHistoryBoundary, type HostJournalAnchor, type HostSessionInfoFrame } from "../../lib/session-host-protocol";
+import { boundActivePartial, type HostHistoryBoundary, type HostJournalAnchor, type HostRecapFrame, type HostSessionInfoFrame } from "../../lib/session-host-protocol";
+import { createIdleRecap } from "./idle-recap";
 import type { SessionTransport } from "./transport";
 import type { WebUiDecoration } from "./ui-decoration";
 import { inheritPromptProfile, type ManagedPromptProfile } from "../../lib/prompt-store";
@@ -369,6 +370,12 @@ export interface WebCompat {
    * wrapper can still settle the original submitter's draft.
    */
   pendingPromptIdentities(): Array<{ id: string; promptId: string; streamingBehavior?: string }>;
+  /**
+   * Deliver the buffered idle recap (#175): called on every host_attach via
+   * the transport's attach callback. Emits a HostRecapFrame when a recap has
+   * landed; a new recap replaces the buffer, delivery never clears it.
+   */
+  deliverBufferedRecap(): void;
   /** Resolves when runRpcMode has bound extensions (available_commands_update). */
   readonly extensionsReady: Promise<void>;
   dispose(): void;
@@ -469,6 +476,18 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   let autoTitleInFlight = false;
   let forceEmptySystemPrompt = false;
   let disposed = false;
+
+  // #175 idle recap: timer + ephemeral side turn, armed on terminal
+  // agent_end, cancelled by any activity (prompt, agent_start, compaction,
+  // shutdown, dispose).
+  const recap = createIdleRecap({
+    session,
+    sessionManager,
+    settings,
+    transport,
+    isDisposed: () => disposed,
+  });
+
   /** Latest in-flight assistant partial (#99), fed by the outbound tap. */
   let activePartial: { message: unknown; messageId?: string } | undefined;
 
@@ -1193,6 +1212,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       return;
     }
     if (type === "shutdown") {
+      recap.cancel();
       options.getDecoration()?.cancelAllPending();
       respondSuccess(id, "shutdown");
       onShutdown();
@@ -1220,6 +1240,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             });
             return;
           case "prompt": {
+            recap.cancel();
             if (session.isBashRunning) {
               throw new Error("Cannot send a prompt while a shell command is running");
             }
@@ -1234,6 +1255,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             return;
           }
           case "abort_and_prompt": {
+            recap.cancel();
             if (typeof id === "string") {
               promptMeta.set(id, {
                 message: String(command.message ?? ""),
@@ -1348,6 +1370,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           }
 
           case "compact":
+            recap.cancel();
             runHostCommand(id, type, async () => {
               const pending = session.compact(command.customInstructions as string | undefined);
               // compact() installs its controller synchronously: isCompacting
@@ -1520,9 +1543,20 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       return;
     }
 
+    if (type === "agent_start") {
+      // #175: a new turn (or a queued continuation draining after a
+      // non-terminal agent_end) supersedes any pending idle recap.
+      recap.cancel();
+      return;
+    }
+
     if (type === "agent_end" || type === "session_settled" || type === "session_renamed"
       || type === "auto_compaction_start" || type === "auto_compaction_end") {
       if (type === "agent_end" || type === "session_settled") activePartial = undefined;
+      // #175: terminal turn-end arms the idle recap; auto-compaction start
+      // cancels any pending arm or in-flight recap turn.
+      if (type === "agent_end") recap.arm();
+      if (type === "auto_compaction_start") recap.cancel();
       emitSessionInfo();
       return;
     }
@@ -1556,9 +1590,19 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
   }
 
+  /** #175: deliver the buffered idle recap on host_attach (once per attach). */
+  function deliverBufferedRecap(): void {
+    if (disposed) return;
+    const text = recap.bufferedRecap();
+    if (text === undefined) return;
+    const frame: HostRecapFrame = { type: "recap", text, sessionId: session.sessionId };
+    transport.emitHostFrame(frame);
+  }
+
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    recap.dispose();
     subagents.dispose();
     subagentHistory.clear();
     promptMeta.clear();
@@ -1577,6 +1621,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
         promptId: meta.promptId,
         ...(meta.streamingBehavior ? { streamingBehavior: meta.streamingBehavior } : {}),
       })),
+    deliverBufferedRecap,
     extensionsReady,
     dispose,
   };
