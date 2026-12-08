@@ -32,6 +32,7 @@ import {
 import { apiPath } from "@/lib/api-path";
 import { FolderIcon, getFileIcon } from "./FileIcons";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useVoiceInput } from "@/hooks/useVoiceInput";
 import { useI18n } from "@/hooks/useI18n";
 import { PRESET_DEFAULT, PRESET_FULL } from "@/lib/tool-presets";
 
@@ -782,6 +783,23 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     });
   }, []);
 
+  // #174 voice input: transcript lands in the composer via insertTextAtCursor;
+  // the user reviews and sends manually — never auto-send.
+  const voice = useVoiceInput({ onTranscript: insertTextAtCursor });
+  const voiceTitle = !voice.supported
+    ? t("chat.voiceInsecure")
+    : voice.phase === "recording"
+      ? t("chat.voiceRecording", { seconds: voice.elapsedSeconds })
+      : voice.phase === "transcribing"
+        ? t("chat.voiceTranscribing")
+        : t("chat.voiceStart");
+  const voiceErrorKey = voice.errorKey;
+  const clearVoiceError = voice.clearError;
+  useEffect(() => {
+    if (!voiceErrorKey) return;
+    const timer = window.setTimeout(() => clearVoiceError(), UPLOAD_ERROR_BANNER_MS);
+    return () => window.clearTimeout(timer);
+  }, [voiceErrorKey, clearVoiceError]);
   const showUploadError = useCallback((text: string) => {
     clearTimeout(uploadErrorTimeoutRef.current ?? undefined);
     setUploadErrorBanner({ id: Date.now(), text });
@@ -1833,6 +1851,24 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             {uploadErrorBanner.text}
           </div>
         )}
+        {voice.errorKey && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: 8, padding: "5px 10px", whiteSpace: "pre-line",
+              background: "rgba(239,68,68,0.07)", border: "1px solid rgba(239,68,68,0.3)",
+              borderRadius: 6, fontSize: 12, color: "#ef4444",
+              display: "flex", alignItems: "center", gap: 6,
+            }}
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="8" x2="12" y2="12" />
+              <line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
+            {t(voice.errorKey)}
+          </div>
+        )}
         {imageAttachError && (
           <div
             role="alert"
@@ -2353,6 +2389,41 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               )}
             </div>
           ) : (
+            <>
+            <button
+              type="button"
+              onClick={voice.toggle}
+              disabled={!voice.supported || voice.phase === "transcribing"}
+              title={voiceTitle}
+              aria-label={voiceTitle}
+              style={{
+                flexShrink: 0, alignSelf: "flex-end",
+                display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
+                height: 32, minWidth: 32,
+                padding: voice.phase === "recording" ? "0 8px" : 0,
+                background: voice.phase === "recording" ? "rgba(239,68,68,0.1)" : "none",
+                border: voice.phase === "recording" ? "1px solid rgba(239,68,68,0.35)" : "none",
+                borderRadius: 9,
+                color: voice.phase === "recording" ? "#ef4444" : voice.supported ? "var(--text-muted)" : "var(--text-dim)",
+                cursor: (!voice.supported || voice.phase === "transcribing") ? "not-allowed" : "pointer",
+                opacity: voice.supported ? 1 : 0.5,
+                transition: "background 0.12s, color 0.12s",
+              }}
+            >
+              {voice.phase === "recording" ? (
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><rect x="2" y="2" width="8" height="8" rx="1.5" /></svg>
+              ) : (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" y1="19" x2="12" y2="23" />
+                  <line x1="8" y1="23" x2="16" y2="23" />
+                </svg>
+              )}
+              {voice.phase === "recording" && (
+                <span style={{ fontSize: 12, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{voice.elapsedSeconds}s</span>
+              )}
+            </button>
             <button
               onClick={handleSend}
               disabled={(!value.trim() && !attachedImages.length) || isUploadingFiles}
@@ -2379,6 +2450,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               </svg>
               {t("chat.send")}
             </button>
+            </>
           )}
           </div>
         </div>
