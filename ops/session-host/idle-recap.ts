@@ -56,8 +56,8 @@ export interface IdleRecap {
    *  is in flight. The idle reaper must not reap the host while this holds
    *  (`recap.idleSeconds` can exceed the reaper's idle window). */
   pending(): boolean;
-  /** Latest recap text for host_attach redelivery; undefined until one lands.
-   *  A new recap replaces the buffer; delivery does not clear it. */
+  /** Latest recap text for host_attach / recap_redeliver delivery; undefined
+   *  until one lands. A new recap replaces the buffer; delivery never clears it. */
   bufferedRecap(): string | undefined;
   /** Drop the buffered text: new work superseded it, so a host that stays
    *  alive must not replay an hours-old recap on a later mount. */

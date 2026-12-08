@@ -642,6 +642,13 @@ release/systemd/
   `agent_end` carries `messages`, so an arm site there silently never fires —
   do not add `agent_end` to the full-decode set. (2) A pending recap keeps the
   reaper from reaping (`recap.idleSeconds` can exceed the 10 min window).
+  (3) The wrapper stays attached after its last SSE listener leaves, so the
+  attach-time delivery never reruns: a mounting page sends `recap_redeliver`
+  once, after its stream connects, and the host re-emits the buffered frame
+  (no new turn, no journal write); `agent_start` clears that buffer. (4) The
+  page closes its SSE `EVENT_STREAM_IDLE_GRACE_MS` (30 s) after a turn it ran
+  settles, so on such a page the live frame at +`idleSeconds` has no listener
+  and the recap shows only after the next mount.
 - **Socket key ≠ session id.** `/api/agent/new` spawns under a temp key
   `__new__<uuid>`; socket/unit/marker are keyed by it while the registry and
   all routes use the real session id. Discovery resolves real id → socket

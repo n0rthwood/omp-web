@@ -66,3 +66,17 @@ export async function sendAgentCommand<T = unknown>(
   }
   return body.data as T;
 }
+
+/**
+ * Mount handshake for the idle recap (#175): ask the session host to re-emit
+ * its buffered recap. A recap that fired while no stream was subscribed is
+ * dropped by the wrapper (it stays attached, so the host's attach-time
+ * delivery never reruns), so a view that mounts later requests it explicitly.
+ * The recap itself arrives as a "recap" event on the live stream; the result
+ * only says whether the host held one. Send it after the stream is connected,
+ * and only for an existing, live session.
+ */
+export async function requestRecapRedelivery(sessionId: string): Promise<boolean> {
+  const data = await sendAgentCommand<{ delivered?: boolean } | null>(sessionId, { type: "recap_redeliver" });
+  return data?.delivered === true;
+}

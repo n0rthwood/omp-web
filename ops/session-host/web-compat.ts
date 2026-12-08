@@ -383,10 +383,11 @@ export interface WebCompat {
   pendingPromptIdentities(): Array<{ id: string; promptId: string; streamingBehavior?: string }>;
   /**
    * Deliver the buffered idle recap (#175): called on every host_attach via
-   * the transport's attach callback. Emits a HostRecapFrame when a recap has
-   * landed; a new recap replaces the buffer, delivery never clears it.
+   * the transport's attach callback and by the `recap_redeliver` command.
+   * Emits a HostRecapFrame when a recap has landed and reports whether one
+   * was emitted; a new recap replaces the buffer, delivery never clears it.
    */
-  deliverBufferedRecap(): void;
+  deliverBufferedRecap(): boolean;
   /** Resolves when runRpcMode has bound extensions (available_commands_update). */
   readonly extensionsReady: Promise<void>;
   dispose(): void;
@@ -1297,6 +1298,18 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           case "get_subagent_messages":
             runHostCommand(id, type, () => getSubagentMessages(command));
             return;
+          case "recap_redeliver":
+            // #175: re-emit the buffered idle recap on request. Premise: the
+            // web wrapper attaches ONCE and stays attached after its last SSE
+            // listener leaves, so onAttach (deliverBufferedRecap) never runs
+            // again for a page that mounts later — and a recap that fired
+            // while no listener was subscribed is dropped at the wrapper.
+            // Redelivery is therefore a command a mounting view sends, not a
+            // function of attach. Idempotent and side-effect free: no new
+            // ephemeral turn, no recordRecap, buffer untouched; answers
+            // `delivered:false` when nothing is buffered.
+            respondSuccess(id, type, { delivered: deliverBufferedRecap() });
+            return;
 
           case "set_model": {
             const provider = String(command.provider ?? "");
@@ -1612,13 +1625,14 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
   }
 
-  /** #175: deliver the buffered idle recap on host_attach (once per attach). */
-  function deliverBufferedRecap(): void {
-    if (disposed) return;
+  /** #175: emit the buffered idle recap; false when none is held. */
+  function deliverBufferedRecap(): boolean {
+    if (disposed) return false;
     const text = recap.bufferedRecap();
-    if (text === undefined) return;
+    if (text === undefined) return false;
     const frame: HostRecapFrame = { type: "recap", text, sessionId: session.sessionId };
     transport.emitHostFrame(frame);
+    return true;
   }
 
   function dispose(): void {

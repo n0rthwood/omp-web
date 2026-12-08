@@ -97,6 +97,10 @@ export interface HostAttachAckFrame {
  * session sat idle past `recap.idleSeconds`, and journaled the full text via
  * `SessionManager.recordRecap` (history.db only). The client treats it as an
  * ephemeral transcript notice — it is never written into the session file.
+ * Emitted live when the recap lands, on every attach, and again whenever a
+ * client sends the `recap_redeliver` command (answered `{ delivered }`; the
+ * buffered text is replayed, nothing is re-run or re-journaled). The host
+ * drops the buffer when the next turn starts.
  */
 export interface HostRecapFrame {
 	type: "recap";

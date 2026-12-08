@@ -17,7 +17,7 @@ import { isBlockingExtensionUiRequest } from "@/lib/browser-notifications";
 import { normalizeToolCalls } from "@/lib/normalize";
 import { stripAnsi } from "@/lib/ansi";
 import { apiPath } from "@/lib/api-path";
-import { apiErrorMessage, isPromptRejectedError, sendAgentCommand } from "@/lib/agent-client";
+import { apiErrorMessage, isPromptRejectedError, requestRecapRedelivery, sendAgentCommand } from "@/lib/agent-client";
 import { confirmDraft, createSubmissionTracker, rekeyDraft } from "@/lib/draft-store";
 import { getToolNamesForPreset, type ToolEntry } from "@/lib/tool-presets";
 import type { ContextUsage, SessionStatsInfo, SlashCommandInfo } from "@/lib/omp-types";
@@ -195,6 +195,16 @@ type NoticeAction =
 export interface RecapNotice {
   id: string;
   text: string;
+}
+
+/**
+ * Append an idle-recap notice (#175), skipping text already on screen. A
+ * `recap_redeliver` handshake from ANOTHER tab makes the host re-emit its
+ * buffered recap to every subscribed stream, so a tab that already rendered
+ * it live must not stack a duplicate (each tab shows a recap exactly once).
+ */
+export function appendRecapNotice(notices: RecapNotice[], text: string, id: string): RecapNotice[] {
+  return notices.some((notice) => notice.text === text) ? notices : [...notices, { id, text }];
 }
 
 export type AgentPhase =
@@ -2339,7 +2349,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const text = event.text as string | undefined;
         const eventSessionId = event.sessionId as string | undefined;
         if (!text || eventSessionId !== sessionIdRef.current) break;
-        setRecapNotices((prev) => [...prev, { id: createClientId(), text }]);
+        setRecapNotices((prev) => appendRecapNotice(prev, text, createClientId()));
         break;
       }
       case "extension_ui_cancelled":
@@ -3401,6 +3411,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (result.status !== "connected" && result.source.readyState !== EventSource.OPEN) {
           result.source.close();
         }
+        // #175: the stream is live, so a recap the host buffered while this
+        // page was closed can reach it. Once per mount, existing sessions only.
+        if (result.status === "connected") void requestRecapRedelivery(sid).catch(() => {});
         return;
       }
 
@@ -3415,6 +3428,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (connection.status !== "connected" && connection.source.readyState !== EventSource.OPEN) {
           connection.source.close();
         }
+        if (connection.status === "connected") void requestRecapRedelivery(sid).catch(() => {});
       }
     };
     void bootstrap();
