@@ -1,19 +1,18 @@
 import { NextResponse } from "next/server";
 import { isApiRequestAllowed } from "@/lib/request-security";
 import { getWebUserOrSynthetic } from "@/lib/web-auth-context";
+import {
+  DEFAULT_TRANSCRIBE_URL,
+  DEFAULT_VOICE_MODEL,
+  NO_STORE,
+  UPSTREAM_TIMEOUT_MS,
+  extractTranscriptText,
+  uploadSizeGuard,
+  upstreamErrorBody,
+  voiceError,
+} from "@/lib/voice-transcribe";
 
 export const dynamic = "force-dynamic";
-
-const NO_STORE = { "Cache-Control": "no-store" };
-
-/** Hard cap on the uploaded recording (the multipart frame the client sends). */
-export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
-
-export const DEFAULT_TRANSCRIBE_URL = "http://172.30.3.109:4010/v1/audio/transcriptions";
-export const DEFAULT_VOICE_MODEL = "dictate-polish";
-
-/** Upstream LiteLLM can take a while on long recordings; bound the whole call. */
-const UPSTREAM_TIMEOUT_MS = 90_000;
 
 /**
  * POST /api/voice/transcribe — voice input for the chat composer (#174).
@@ -24,7 +23,8 @@ const UPSTREAM_TIMEOUT_MS = 90_000;
  *
  * Error shape is frozen for the client: {"error":{"message":"..."}} with
  * 503 when unconfigured, 502 when the upstream fails, 413 when the upload
- * exceeds MAX_UPLOAD_BYTES.
+ * exceeds MAX_UPLOAD_BYTES (lib/voice-transcribe.ts — Next.js route modules
+ * may only export handlers + route config, so the helpers live there).
  *
  * LOCAL-ONLY surface (like web-me/machines): plain relative URL on the
  * client, never lib/api-path.ts, and deliberately NOT in the fleet proxy
@@ -32,41 +32,6 @@ const UPSTREAM_TIMEOUT_MS = 90_000;
  * the gateway. proxy.ts already gates /api/* (trust + auth); the guards below
  * are defense in depth, same as the other local-only routes.
  */
-
-/** Contract-shaped error response. */
-export function voiceError(status: number, message: string): NextResponse {
-  return NextResponse.json({ error: { message } }, { status, headers: NO_STORE });
-}
-
-/** 413 guard: an error response when the upload exceeds the cap, else null. */
-export function uploadSizeGuard(size: number): NextResponse | null {
-  if (!Number.isFinite(size) || size <= MAX_UPLOAD_BYTES) return null;
-  return voiceError(413, `Audio upload exceeds the ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB limit.`);
-}
-
-/** Maps an upstream fetch failure (timeout, network, DNS) onto the 502 shape. */
-export function upstreamErrorBody(error: unknown): { error: { message: string } } {
-  if (error instanceof Error) {
-    if (error.name === "TimeoutError" || error.name === "AbortError") {
-      return { error: { message: "Transcription upstream timed out." } };
-    }
-    return { error: { message: `Transcription upstream request failed: ${error.message}` } };
-  }
-  return { error: { message: "Transcription upstream request failed." } };
-}
-
-/**
- * Pulls `text` out of the OpenAI transcription response. Missing or
- * non-string values yield "" — the contract allows an empty transcript.
- */
-export function extractTranscriptText(payload: unknown): string {
-  if (payload !== null && typeof payload === "object" && "text" in payload) {
-    const text = payload.text; // unknown after `in` narrowing
-    if (typeof text === "string") return text;
-  }
-  return "";
-}
-
 export async function POST(req: Request) {
   if (!isApiRequestAllowed(req)) return voiceError(403, "Untrusted API request");
   const user = await getWebUserOrSynthetic(req);
