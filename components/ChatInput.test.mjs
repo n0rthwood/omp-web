@@ -565,3 +565,34 @@ test("promotion hands the session composer the moved draft and leaves the provis
     uninstallLocalStorage();
   }
 });
+
+// #174: the microphone control must be reachable from both composer branches.
+// Under SSR `window` is undefined, so the control renders disabled; the mic
+// glyph path is the stable marker for "the mic button is present".
+test("the microphone control renders in the idle, streaming, and busy-welcome composer branches (#174)", () => {
+  const micGlyph = "M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z";
+  const countMic = (html) => html.split(micGlyph).length - 1;
+  const render = (props) => renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ChatInput, { onSend() {}, onAbort() {}, ...props }),
+    ),
+  );
+
+  installLocalStorage();
+  try {
+    // Idle composer: exactly one mic control.
+    assert.equal(countMic(render({ isStreaming: false, draftKey: "voice:idle" })), 1);
+
+    // Streaming composer with steer/follow-up available: the mic sits in the
+    // same control group as the queue buttons, not only in the idle branch.
+    assert.equal(countMic(render({ isStreaming: true, onSteer() {}, onFollowUp() {}, draftKey: "voice:streaming" })), 1);
+
+    // Streaming composer without queue callbacks (a transiently busy
+    // new-session welcome composer): the mic control is still rendered.
+    assert.equal(countMic(render({ isStreaming: true, draftKey: "voice:busy" })), 1);
+  } finally {
+    uninstallLocalStorage();
+  }
+});
