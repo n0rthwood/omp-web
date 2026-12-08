@@ -596,6 +596,29 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     />
   ) : null;
 
+  // The generated session title, in small type below the composer and shown
+  // in full (issue #173). Updates live: auto-title and manual renames both
+  // flow through the session_renamed relay into session.name.
+  const sessionTitle = (session?.name ?? "").trim();
+  const sessionTitleFooter = sessionTitle ? (
+    <div data-testid="session-title-footer" style={{ padding: `2px ${CHAT_COLUMN_PADDING}px 8px`, flexShrink: 0 }}>
+      <div
+        style={{
+          maxWidth: 820,
+          margin: "0 auto",
+          fontSize: 12,
+          lineHeight: 1.5,
+          color: "var(--text-dim)",
+          textAlign: "center",
+          whiteSpace: "normal",
+          overflowWrap: "anywhere",
+        }}
+      >
+        {sessionTitle}
+      </div>
+    </div>
+  ) : null;
+
   if (loading) {
     return (
       <div className="flex h-full items-center justify-center text-text-muted">
@@ -1171,6 +1194,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
         )}
         {chatInputElement}
         <ExtensionStatusBar statuses={extensionStatuses} />
+        {sessionTitleFooter}
       </div>
       </>
       )}

@@ -124,9 +124,15 @@ test("issue #60: URL ingress captures a bare machine path once and carries selec
     navProviderSource,
     /parsed\.kind === "target"\s*&& search === ""\s*&& parsed\.target\.project === null\s*&& parsed\.target\.session === null\s*\? "none"\s*: "defaults"/,
   );
+  // #172 made runCurrentLocation take an optional override and prefer a
+  // remembered interactive intent; URL ingress is still the fallback it ends on.
   assert.match(
     navProviderSource,
-    /const runCurrentLocation = useCallback\(\(\) => \{\s*const \{ pathname, search \} = currentLocation\(\);\s*const parsed = parseLocation\(pathname, search\);\s*const selection = selectionAtLocationIngress\(parsed, search\);\s*resolverRef\.current!\.run\(parsed, buildDeps\(\), \{ selection \}\);/,
+    /const runCurrentLocation = useCallback\(\(selectionOverride\?: NavTargetSelection\) => \{\s*const \{ pathname, search \} = currentLocation\(\);/,
+  );
+  assert.match(
+    navProviderSource,
+    /\?\? selectionAtLocationIngress\(parsed, search\);\s*resolverRef\.current!\.run\(parsed, buildDeps\(\), \{ selection \}\);/,
   );
   assert.equal(
     (navProviderSource.match(/runCurrentLocation\(\);/g) ?? []).length,
@@ -259,4 +265,50 @@ test("final-review fix #1: AppShellBody's sync effect is keyed on resolutionRevi
   // Popstate must never create/replace history entries from this effect.
   assert.doesNotMatch(effectBody, /router\.(replace|push)\(/);
   assert.doesNotMatch(effectBody, /nav\.navigate\(/);
+});
+
+// issue #172: a retried interactive navigation must not fall back to URL
+// ingress. Home's "New Conversation" opens a project target with selection
+// "none" (the composer); that URL parsed as a deeplink yields "defaults" (the
+// project's default session), so without a remembered intent a retry of a
+// failed remote navigation would reopen an existing conversation instead.
+const navSource = fs.readFileSync(new URL("./NavigationProvider.tsx", import.meta.url), "utf8");
+
+test("NavigationProvider remembers the interactive selection per URL and prefers it over ingress on retry", () => {
+  assert.ok(
+    navSource.includes("const interactiveSelectionRef = useRef<{ url: string; selection: NavTargetSelection } | null>(null);"),
+    "an interactive selection ref must exist",
+  );
+  // navigate() records the intent it was asked for, keyed by the URL it wrote.
+  assert.ok(navSource.includes("interactiveSelectionRef.current = { url, selection };"));
+  assert.ok(
+    navSource.indexOf("writeAddressBar(url, options.history);") < navSource.indexOf("interactiveSelectionRef.current = { url, selection };"),
+    "the intent is recorded for the URL that was just written",
+  );
+
+  // runCurrentLocation() prefers the remembered intent for this exact URL and
+  // only then falls back to URL ingress.
+  const runBody = navSource.slice(
+    navSource.indexOf("const runCurrentLocation = useCallback"),
+    navSource.indexOf("// Boot: resolve the page's initial location once"),
+  );
+  assert.ok(runBody.length > 0);
+  const remembered = runBody.indexOf("interactiveSelectionRef.current?.url === url ? interactiveSelectionRef.current.selection : undefined");
+  const ingress = runBody.indexOf("selectionAtLocationIngress(parsed, search)");
+  assert.ok(remembered >= 0, "the remembered intent must be consulted");
+  assert.ok(ingress > remembered, "ingress must be the last resort, after the remembered intent");
+});
+
+test("NavigationProvider drops the interactive intent when the URL changes by other means", () => {
+  // Back/forward and Home are URL ingress; a stale remembered intent would
+  // otherwise override what the user actually navigated to.
+  const popStart = navSource.indexOf("const onPopState = () => {");
+  const popEnd = navSource.indexOf("};", popStart);
+  assert.ok(popStart >= 0 && popEnd > popStart);
+  assert.ok(navSource.slice(popStart, popEnd).includes("interactiveSelectionRef.current = null;"));
+
+  const homeStart = navSource.indexOf("const goHome = useCallback");
+  const homeEnd = navSource.indexOf("}, [buildDeps]);", homeStart);
+  assert.ok(homeStart >= 0 && homeEnd > homeStart);
+  assert.ok(navSource.slice(homeStart, homeEnd).includes("interactiveSelectionRef.current = null;"));
 });

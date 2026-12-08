@@ -1061,7 +1061,6 @@ export const enLocale: LocalePlugin = {
     "home.collapseProject": "Collapse {project}",
     "home.newConversation": "New conversation",
     "home.newConversationChoose": "Create on one of these:",
-    "home.newConversationFailed": "Couldn't start a conversation on {name}. {reason}",
     "home.contentTab": "Content",
     "home.tabConversations": "Conversations",
     "home.tabStatic": "Static content",
