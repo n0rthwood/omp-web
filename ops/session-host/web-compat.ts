@@ -368,6 +368,9 @@ export interface WebCompat {
   handleOutboundFrame(frame: unknown): void;
   emitSessionInfo(): void;
   hasLiveSubagents(): boolean;
+  /** An idle recap is due (timer armed or ephemeral turn in flight): the idle
+   *  reaper must not reap the host (#175). */
+  hasPendingRecap(): boolean;
   /** Atomic durable journal/live boundary (#99/#124); awaits in-flight
    *  message persistence, then snapshots flush + seq synchronously. */
   captureHistoryBoundary(): Promise<HostHistoryBoundary>;
@@ -1630,6 +1633,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     handleOutboundType,
     emitSessionInfo,
     hasLiveSubagents: () => subagents.getSubagents().length > 0,
+    hasPendingRecap: () => recap.pending(),
     captureHistoryBoundary: () => captureDurableJournalBoundary(session, sessionManager, () => transport.currentSeq()),
     pendingPromptIdentities: () => [...promptMeta.entries()]
       .filter((entry): entry is [string, PromptMeta & { promptId: string }] => typeof entry[1].promptId === "string" && entry[1].promptId.length > 0)

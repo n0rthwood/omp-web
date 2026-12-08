@@ -4,7 +4,9 @@
  * message transparently re-spawns it. NEVER reaps active sessions: the SDK
  * settle predicate covers streaming turns, admitted submissions, queued
  * steering/follow-ups and pending async work (subagents, background bash);
- * the host additionally guards open prompts, live subagents and shell runs.
+ * the host additionally guards open prompts, live subagents, shell runs and
+ * a pending idle recap (#175: `recap.idleSeconds` may exceed the idle window,
+ * and a reaped host would lose the recap it still owes).
  */
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
 import { isRpcSessionSettled } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
@@ -16,6 +18,8 @@ export interface IdleReaperOptions {
   session: AgentSession;
   transport: SessionTransport;
   hasLiveSubagents: () => boolean;
+  /** An idle recap is due (timer armed or its ephemeral turn in flight). */
+  hasPendingRecap: () => boolean;
   /** Reap action: close the shell-owned input → SDK EOF teardown → exit. */
   onReap: () => void;
   /** Test override; defaults to OMP_WEB_HOST_IDLE_MS or 10 minutes. */
@@ -48,6 +52,7 @@ export function startIdleReaper(options: IdleReaperOptions): IdleReaper {
       || options.transport.hasOpenPrompt()
       || options.hasLiveSubagents()
       || options.session.isBashRunning
+      || options.hasPendingRecap()
       || options.session.isCompacting
     );
   }

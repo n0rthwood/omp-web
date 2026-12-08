@@ -426,6 +426,7 @@ async function main(): Promise<void> {
       session,
       transport,
       hasLiveSubagents: () => compat.hasLiveSubagents(),
+      hasPendingRecap: () => compat.hasPendingRecap(),
       onReap: () => {
         console.log(`[omp-web-host] idle reap: session ${sessionManager.getSessionId()}`);
         closeInputAndArmExit();

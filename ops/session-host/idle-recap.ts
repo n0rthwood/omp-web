@@ -51,6 +51,10 @@ export interface IdleRecap {
   arm(): void;
   /** Cancel the pending timer AND abort an in-flight ephemeral recap turn. */
   cancel(): void;
+  /** True while a recap is due: the idle timer is armed or its ephemeral turn
+   *  is in flight. The idle reaper must not reap the host while this holds
+   *  (`recap.idleSeconds` can exceed the reaper's idle window). */
+  pending(): boolean;
   /** Latest recap text for host_attach redelivery; undefined until one lands.
    *  A new recap replaces the buffer; delivery does not clear it. */
   bufferedRecap(): string | undefined;
@@ -165,6 +169,7 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
   return {
     arm,
     cancel,
+    pending: () => timer !== undefined || abort !== undefined,
     bufferedRecap: () => buffered,
     dispose,
   };
