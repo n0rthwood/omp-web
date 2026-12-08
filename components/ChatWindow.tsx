@@ -1076,7 +1076,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               );
             })()}
             {/* #175 idle recaps: ephemeral notices at the transcript tail,
-                stacked in arrival order. No sound, no scroll side-effects. */}
+                stacked in arrival order. No sound, no scroll side-effects.
+                Height-bounded and scrollable: a long reply must not push the
+                transcript away (history.db keeps the full text regardless). */}
             {recapNotices.map((notice) => (
               <div
                 key={notice.id}
@@ -1089,6 +1091,8 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                   padding: "8px 0",
                   whiteSpace: "pre-wrap",
                   overflowWrap: "break-word",
+                  maxHeight: 120,
+                  overflowY: "auto",
                 }}
               >
                 {"※ recap: "}
