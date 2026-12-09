@@ -1,3 +1,13 @@
+omp-web (0.5.72) jammy; urgency=medium
+
+  * Chat: opening a session whose host reports a live state no longer gets
+    stuck on "Loading session...". The page-loading latch is released once a
+    resync installs the durable window, and also when the live stream cannot
+    be attached, so a stale "running" state never hides an already-installed
+    transcript (#177). Regression guard: hooks/durable-install-race.test.mjs.
+
+ -- JoySort Release Bot <release@joysort.cc>  Wed, 09 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.71) jammy; urgency=medium
 
   * Chat: a tab that was hidden, frozen or offline catches up with the
