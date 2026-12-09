@@ -1,3 +1,20 @@
+omp-web (0.5.71) jammy; urgency=medium
+
+  * Chat: a tab that was hidden, frozen or offline catches up with the
+    durable session journal when it returns, without a page reload. Every
+    reconnect path (foreground/online, stream errors, connect timeout,
+    buffer overflow, pre-send, host death) re-splices from a fresh journal
+    boundary and releases buffered live events exactly once (#176).
+  * Chat: older or superseded history refreshes can no longer overwrite a
+    newer window or its session metadata; compaction/rewrite shrinks install
+    correctly, and branch switches wait for the server transition (#176).
+  * Session host: a journal boundary whose persistence never settles now
+    fails and is retried instead of being captured incomplete; host death
+    closes every attached event stream, and agent_end keeps its
+    continuation flag on the wire (#176).
+
+ -- JoySort Release Bot <release@joysort.cc>  Wed, 09 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.70) jammy; urgency=medium
 
   * Web sessions now support idle recap: after a configurable idle period,
