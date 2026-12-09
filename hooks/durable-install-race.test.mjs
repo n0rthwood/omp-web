@@ -257,3 +257,20 @@ test("a successful resync clears the mount's page-loading latch (0.5.71 regressi
     "the failed-resync release must follow the coordinator await",
   );
 });
+
+test("a same-anchor resync still restores session metadata and the outline", () => {
+  // The fast path installs no journal window, and the bootstrap `running`
+  // branch skipped loadSession, so nothing would write `data`/contextUsage/
+  // planMode/leaf or load the outline — leaving a rendered transcript beside
+  // an empty outline and a "?" context meter (#177).
+  const commit = resyncSource.indexOf("historyBoundaryRef.current = connection.historyBoundary;");
+  assert.ok(commit >= 0, "boundary commit missing");
+  const afterCommit = resyncSource.slice(commit);
+  assert.match(
+    afterCommit,
+    /if \(sameCommittedWindow\) void loadSession\(sid, false, false, connection\.historyBoundary\.journal\);/,
+    "a same-anchor resync must still issue one bounded detail read for metadata + outline",
+  );
+  // It must not gate or await the resync result.
+  assert.doesNotMatch(afterCommit, /await loadSession\(sid, false, false, connection\.historyBoundary\.journal\)/);
+});
