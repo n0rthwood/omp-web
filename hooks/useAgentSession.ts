@@ -1971,6 +1971,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // state never resets and the opaque "Loading session..." screen covers a
     // transcript that is already installed (#176 regression, 0.5.71).
     setLoading(false);
+    // Session metadata (data/contextUsage/planMode/leaf) and the outline are
+    // only written by a loadSession() that installs a window. A same-anchor
+    // reconnect installs nothing, and on the bootstrap `running` branch that
+    // skipped loadSession entirely, so the mount would keep data === null:
+    // the outline, context meter and session info all stay empty next to a
+    // fully rendered transcript (#177). One bounded detail read restores them;
+    // it reuses loadSession's own gates and never blocks the resync result.
+    if (sameCommittedWindow) void loadSession(sid, false, false, connection.historyBoundary.journal);
     return true;
   }, [connectEvents, loadSession, releaseLiveBuffer, discardEventSource]);
 
