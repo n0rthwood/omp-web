@@ -169,7 +169,8 @@ export class AgentSessionWrapper {
   private readonly terminate: { allowed: boolean };
   private readonly attachToHost: () => void;
   private shutdownPromise: Promise<void> | null = null;
-  private onDestroyCallback: (() => void) | null = null;
+  /** #176: every registered death callback fires exactly once on destroy(). */
+  private readonly destroySubscribers = new Set<() => void>();
   private _alive = true;
   private readonly client: RpcClient;
   private startPromise: Promise<void> | null = null;
@@ -307,8 +308,18 @@ export class AgentSessionWrapper {
     return [...this.pendingUiRequests.values()];
   }
 
-  onDestroy(cb: () => void): void {
-    this.onDestroyCallback = cb;
+  /**
+   * Register a wrapper-death callback (#176). Subscribers are independent
+   * (registry eviction + per-SSE-stream cleanup): every registered callback
+   * fires exactly once on destroy, and each registration returns an
+   * unsubscribe (a no-op after destroy has already notified).
+   */
+  onDestroy(cb: () => void): () => void {
+    if (!this._alive) return () => {};
+    this.destroySubscribers.add(cb);
+    return () => {
+      this.destroySubscribers.delete(cb);
+    };
   }
 
   private emit(event: AgentEvent, hostSeq?: number): void {
@@ -892,11 +903,20 @@ export class AgentSessionWrapper {
     try {
       this.connection.detach();
     } finally {
-      try {
-        this.onDestroyCallback?.();
-      } finally {
-        notifyRunningChange();
+      // #176: notify EVERY death subscriber exactly once (destroy() itself is
+      // idempotent via _alive). Clear first so a re-entrant onDestroy during
+      // notification cannot double-fire, and isolate each callback so one
+      // throwing subscriber cannot skip the others.
+      const subscribers = [...this.destroySubscribers];
+      this.destroySubscribers.clear();
+      for (const cb of subscribers) {
+        try {
+          cb();
+        } catch (error) {
+          console.error("[omp-web] session destroy subscriber failed:", error);
+        }
       }
+      notifyRunningChange();
     }
   }
 

@@ -12,7 +12,16 @@ function toClientEvent(event: AgentEvent): AgentEvent | null {
     delete clientEvent.assistantMessageEvent;
     return clientEvent;
   }
-  if (event.type === "agent_end") return { type: "agent_end", hostSeq: event.hostSeq };
+  if (event.type === "agent_end") {
+    // #176: keep the mid-prompt continuation flag (the #124 agentEndContinues
+    // contract reads willContinue) and the splice seq; drop the tens-of-MiB
+    // `messages` payload a real agent_end carries.
+    return {
+      type: "agent_end",
+      hostSeq: event.hostSeq,
+      ...(typeof event.willContinue === "boolean" ? { willContinue: event.willContinue } : {}),
+    };
+  }
   return event;
 }
 
@@ -97,12 +106,16 @@ export async function GET(
       // the consts initialize — the initialized flags keep that safe.
       let unsubscribeReady = false;
       let heartbeatReady = false;
+      // #176: wrapper-death subscriber handle; cleanup releases it (assigned
+      // below — a cleanup that runs before registration sees undefined).
+      const deathSubscription: { unsubscribe?: () => void } = {};
       const cleanup = () => {
         if (cleanedUp) return;
         cleanedUp = true;
         streamDead = true;
         if (heartbeatReady) clearInterval(heartbeat);
         if (unsubscribeReady) unsubscribe();
+        deathSubscription.unsubscribe?.();
         try { controller.close(); } catch { /* already closed */ }
       };
       cancelStream = cleanup;
@@ -186,6 +199,22 @@ export async function GET(
 
       // Cleanup when client disconnects
       req.signal?.addEventListener("abort", cleanup);
+
+      // #176: wrapper death must close THIS stream — the heartbeat must not
+      // keep an orphan OPEN alive, and no event may follow the death. The
+      // recoverable error tells the client coordinator to reconnect (the
+      // route's fast path re-attaches or re-spawns the host). Registration
+      // timing: destroy() clears subscribers, so a wrapper already dead here
+      // would never fire the callback — the isAlive() check covers that
+      // window; cleanup is idempotent, so death racing a client abort is
+      // safe, and repeated cleanup/death never double-notifies.
+      deathSubscription.unsubscribe = liveSession.onDestroy(() => {
+        failRecoverable("Session host disconnected; reconnect to resync");
+      });
+      if (cleanedUp) deathSubscription.unsubscribe?.();
+      if (!liveSession.isAlive()) {
+        failRecoverable("Session host disconnected; reconnect to resync");
+      }
 
       void liveSession.captureHistoryBoundary().then((boundary) => {
         if (streamDead) return;

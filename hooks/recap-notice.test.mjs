@@ -3,9 +3,9 @@
 //     handshake from ANOTHER tab re-emits the host's buffered recap to every
 //     subscribed stream, so a tab that already rendered it live must not stack
 //     a duplicate;
-//   - the mount handshake is requested once per mount, only for an existing
-//     live session, and only after the stream is connected (the redelivered
-//     frame reaches the page over that stream and takes the normal "recap" path).
+//   - recap redelivery is requested only after the #176 resync coordinator has
+//     installed the durable window and released the live buffer: once per mount
+//     for an existing live session, and again after foreground/online recovery.
 // The wiring tests pin the production callsites: the helper-only tests cannot
 // catch a handshake sent before the stream subscribes or for a not-yet-created
 // (isNew) session. Individually runnable: bun test hooks/recap-notice.test.mjs
@@ -43,24 +43,30 @@ test('case "recap" keeps the session-id guard and appends through the dedupe hel
   assert.ok(!/\[\.\.\.prev, \{ id:/.test(body), "no second, un-deduped rendering path");
 });
 
-test("the mount handshake runs once per mount, after the stream connects, never for a new session", () => {
+test("recap redelivery waits for a successful durable resync, never for a new session", () => {
   const bootstrapStart = source.indexOf("const bootstrap = async () => {");
   const bootstrapEnd = source.indexOf("void bootstrap();", bootstrapStart);
   assert.ok(bootstrapStart >= 0 && bootstrapEnd > bootstrapStart, "bootstrap slice found");
   const bootstrap = source.slice(bootstrapStart, bootstrapEnd);
 
-  const callRe = /requestRecapRedelivery\(sid\)/g;
-  const calls = [...bootstrap.matchAll(callRe)].map((match) => match.index);
-  assert.equal(calls.length, 2, "one per live-stream branch (mutually exclusive: the first returns)");
-  assert.equal([...source.matchAll(/requestRecapRedelivery\(/g)].length, 2, "requested nowhere else (not for isNew, not per prompt)");
-
-  for (const index of calls) {
+  const bootstrapCalls = [...bootstrap.matchAll(/requestRecapRedelivery\(sid\)/g)].map((match) => match.index);
+  assert.equal(bootstrapCalls.length, 2, "one per live-stream bootstrap branch");
+  for (const index of bootstrapCalls) {
     const before = bootstrap.slice(0, index);
     const lineStart = bootstrap.lastIndexOf("\n", index);
-    const guard = bootstrap.slice(lineStart, index);
-    assert.match(guard, /status === "connected"/, "only on a connected stream");
-    assert.ok(before.lastIndexOf("releaseLiveBuffer();") > before.lastIndexOf("connectEvents("), "after the live buffer is released");
+    assert.match(bootstrap.slice(lineStart, index), /if \(installed\)/, "only after resync installed and released");
+    assert.ok(before.lastIndexOf("await resyncOnce(sid)") >= 0, "bootstrap uses the durable resync coordinator");
   }
+
+  const foregroundStart = source.indexOf("const resyncOnReturn = () => {");
+  const foregroundEnd = source.indexOf("const onVisible = () => {", foregroundStart);
+  assert.ok(foregroundStart >= 0 && foregroundEnd > foregroundStart, "foreground recovery slice found");
+  const foreground = source.slice(foregroundStart, foregroundEnd);
+  const resync = foreground.indexOf("const installed = await resyncOnce(sid);");
+  const guard = foreground.indexOf("if (cancelled || !installed || sessionIdRef.current !== sid) return;");
+  const redelivery = foreground.indexOf("await requestRecapRedelivery(sid)");
+  assert.ok(resync >= 0 && guard > resync && redelivery > guard, "foreground redelivery waits for successful resync");
+  assert.equal([...source.matchAll(/requestRecapRedelivery\(/g)].length, 3, "requested only by bootstrap and foreground recovery");
 
   // The effect only reaches bootstrap for an existing session: a not-yet-
   // created (isNew) conversation has `session === null` and returns early.

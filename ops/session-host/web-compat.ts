@@ -372,7 +372,9 @@ export interface WebCompat {
    *  reaper must not reap the host (#175). */
   hasPendingRecap(): boolean;
   /** Atomic durable journal/live boundary (#99/#124); awaits in-flight
-   *  message persistence, then snapshots flush + seq synchronously. */
+   *  message persistence, then snapshots flush + seq synchronously. Rejects
+   *  (#176) when the wire never settles within the bounded passes — an
+   *  incomplete boundary is never returned. */
   captureHistoryBoundary(): Promise<HostHistoryBoundary>;
   /**
    * Admitted prompts still awaiting prompt_result that carry a client draft
@@ -445,26 +447,35 @@ const MAX_PERSISTENCE_SETTLE_PASSES = 20;
  * re-settle until the wire is quiet, then snapshot synchronously (no await
  * between flush/stat/entries/seq) so the anchor covers every emitted
  * message_end.
- * Bound hit (continuous streaming): capture anyway. seq is still the true
- * wire position, but a message_end emitted during the final pass may lack
- * its journal entry — the guarantee holds only for frames emitted before
- * the last settle began. The completion-time refresh runs after settlement
- * (prompt_done/agent_settled), when the wire is quiet and the loop converges,
- * so the boundary the client finally merges against is fully durable.
+ * Bound hit (continuous streaming): FAIL (#176). A boundary captured while
+ * the wire is still advancing may cover message_end frames whose journal
+ * entries are not durable yet — the completeness invariant refuses it. The
+ * caller surfaces a recoverable error (SSE reconnect / route 500); the next
+ * capture runs against a settled wire.
  */
 export async function captureDurableJournalBoundary(
   session: Pick<AgentSession, "settleInFlightMessagePersistence">,
   sessionManager: SessionManager,
   currentSeq: () => number,
 ): Promise<HostHistoryBoundary> {
+  let quiet = false;
   for (let pass = 0; pass < MAX_PERSISTENCE_SETTLE_PASSES; pass++) {
     const seqBefore = currentSeq();
     try {
       await session.settleInFlightMessagePersistence();
     } catch {
-      // allSettled internally, so this should not reject; capture anyway.
+      // allSettled internally, so this should not reject; the quiet check
+      // below still decides — a rejecting settle on a quiet wire captures.
     }
-    if (currentSeq() === seqBefore) break;
+    if (currentSeq() === seqBefore) {
+      quiet = true;
+      break;
+    }
+  }
+  if (!quiet) {
+    throw new Error(
+      `durable journal boundary did not settle within ${MAX_PERSISTENCE_SETTLE_PASSES} passes (wire still advancing); refusing an incomplete boundary — reconnect and retry`,
+    );
   }
   return captureJournalBoundary(sessionManager, currentSeq);
 }

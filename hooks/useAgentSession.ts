@@ -259,6 +259,9 @@ const EVENT_STREAM_CONNECT_TIMEOUT_MS = 20_000;
 // buffer is bounded; on overflow the connection is torn down and re-spliced
 // (the journal holds every durable entry — nothing is silently dropped).
 const MAX_LIVE_EVENT_BUFFER = 2000;
+// Delay before a failed stream hands over to the resync coordinator (#176):
+// gives an idle-reaped host a moment to respawn before the retry connect.
+const EVENT_STREAM_RESYNC_DELAY_MS = 1_000;
 const MAX_NOTICES = 5;
 const NOTICE_VISIBLE_MS = 5000;
 const NOTICE_EXIT_ANIMATION_MS = 180;
@@ -268,7 +271,7 @@ const NOTICE_EXIT_ANIMATION_MS = 180;
 // are left to the library's own scroll handling.
 const UPWARD_SCROLL_KEYS: Record<string, true> = { ArrowUp: true, PageUp: true, Home: true };
 
-type EventStreamConnectionStatus = "connected" | "timeout" | "closed";
+type EventStreamConnectionStatus = "connected" | "closed";
 
 type EventStreamConnectionResult = {
   status: EventStreamConnectionStatus;
@@ -281,13 +284,36 @@ type EventStreamConnectionAttempt = {
   source: EventSource;
   promise: Promise<EventStreamConnectionResult>;
   pending: boolean;
+  /** Connect generation this attempt belongs to; stale callbacks are ignored. */
+  generation: number;
+  /** Attempt-local splice point from the connected frame. Commits to the
+   *  global boundary only after the anchored journal load installs (#176). */
+  boundary: HistoryBoundary | null;
+  /** Latch: this attempt's buffer was released (or discarded) exactly once. */
+  released: boolean;
 };
+
+// Frontend mirror of isHostHistoryBoundary (#176): lib/session-host-protocol.ts
+// stays server-side (wire module), so the client carries its own shape check.
+// A connected frame only provides a usable splice point when it has the FULL
+// boundary shape; anything else fails the attempt closed.
+function isEventStreamHistoryBoundary(value: unknown): value is HistoryBoundary {
+  if (typeof value !== "object" || value === null) return false;
+  const boundary = value as Record<string, unknown>;
+  if (typeof boundary.seq !== "number" || !Number.isFinite(boundary.seq)) return false;
+  const journal = boundary.journal;
+  if (typeof journal !== "object" || journal === null) return false;
+  const anchor = journal as Record<string, unknown>;
+  return (anchor.lastEntryId === null || typeof anchor.lastEntryId === "string")
+    && (anchor.leafId === null || typeof anchor.leafId === "string")
+    && typeof anchor.entryCount === "number" && Number.isFinite(anchor.entryCount)
+    && typeof anchor.sizeBytes === "number" && Number.isFinite(anchor.sizeBytes)
+    && typeof anchor.mtimeMs === "number" && Number.isFinite(anchor.mtimeMs);
+}
 
 class EventStreamConnectionError extends Error {
   constructor(public readonly status: Exclude<EventStreamConnectionStatus, "connected">) {
-    super(status === "timeout"
-      ? "Timed out connecting to the agent event stream. Please try again."
-      : "Failed to connect to the agent event stream. Please try again.");
+    super("Failed to connect to the agent event stream. Please try again.");
     this.name = "EventStreamConnectionError";
   }
 }
@@ -630,6 +656,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const eventSourceRef = useRef<EventSource | null>(null);
   const eventSourceSessionIdRef = useRef<string | null>(null);
   const eventConnectionAttemptRef = useRef<EventStreamConnectionAttempt | null>(null);
+  // #176 per-tab reconnect coordinator state: every connect bumps the
+  // generation so stale source callbacks become no-ops; the resync
+  // single-flight/trailing refs dedupe concurrent triggers.
+  const eventAttemptGenerationRef = useRef(0);
+  const eventResyncInFlightRef = useRef<Promise<boolean> | null>(null);
+  const eventResyncTrailingRef = useRef(false);
+  const scheduleEventResyncRef = useRef<(sid: string) => void>(() => {});
   const eventStreamGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const eventStreamGraceGenerationRef = useRef(0);
   const eventStreamGraceActiveRef = useRef(false);
@@ -999,30 +1032,48 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as SessionData;
       if (sessionIdRef.current !== sid || historyLoadGenRef.current !== generation) return false;
-      // Latest-wins (#124): discard a response superseded by a newer install,
-      // or one whose anchor is older than the installed window. No state is
-      // touched — a failed/stale refresh keeps the rendered chat intact (#100).
+      // Latest-wins (#124/#176): discard a response superseded by a newer
+      // install (request-sequence guard below), or one for a session scope /
+      // load generation this request did not own. Staleness is decided ONLY by
+      // the request sequence — never by journal size: a legitimate
+      // compaction/discard/rewrite shrinks the journal while still answering
+      // the newest request, and decideWindowRefresh routes such shrink/rewrite
+      // responses to "replace". No state is touched — a failed/stale refresh
+      // keeps the rendered chat intact (#100).
       const page = d.historyPage;
       if (page && !refreshMayInstall(windowRef.current?.anchor ?? null, page.anchor, requestSeq, historyInstalledSeqRef.current)) {
         return false;
       }
-      setData(d);
-      setContextUsage(d.contextUsage ?? null);
-      setPlanMode(d.planMode ?? null);
-      setActiveLeafId(d.leafId ?? null);
-      setCurrentModelOverride((current) => modelSwitchPendingRef.current ? current : null);
-      setError(null);
-      refreshErrorRef.current = null;
-      setRefreshError(null);
-      if (d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
-        setThinkingLevel(d.context.thinkingLevel as ThinkingLevelOption);
-      }
+      // Metadata install gate (#176): session data, plan mode, leaf, error and
+      // thinking state are applied ONLY by the response that survives the
+      // final install gate — or, on "reuse", by a response whose anchor is
+      // confirmed identical to the installed window. Applying them here would
+      // let a superseded delta walk overwrite the metadata of the window the
+      // newer request already installed. The setters live in applyLoadedMeta
+      // below and run strictly after the delta-walk/replace final gates.
+      const applyLoadedMeta = () => {
+        setData(d);
+        setContextUsage(d.contextUsage ?? null);
+        setPlanMode(d.planMode ?? null);
+        setActiveLeafId(d.leafId ?? null);
+        setCurrentModelOverride((current) => modelSwitchPendingRef.current ? current : null);
+        setError(null);
+        refreshErrorRef.current = null;
+        setRefreshError(null);
+        if (d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
+          setThinkingLevel(d.context.thinkingLevel as ThinkingLevelOption);
+        }
+      };
 
-      // (page was read above, before the latest-wins guard.)
+      // (page was read above, before the first staleness guard. A long delta
+      // walk re-checks BOTH guards again before every final install below.)
       const base = windowRef.current;
       const decision = decideWindowRefresh(base?.anchor ?? null, base?.entryIds.length ?? 0, page);
       if (decision === "reuse" && base) {
+        // No window install, but the response anchor is confirmed identical to
+        // the installed window (#176): metadata may be applied.
         setHistoryHasEarlier(base.hasEarlier);
+        applyLoadedMeta();
       } else if (decision === "delta" && base && page) {
         // Warm refresh: fetch EVERY entry appended past the cached window in
         // bounded pages (limit 100). The cursor is the last RENDERED entry id
@@ -1045,7 +1096,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             context: { messages: AgentMessage[]; entryIds: string[] };
             historyPage: HistoryPage;
           };
-          if (sessionIdRef.current !== sid || historyLoadGenRef.current !== generation) return false;
+          if (
+            sessionIdRef.current !== sid
+            || historyLoadGenRef.current !== generation
+            || !refreshMayInstall(windowRef.current?.anchor ?? null, deltaAnchor, requestSeq, historyInstalledSeqRef.current)
+          ) {
+            // Superseded mid-walk (newer request installed, scope change, or
+            // rewrite invalidation): drop this walk; the newer owner installs.
+            return false;
+          }
           if (!delta.historyPage || !sameAnchor(delta.historyPage.anchor, deltaAnchor)) {
             // The journal moved under the walk (rewrite/branch): start over
             // with a fresh bounded tail — at most once, so a persistently
@@ -1091,6 +1150,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // Entry-id keyed merge: durable window = base + unseen delta entries;
         // the live tail is reconciled by content key inside the functional
         // update — never a length slice of a render-synced ref.
+        // Final install gate (#176): the walk can take arbitrarily long —
+        // re-verify session scope, load generation and latest-wins against
+        // the CURRENT window before committing. A reject leaves windowRef,
+        // transcript, cache and historyInstalledSeq untouched.
+        if (
+          sessionIdRef.current !== sid
+          || historyLoadGenRef.current !== generation
+          || !refreshMayInstall(windowRef.current?.anchor ?? null, deltaAnchor, requestSeq, historyInstalledSeqRef.current)
+        ) {
+          return false;
+        }
         historyInstalledSeqRef.current = requestSeq;
         applyWindowRefresh(sid, {
           messages: merged.messages,
@@ -1100,10 +1170,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           headEntryId: base.headEntryId,
           leafId: deltaAnchor.leafId,
         });
+        // Final gate passed — this response owns the metadata now.
+        applyLoadedMeta();
       } else if (page) {
         // Replace (cold/rewrite/branch): install the fresh tail; the pure
         // merge keeps streamed-but-not-yet-durable live messages whose key is
         // not now durable anywhere in the window.
+        // Final install gate (#176): same re-check as the delta branch.
+        if (
+          sessionIdRef.current !== sid
+          || historyLoadGenRef.current !== generation
+          || !refreshMayInstall(windowRef.current?.anchor ?? null, page.anchor, requestSeq, historyInstalledSeqRef.current)
+        ) {
+          return false;
+        }
         historyInstalledSeqRef.current = requestSeq;
         applyWindowRefresh(sid, {
           messages: d.context.messages,
@@ -1113,6 +1193,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           headEntryId: page.headEntryId,
           leafId: page.anchor.leafId,
         });
+        // Final gate passed — this response owns the metadata now.
+        applyLoadedMeta();
       } else {
         // No historyPage: the remote predates journal pagination. Rendering
         // its full context would violate the bounded window — keep the
@@ -1188,8 +1270,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const requestHistoryRefresh = useCallback((sid: string) => refreshCoalescerRef.current!.request(sid), []);
 
   // Branch navigation: bounded tail of the selected leaf (never full history).
-  const loadContext = useCallback(async (sid: string, leafId: string | null) => {
+  // Joins the SAME latest-wins seam as loadSession (#176): one request
+  // sequence per call, re-checked after the fetch against session scope, load
+  // generation and installed-sequence, so a background refresh or a
+  // superseded request can never install the OLD branch's window over the
+  // just-completed transition. The requested leaf rides on the request URL
+  // (leafId param) so the server's readSessionHistory selects the branch;
+  // stale anchors and missing targets arrive as HTTP 409/404 and are never
+  // installed. NOTE: historyPage.anchor.leafId is the durable journal
+  // anchor's default active/replayed leaf, NOT an echo of the requested
+  // leaf — a legal non-current-branch read may legitimately return a
+  // different anchor.leafId, so it must not be compared against the
+  // request. Returns true only when the window was installed.
+  const loadContext = useCallback(async (sid: string, leafId: string | null): Promise<boolean> => {
     const generation = historyLoadGenRef.current;
+    const requestSeq = ++historyRefreshSeqRef.current;
     try {
       const params = new URLSearchParams({ deferThinking: "1", tail: String(INITIAL_HISTORY_WINDOW) });
       if (leafId) params.set("leafId", leafId);
@@ -1201,24 +1296,45 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         contextUsage?: ContextUsage;
         historyPage?: HistoryPage;
       };
-      if (sessionIdRef.current !== sid || historyLoadGenRef.current !== generation) return;
+      if (sessionIdRef.current !== sid || historyLoadGenRef.current !== generation) return false;
+      if (
+        d.historyPage
+        && !refreshMayInstall(windowRef.current?.anchor ?? null, d.historyPage.anchor, requestSeq, historyInstalledSeqRef.current)
+      ) {
+        // Superseded by a newer install: the newer owner already wrote the
+        // window; this response installs nothing.
+        return false;
+      }
+      if (!d.historyPage) {
+        // Fail closed (#176): without a durable anchor there is no splice
+        // point — installing would desync the committed history boundary.
+        // Keep the current view.
+        throw new Error("Branch context response is missing historyPage");
+      }
+      // Fail closed on a malformed context payload: messages and entry ids
+      // are parallel arrays; a length mismatch means the response is broken.
+      const entryIds = d.context.entryIds ?? [];
+      if (d.context.messages.length !== entryIds.length) {
+        throw new Error(
+          `Branch context payload mismatch: ${d.context.messages.length} messages vs ${entryIds.length} entry ids`,
+        );
+      }
       refreshErrorRef.current = null;
       setRefreshError(null);
       setContextUsage(d.contextUsage ?? null);
-      if (d.historyPage) {
-        installDurableWindow(sid, {
-          messages: d.context.messages,
-          entryIds: d.context.entryIds ?? [],
-          anchor: d.historyPage.anchor,
-          hasEarlier: d.historyPage.hasEarlier,
-          headEntryId: d.historyPage.headEntryId,
-          leafId: leafId ?? d.historyPage.anchor.leafId,
-        });
-      } else {
-        setTranscript({ messages: d.context.messages, entryIds: d.context.entryIds ?? [] });
-      }
+      historyInstalledSeqRef.current = requestSeq;
+      installDurableWindow(sid, {
+        messages: d.context.messages,
+        entryIds,
+        anchor: d.historyPage.anchor,
+        hasEarlier: d.historyPage.hasEarlier,
+        headEntryId: d.historyPage.headEntryId,
+        leafId: leafId ?? d.historyPage.anchor.leafId,
+      });
+      return true;
     } catch (e) {
       console.error("Failed to load context:", e);
+      return false;
     }
   }, [installDurableWindow]);
 
@@ -1633,6 +1749,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, []);
 
   const closeEvents = useCallback(() => {
+    // Bump the generation FIRST: every in-flight callback of the closing
+    // source checks it and becomes a no-op (#176 stale-callback guard).
+    eventAttemptGenerationRef.current += 1;
     eventSourceRef.current?.close();
     eventSourceRef.current = null;
     eventSourceSessionIdRef.current = null;
@@ -1640,11 +1759,32 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     liveEventBufferRef.current = null;
   }, []);
 
-  // Subscribe BEFORE the anchored history load (#99): the connected frame
-  // carries the atomic journal/live boundary; frames are buffered until the
-  // initial window is installed, then only post-boundary frames apply.
+  // Tear one attempt's source down. Refs are cleared only while they still
+  // point at this attempt, so a stale teardown never clobbers a newer
+  // connection. The discarded attempt's buffer is dropped, never released
+  // as live content (#176).
+  const discardEventSource = useCallback((es: EventSource) => {
+    es.close();
+    if (eventSourceRef.current === es) {
+      eventSourceRef.current = null;
+      eventSourceSessionIdRef.current = null;
+    }
+    if (eventConnectionAttemptRef.current?.source === es) {
+      eventConnectionAttemptRef.current = null;
+      liveEventBufferRef.current = null;
+    }
+  }, []);
+
+  // Subscribe BEFORE the anchored history load (#99/#176): the connected
+  // frame carries the atomic journal/live boundary; frames buffer until the
+  // durable window is installed, then only post-boundary frames apply.
+  // connectEvents ONLY establishes one source and buffers — every failure
+  // path (connect timeout, transport error, server error frame, buffer
+  // overflow) closes this source and hands over to the resync coordinator;
+  // native EventSource auto-reconnect is NEVER relied on (#176).
   const connectEvents = useCallback((sid: string): Promise<EventStreamConnectionResult> => {
     closeEvents();
+    const generation = eventAttemptGenerationRef.current;
     const es = new EventSource(apiPath(`/api/agent/${encodeURIComponent(sid)}/events`));
     eventSourceRef.current = es;
     eventSourceSessionIdRef.current = sid;
@@ -1652,118 +1792,102 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
     const { promise, resolve } = Promise.withResolvers<EventStreamConnectionResult>();
     let settled = false;
-    let boundary: HistoryBoundary | null = null;
-    // True once a caller awaits this promise (mount bootstrap). An overflow
-    // before any await must not self-reconnect — the awaiting caller handles
-    // the closed result; self-reconnecting would race a second anchored load.
-    let awaited = false;
-    promise.then(() => { awaited = true; });
+    const attempt: EventStreamConnectionAttempt = {
+      source: es,
+      promise,
+      pending: true,
+      generation,
+      boundary: null,
+      released: false,
+    };
+    const isCurrent = () => eventAttemptGenerationRef.current === generation;
     const settle = (status: EventStreamConnectionStatus) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      if (eventConnectionAttemptRef.current?.source === es) {
-        eventConnectionAttemptRef.current.pending = false;
-      }
-      resolve({ status, source: es, historyBoundary: boundary });
+      attempt.pending = false;
+      resolve({ status, source: es, historyBoundary: attempt.boundary });
     };
-    const timeout = setTimeout(() => settle("timeout"), EVENT_STREAM_CONNECT_TIMEOUT_MS);
+    // Every failure path — connect timeout, transport error, server error
+    // frame, buffer overflow — runs through THIS handoff (#176): resolve
+    // closed, discard the attempt buffer, schedule exactly ONE guarded
+    // coordinator retry. A timeout that merely resolved the promise used to
+    // strand the session with no future resync; the handoff latch keeps a
+    // queued onerror after the teardown idempotent (no duplicate schedule).
+    let handedOff = false;
+    const failAndResync = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timeout);
+        attempt.pending = false;
+        resolve({ status: "closed", source: es, historyBoundary: attempt.boundary });
+      }
+      discardEventSource(es);
+      if (handedOff) return;
+      handedOff = true;
+      if (isCurrent() && sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);
+    };
+    const timeout = setTimeout(failAndResync, EVENT_STREAM_CONNECT_TIMEOUT_MS);
 
-      es.onmessage = (e) => {
-        try {
-          const event = JSON.parse(e.data) as AgentEvent;
-          if (event.type === "connected") {
-            const candidate = event.historyBoundary;
-            boundary = candidate && typeof candidate === "object" ? candidate as HistoryBoundary : null;
-            if (boundary) historyBoundaryRef.current = boundary;
-            settle("connected");
-            return;
-          }
-          if (liveEventBufferRef.current) {
-            if (liveEventBufferRef.current.length >= MAX_LIVE_EVENT_BUFFER) {
-              // Overflow: never drop must-deliver frames silently. Close and
-              // let the reconnect path re-anchor from the journal.
-              liveEventBufferRef.current = null;
-              settle("closed");
-              es.close();
-              if (eventSourceRef.current === es) {
-                eventSourceRef.current = null;
-                eventSourceSessionIdRef.current = null;
-                eventConnectionAttemptRef.current = null;
-              }
-              if (!awaited) {
-                const overflowGeneration = eventStreamGraceGenerationRef.current;
-                setTimeout(() => {
-                  if (
-                    overflowGeneration === eventStreamGraceGenerationRef.current
-                    && !eventSourceRef.current
-                    && sessionIdRef.current === sid
-                  ) {
-                    void connectEvents(sid).then((result) => {
-                      if (result.status !== "connected" || sessionIdRef.current !== sid) return;
-                      void loadSession(sid, false, false, result.historyBoundary?.journal ?? null).finally(() => {
-                        if (eventSourceRef.current !== result.source || sessionIdRef.current !== sid) return;
-                        const buffered = liveEventBufferRef.current ?? [];
-                        liveEventBufferRef.current = null;
-                        for (const bufferedEvent of buffered) handleAgentEventRef.current?.(bufferedEvent);
-                      });
-                    });
-                  }
-                }, 1000);
-              }
-              return;
-            }
-            liveEventBufferRef.current.push(event);
-            return;
-          }
-          // Journal-mode stream: drop anything at/below the splice point
-          // (idempotent — the journal window already holds those entries).
-          const hostSeq = typeof event.hostSeq === "number" ? event.hostSeq : null;
-          if (hostSeq !== null && historyBoundaryRef.current && hostSeq <= historyBoundaryRef.current.seq) return;
-          handleAgentEventRef.current?.(event);
-        } catch {
-          // ignore
+    es.onmessage = (e) => {
+      // A superseded source's callbacks must never touch current state.
+      if (!isCurrent()) return;
+      let event: AgentEvent;
+      try {
+        event = JSON.parse(e.data) as AgentEvent;
+      } catch {
+        return;
+      }
+      if (event.type === "connected") {
+        // Attempt-local ONLY (#176): the global boundary commits after the
+        // anchored load installs, so a duplicate connected frame can never
+        // advance it or trigger a second release. Only a FULLY VALID
+        // boundary becomes the attempt's splice point; a missing or
+        // malformed one stays null and the coordinator fails the attempt
+        // closed (#176).
+        const candidate = event.historyBoundary;
+        const boundary = isEventStreamHistoryBoundary(candidate) ? candidate : null;
+        if (boundary) attempt.boundary = boundary;
+        settle("connected");
+        return;
+      }
+      if (event.type === "error") {
+        // Server-reported stream failure: the route ends this stream right
+        // after the frame (frozen #176 contract). Manual teardown +
+        // coordinator, never native auto-reconnect.
+        failAndResync();
+        return;
+      }
+      if (liveEventBufferRef.current) {
+        if (liveEventBufferRef.current.length >= MAX_LIVE_EVENT_BUFFER) {
+          // Overflow: never drop must-deliver frames silently. Tear down
+          // and let the coordinator re-anchor from the journal.
+          failAndResync();
+          return;
         }
-      };
-      es.onerror = () => {
-        if (es.readyState === EventSource.CLOSED) {
-          // Fatal error (404/500/content-type mismatch): browser won't
-          // auto-reconnect. Settle the Promise and manually reconnect for
-          // already-running sessions or an active idle grace window.
-          settle("closed");
-          if (eventSourceRef.current === es && (agentRunningRef.current || eventStreamGraceActiveRef.current)) {
-            eventSourceRef.current = null;
-            eventSourceSessionIdRef.current = null;
-            eventConnectionAttemptRef.current = null;
-            const reconnectGeneration = eventStreamGraceGenerationRef.current;
-            setTimeout(() => {
-              if (
-                reconnectGeneration === eventStreamGraceGenerationRef.current
-                && !eventSourceRef.current
-                && (agentRunningRef.current || eventStreamGraceActiveRef.current)
-              ) {
-                void connectEvents(sid).then((result) => {
-                  // A reconnect mid-view re-splices: refresh the journal
-                  // window up to the new boundary, then release the buffer.
-                  if (result.status !== "connected" || sessionIdRef.current !== sid) { liveEventBufferRef.current = null; return; }
-                  void loadSession(sid, false, false, result.historyBoundary?.journal ?? null).finally(() => {
-                    if (eventSourceRef.current !== result.source || sessionIdRef.current !== sid) return;
-                    const buffered = liveEventBufferRef.current ?? [];
-                    liveEventBufferRef.current = null;
-                    for (const event of buffered) handleAgentEventRef.current?.(event);
-                  });
-                });
-              }
-            }, 1000);
-          }
-        }
-        // Recoverable errors (CONNECTING): let EventSource auto-reconnect.
-        // The timeout above resolves only to let callers decide whether this
-        // connection must be ready before they continue.
-      };
-    eventConnectionAttemptRef.current = { source: es, promise, pending: true };
+        liveEventBufferRef.current.push(event);
+        return;
+      }
+      // Journal-mode stream: drop anything at/below the COMMITTED splice
+      // point (idempotent — the durable window already holds those
+      // entries). The committed boundary only ever advances with a
+      // successful install (#176).
+      const hostSeq = typeof event.hostSeq === "number" ? event.hostSeq : null;
+      if (hostSeq !== null && historyBoundaryRef.current && hostSeq <= historyBoundaryRef.current.seq) return;
+      handleAgentEventRef.current?.(event);
+    };
+
+    es.onerror = () => {
+      if (!isCurrent()) return;
+      // Transport failure of ANY kind (recoverable CONNECTING or fatal
+      // CLOSED): close manually — no native auto-reconnect — and let the
+      // coordinator resync with a fresh boundary (#176).
+      failAndResync();
+    };
+
+    eventConnectionAttemptRef.current = attempt;
     return promise;
-  }, [closeEvents, loadSession]);
+  }, [closeEvents, discardEventSource]);
 
   // Apply the frames buffered between subscribe and window install (#99),
   // then let the stream flow directly. Pre-boundary frames are dropped —
@@ -1780,31 +1904,138 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, []);
 
-  const ensureEventsConnected = useCallback(async (sid: string) => {
-    const current = eventSourceRef.current;
-    if (current && eventSourceSessionIdRef.current === sid) {
-      if (current.readyState === EventSource.OPEN) return;
-      const attempt = eventConnectionAttemptRef.current;
-      if (attempt?.source === current && attempt.pending) {
-        await attempt.promise;
-        if (eventSourceRef.current === current && current.readyState === EventSource.OPEN) return;
+  // ONE durable resync run (#176): fresh connect → connected boundary →
+  // anchored journal load → commit boundary + release the attempt buffer
+  // exactly once. On ANY failure the previous durable window, transcript,
+  // draft, scroll and overlay stay untouched and this attempt's source and
+  // buffer are discarded.
+  const runEventResync = useCallback(async (sid: string): Promise<boolean> => {
+    const connection = await connectEvents(sid);
+    if (sessionIdRef.current !== sid) {
+      discardEventSource(connection.source);
+      return false;
+    }
+    const attempt = eventConnectionAttemptRef.current;
+    if (connection.status !== "connected" || !attempt || attempt.source !== connection.source) {
+      // Capture failure (timeout/closed): failAndResync already tore this
+      // attempt down and scheduled the guarded retry — just drop it.
+      discardEventSource(connection.source);
+      return false;
+    }
+    // Fail closed (#176): connected WITHOUT a valid boundary has no atomic
+    // splice point. Never loadSession, never release the buffer with a null
+    // boundary, never advance the global one. Discard this attempt and let
+    // the coordinator retry from a fresh boundary.
+    if (!isEventStreamHistoryBoundary(connection.historyBoundary)) {
+      discardEventSource(connection.source);
+      if (sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);
+      return false;
+    }
+    const sameCommittedWindow = Boolean(
+      windowRef.current
+      && sameAnchor(connection.historyBoundary.journal, windowRef.current.anchor),
+    );
+    if (!sameCommittedWindow) {
+      const loaded = await loadSession(sid, false, false, connection.historyBoundary.journal);
+      if (loaded === false) {
+        // Anchored load failed: keep the old durable window, discard this
+        // attempt (its buffer must not ship as live content).
+        discardEventSource(connection.source);
+        return false;
       }
     }
-
-    const result = await connectEvents(sid);
-    if (result.status === "connected" || result.source.readyState === EventSource.OPEN) {
-      // The view already exists on this path (a prompt is being sent): no
-      // anchored reload is pending, so buffered frames apply right away.
-      releaseLiveBuffer();
-      return;
+    // A same-anchor reconnect needs no journal fetch: the committed durable
+    // window already covers this boundary, so pre-send/foreground recovery can
+    // release the attempt without making an unrelated refresh failure fatal.
+    // Superseded mid-load (newer attempt or session change): the newer
+    // attempt owns the buffer and the release; this run must not commit.
+    if (
+      sessionIdRef.current !== sid
+      || eventSourceRef.current !== connection.source
+      || eventConnectionAttemptRef.current?.source !== connection.source
+    ) {
+      return false;
     }
-    if (eventSourceRef.current === result.source) eventSourceRef.current = null;
-    if (eventSourceSessionIdRef.current === sid) eventSourceSessionIdRef.current = null;
-    if (eventConnectionAttemptRef.current?.source === result.source) eventConnectionAttemptRef.current = null;
-    liveEventBufferRef.current = null;
-    result.source.close();
-    throw new EventStreamConnectionError(result.status);
-  }, [connectEvents, releaseLiveBuffer]);
+    // Commit + release exactly once per attempt (released latch), against
+    // THIS attempt's fresh (validated) boundary.
+    historyBoundaryRef.current = connection.historyBoundary;
+    if (!attempt.released) {
+      attempt.released = true;
+      releaseLiveBuffer();
+    }
+    return true;
+  }, [connectEvents, loadSession, releaseLiveBuffer, discardEventSource]);
+
+  // Single-flight + trailing coalescing for resync triggers (#176):
+  // concurrent foreground/online/error/overflow triggers produce at most
+  // one active run; triggers arriving mid-flight coalesce into exactly one
+  // trailing run (the trigger may reflect what the active run missed).
+  const resyncOnce = useCallback((sid: string): Promise<boolean> => {
+    const inFlight = eventResyncInFlightRef.current;
+    if (inFlight) {
+      eventResyncTrailingRef.current = true;
+      return inFlight;
+    }
+    const run = (async () => {
+      let result = false;
+      do {
+        eventResyncTrailingRef.current = false;
+        try {
+          result = await runEventResync(sid);
+        } catch {
+          result = false;
+        }
+      } while (eventResyncTrailingRef.current);
+      return result;
+    })();
+    eventResyncInFlightRef.current = run;
+    void run.finally(() => { eventResyncInFlightRef.current = null; });
+    return run;
+  }, [runEventResync]);
+
+  // connectEvents (defined above) schedules resyncs through this ref to
+  // avoid a declaration cycle; assigned every render with the current
+  // resyncOnce.
+  scheduleEventResyncRef.current = (sid: string) => {
+    window.setTimeout(() => {
+      if (sessionIdRef.current !== sid) return;
+      void resyncOnce(sid);
+    }, EVENT_STREAM_RESYNC_DELAY_MS);
+  };
+
+  const ensureEventsConnected = useCallback(async (sid: string) => {
+    // Healthy = THIS session's current attempt has FULLY settled (#176):
+    // matching sid/source, pending === false, a valid boundary captured by
+    // connected, and released === true (durable window committed, buffer
+    // drained). Socket state alone is NEVER sufficient — an OPEN stream
+    // or mid-load must not admit a prompt send.
+    const healthy = () => {
+      const attempt = eventConnectionAttemptRef.current;
+      return Boolean(
+        attempt
+        && attempt.source === eventSourceRef.current
+        && eventSourceSessionIdRef.current === sid
+        && attempt.pending === false
+        && attempt.boundary !== null
+        && attempt.released === true,
+      );
+    };
+    // A fully settled, released stream needs no reload on the pre-send path.
+    if (healthy()) return;
+    // An attempt already in flight (bootstrap/coordinator): await its
+    // outcome, then re-check — that attempt's owner handles the release.
+    const attempt = eventConnectionAttemptRef.current;
+    if (attempt?.source === eventSourceRef.current && attempt.pending) {
+      await attempt.promise;
+      if (healthy()) return;
+    }
+    // Settled-but-unreleased (connected without release), missing source, or
+    // a failed attempt: durable resync via the single coordinator — fresh
+    // boundary, anchored load, release.
+    await resyncOnce(sid);
+    if (healthy()) return;
+    throw new EventStreamConnectionError("closed");
+  }, [resyncOnce]);
 
   const respondToExtensionUi = useCallback(async (
     request: ExtensionUiDialogRequest,
@@ -2230,42 +2461,36 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [agentRunning, reconcileAgentState]);
 
 
-  // Idle recap recovery for a tab that stayed open (#175). The live stream is
-  // closed EVENT_STREAM_IDLE_GRACE_MS after a settled turn, so a recap firing
-  // at recap.idleSeconds finds no listener, and the mount handshake never
-  // reruns on that tab. Reopen the stream on return-to-foreground or network
-  // recovery and ask the host to re-emit its buffered recap. No history
-  // reload: a recap renders from its own event, not from the message window.
+  // Durable catch-up on return-to-foreground / network recovery (#175/#176).
+  // An OPEN EventSource is NOT proof the journal is synced: events missed
+  // while the tab was backgrounded, or a stream the idle grace closed, are
+  // replayed by ONE coordinator resync — fresh connected boundary, anchored
+  // journal load, buffer release exactly once. Recap redelivery fires only
+  // after a successful install+release, so a recap can never render ahead
+  // of an unreleased buffer.
   useEffect(() => {
     let cancelled = false;
-    const redeliverIfStreamClosed = () => {
+    const resyncOnReturn = () => {
       if (cancelled || document.visibilityState !== "visible") return;
       const sid = sessionIdRef.current;
-      if (!sid || eventSourceRef.current) return;
+      if (!sid) return;
       void (async () => {
-        try {
-          const connection = await connectEvents(sid);
-          if (cancelled) return;
-          if (connection.status === "connected") await requestRecapRedelivery(sid);
-          if (connection.status !== "connected" && connection.source.readyState !== EventSource.OPEN) {
-            connection.source.close();
-          }
-        } catch {
-          // Best effort: the next visible/online tick retries.
-        }
+        const installed = await resyncOnce(sid);
+        if (cancelled || !installed || sessionIdRef.current !== sid) return;
+        await requestRecapRedelivery(sid).catch(() => {});
       })();
     };
     const onVisible = () => {
-      if (document.visibilityState === "visible") redeliverIfStreamClosed();
+      if (document.visibilityState === "visible") resyncOnReturn();
     };
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("online", redeliverIfStreamClosed);
+    window.addEventListener("online", resyncOnReturn);
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("online", redeliverIfStreamClosed);
+      window.removeEventListener("online", resyncOnReturn);
     };
-  }, [connectEvents]);
+  }, [resyncOnce]);
 
   useEffect(() => {
     agentRunningRef.current = agentRunning;
@@ -2639,6 +2864,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       case "auto_compaction_start":
       case "compaction_start":
+        // The journal rewrite begins now: invalidate every in-flight load so
+        // a pre-rewrite response can never install over the compacted window
+        // (#176).
+        historyLoadGenRef.current += 1;
         setIsCompacting(true);
         setCompactError(null);
         setCompactResult(null);
@@ -2656,6 +2885,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             // Compaction rewrote the transcript: the old window's pages are
             // stale (#99) and the historic overlay's target may be compacted
             // away — drop the overlay and reload the post-compaction tail.
+            // Bump the load generation FIRST (#176): loads started before or
+            // during the rewrite are invalidated; only the refresh requested
+            // here (which captures the new generation) may install.
+            historyLoadGenRef.current += 1;
             windowRef.current = null;
             clearHistoricView();
             void requestHistoryRefresh(sid);
@@ -2921,7 +3154,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (bashRunningRef.current) return;
     const sid = sessionIdRef.current;
     if (!sid) return;
-    sendAgentCommand(sid, { type: "navigate_tree", targetId: entryId }).catch(() => {});
+    // Invalidate in-flight loads FIRST (#176): a background refresh that
+    // completes after navigate_tree must never install the pre-branch window
+    // over the new branch.
+    historyLoadGenRef.current += 1;
+    try {
+      // Await the server transition BEFORE touching any view state: only a
+      // committed navigate_tree may clear the durable window. A failed
+      // command keeps the old branch fully intact.
+      await sendAgentCommand(sid, { type: "navigate_tree", targetId: entryId });
+    } catch (e) {
+      console.error("Failed to navigate branch:", e);
+      addNotice({
+        type: "error",
+        message: `Failed to switch branch: ${e instanceof Error ? e.message : String(e)}`,
+      });
+      return;
+    }
     // Explicit branch selection invalidates the historic view + outline scope.
     clearHistoricView();
     outlineGenRef.current += 1;
@@ -2929,30 +3178,47 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // the new branch loads; refetch once the new window is installed.
     setOutline([]);
     outlineAnchorRef.current = null;
-    setActiveLeafId(entryId);
     // Branch switch invalidates the windowed pages: the bounded tail of the
     // target leaf replaces them (cache key carries the leaf, #99).
     windowRef.current = null;
-    await loadContext(sid, entryId);
+    // Bounded context read pinned to the target leaf (the server selects the
+    // branch; stale/missing targets arrive as 409/404); only a successful
+    // install advances the leaf and outline.
+    const installed = await loadContext(sid, entryId);
+    if (!installed || sessionIdRef.current !== sid) return;
+    setActiveLeafId(entryId);
     void loadOutline();
-  }, [loadContext, clearHistoricView, loadOutline]);
+  }, [addNotice, loadContext, clearHistoricView, loadOutline]);
 
   const handleLeafChange = useCallback(async (leafId: string | null) => {
     if (bashRunningRef.current) return;
-    setActiveLeafId(leafId);
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    // Same transition order as handleNavigate (#176): invalidate old loads,
+    // await the server transition, then read/install — never load first.
+    historyLoadGenRef.current += 1;
+    if (leafId) {
+      try {
+        await sendAgentCommand(sid, { type: "navigate_tree", targetId: leafId });
+      } catch (e) {
+        console.error("Failed to navigate branch:", e);
+        addNotice({
+          type: "error",
+          message: `Failed to switch branch: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        return;
+      }
+    }
     clearHistoricView();
     outlineGenRef.current += 1;
     setOutline([]);
     outlineAnchorRef.current = null;
-    const sid = sessionIdRef.current;
-    if (!sid) return;
     windowRef.current = null;
-    await loadContext(sid, leafId);
+    const installed = await loadContext(sid, leafId);
+    if (!installed || sessionIdRef.current !== sid) return;
+    setActiveLeafId(leafId);
     void loadOutline();
-    if (leafId) {
-      sendAgentCommand(sid, { type: "navigate_tree", targetId: leafId }).catch(() => {});
-    }
-  }, [loadContext, clearHistoricView, loadOutline]);
+  }, [addNotice, loadContext, clearHistoricView, loadOutline]);
 
   const handleModelChange = useCallback(async (provider: string, modelId: string) => {
     if (isNew) {
@@ -3043,6 +3309,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     try {
       const result = await sendAgentCommand<CompactCommandResult>(sid, { type: "compact" });
       setCompactResult(readCompactResult(result, "manual"));
+      // Invalidate pre-rewrite in-flight loads before dropping the window
+      // (#176): the reload below captures the new generation; compaction_end
+      // SSE frames bump it again, so neither can install a stale window.
+      historyLoadGenRef.current += 1;
       windowRef.current = null;
       clearHistoricView();
       await loadSession(sid, true);
@@ -3143,6 +3413,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             ...(args ? { customInstructions: args } : {}),
           });
           setCompactResult(readCompactResult(result, "manual"));
+          // Invalidate pre-rewrite in-flight loads before dropping the window
+          // (#176); the reload below captures the new generation.
+          historyLoadGenRef.current += 1;
           windowRef.current = null;
           clearHistoricView();
           if (await loadSession(sid, true)) promoteNewSession();
@@ -3437,21 +3710,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!current()) return;
 
       if (agentState?.running) {
-        // Subscribe before the anchored history load; frames buffer until the
-        // window is installed. A dead stream must not block browsing.
-        const connection = connectEvents(sid);
+        // Show the accumulated partial immediately (#99), then hand the whole
+        // attach to the ONE resync coordinator (#176): fresh connect →
+        // connected boundary → anchored journal load → commit boundary +
+        // release the buffer exactly once. No bare connect+commit+release:
+        // a failed resync keeps the durable view and the coordinator retries.
         applyAgentState(agentState);
-        const result = await connection;
+        const installed = await resyncOnce(sid);
         if (!current()) return;
-        await loadSession(sid, windowRef.current === null, false, result.historyBoundary?.journal ?? null);
-        if (!current()) return;
-        releaseLiveBuffer();
-        if (result.status !== "connected" && result.source.readyState !== EventSource.OPEN) {
-          result.source.close();
-        }
         // #175: the stream is live, so a recap the host buffered while this
-        // page was closed can reach it. Once per mount, existing sessions only.
-        if (result.status === "connected") void requestRecapRedelivery(sid).catch(() => {});
+        // page was closed can reach it. Once per mount, existing sessions
+        // only — and only after a successful install+release, so a recap can
+        // never render ahead of an unreleased buffer.
+        if (installed) void requestRecapRedelivery(sid).catch(() => {});
         return;
       }
 
@@ -3460,13 +3731,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const loadedState = loaded && typeof loaded === "object" ? loaded : null;
       applyAgentState(loadedState);
       if (loadedState?.running) {
-        const connection = await connectEvents(sid);
+        // The host turned out to be running after all: route through the
+        // same resync coordinator for THIS connection's fresh boundary —
+        // anchored load first, then commit boundary + release (#176).
+        const installed = await resyncOnce(sid);
         if (!current()) return;
-        releaseLiveBuffer();
-        if (connection.status !== "connected" && connection.source.readyState !== EventSource.OPEN) {
-          connection.source.close();
-        }
-        if (connection.status === "connected") void requestRecapRedelivery(sid).catch(() => {});
+        if (installed) void requestRecapRedelivery(sid).catch(() => {});
       }
     };
     void bootstrap();

@@ -376,19 +376,28 @@ function mergeToolResultImages(durable: AgentMessage, live: AgentMessage | undef
   return additions.length === 0 ? durable : { ...durable, content: [...durable.content, ...additions] };
 }
 
-/** Latest-wins guard (#124): true when a refresh response may install. */
+/**
+ * Latest-wins guard (#124, revised #176): true when a refresh response may
+ * install. Staleness is decided SOLELY by the request/install sequence —
+ * never by journal size. A response whose request sequence is strictly below
+ * the request that produced the installed window is superseded and rejected.
+ * entryCount is NOT a freshness signal: a legitimate compaction/discard/
+ * rewrite shrinks the journal while still answering the newest request
+ * (#176), and decideWindowRefresh routes such shrink/rewrite responses to
+ * "replace". The installed-anchor argument is intentionally unused (kept so
+ * existing call sites keep their signature); do not reintroduce anchor-size
+ * heuristics here.
+ */
 export function refreshMayInstall(
-  installedAnchor: JournalAnchor | null | undefined,
+  _installedAnchor: JournalAnchor | null | undefined,
   responseAnchor: JournalAnchor | null | undefined,
-  responseSeq: number,
-  installedSeq: number,
+  responseRequestSeq: number,
+  installedRequestSeq: number,
 ): boolean {
   if (!responseAnchor) return false;
-  // A newer response already installed: this one is superseded.
-  if (responseSeq < installedSeq) return false;
-  // An older journal position must never overwrite a newer installed window
-  // (concurrent unordered responses; entryCount only grows on append).
-  if (installedAnchor && responseAnchor.entryCount < installedAnchor.entryCount) return false;
+  // Superseded: a strictly older request's response arrives after a newer
+  // request already installed (concurrent unordered responses).
+  if (responseRequestSeq < installedRequestSeq) return false;
   return true;
 }
 

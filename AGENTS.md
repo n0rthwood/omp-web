@@ -626,6 +626,12 @@ release/systemd/
   The wrapper is a **detach-only UDS proxy** to a host process; the real
   AgentSession runs in `ops/session-host/main.ts` (createAgentSession +
   exported `runRpcMode`, in-host).
+- **Death subscribers are many (#176).** `onDestroy(cb)` registers an
+  independent callback and returns an unsubscribe; `destroy()` notifies every
+  subscriber exactly once (isolated per callback, set cleared before
+  notification). The SSE events route subscribes so wrapper death closes the
+  stream with a recoverable error — the heartbeat never keeps an orphan OPEN
+  and no event enters the stream after death.
 - `globalThis` survives Next.js hot-reload; plain module-level Map does not.
 - Host idle reap: settled + 10 minutes (`OMP_WEB_HOST_IDLE_MS` override);
   NEVER reaps turns, queues, subagents, background bash or a pending idle
@@ -838,7 +844,10 @@ keep it correct (`lib/history-window.ts`, `hooks/useAgentSession.ts`):
   `message_end` before its queued persistence runs; `flushSync()` cannot
   write an entry not yet appended. The host's `captureDurableJournalBoundary`
   awaits `settleInFlightMessagePersistence()` until the wire seq is quiet,
-  then snapshots flush + seq synchronously.
+  then snapshots flush + seq synchronously. A wire that never settles within
+  the bounded passes FAILS the capture (#176): an incomplete `{seq, journal}`
+  is never returned — callers surface a recoverable error (SSE reconnect /
+  route 500) and the client retries against a settled wire.
 
 Diagnosing a live-render bug: capture host UDS frames, a `curl -N` SSE tap,
 browser EventSource frames, and React `messages` state (fiber on

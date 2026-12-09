@@ -122,7 +122,7 @@ const INTERCEPT = `
   const origFetch = window.fetch.bind(window);
   const state = {
     failIds: new Set(), hangIds: new Set(), failAgent: false,
-    failedGets: 0, prompts: [], sse: [], parked: new Map(),
+    failedGets: 0, prompts: [], sse: [], parked: new Map(), anchors: new Map(),
   };
   const loadGet = /\\/api\\/sessions\\/([^/?]+)\\?[^"]*deferThinking/;
   const agentGet = /\\/api\\/agent\\/([^/?]+)(?:\\?|$)/;
@@ -130,10 +130,12 @@ const INTERCEPT = `
   window.fetch = (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const method = ((init && init.method) || (input instanceof Request ? input.method : "GET")).toUpperCase();
+    let historyId;
     if (method === "GET") {
       const m = url.match(loadGet);
       if (m && new URL(url, location.origin).searchParams.get("tail") !== "1") {
         const id = decodeURIComponent(m[1]);
+        historyId = id;
         if (state.hangIds.has(id)) {
           return new Promise((resolve) => {
             const prev = state.parked.get(id) || [];
@@ -163,18 +165,33 @@ const INTERCEPT = `
         return Promise.resolve(json({ success: true, data: {} }));
       }
     }
-    return origFetch(input, init);
+    const result = origFetch(input, init);
+    if (!historyId) return result;
+    return result.then((response) => {
+      if (response.ok) {
+        void response.clone().json().then((body) => {
+          if (body.historyPage?.anchor) state.anchors.set(historyId, body.historyPage.anchor);
+        }).catch(() => {});
+      }
+      return response;
+    });
   };
   const OrigES = window.EventSource;
   class SyntheticES {
     constructor(url) {
       this.url = url; this.readyState = 1; this.onmessage = null; this.onerror = null;
       this._listeners = {};
+      const match = String(url).match(/\\/api\\/agent\\/([^/]+)\\/events/);
+      this.sessionId = match ? decodeURIComponent(match[1]) : "";
       state.sse.push(this);
       setTimeout(() => {
         if (this.readyState !== 1) return;
         this.readyState = 1; // OPEN
-        this._emit({ type: "connected" });
+        const anchor = state.anchors.get(this.sessionId);
+        this._emit({
+          type: "connected",
+          ...(anchor ? { historyBoundary: { seq: 0, journal: anchor } } : {}),
+        });
       }, 0);
     }
     addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
@@ -262,10 +279,10 @@ async function openFresh(url, { armInitialId = null } = {}) {
   if (page) await page.close();
   page = await browser.newPage();
   await page.setViewport({ width: 1440, height: 900 });
-  await page.evaluateOnNewDocument(INTERCEPT);
-  // Arm BEFORE any app script runs: evaluateOnNewDocument survives reloads,
-  // so the very first loadSession GET already fails.
-  if (armInitialId) await page.evaluateOnNewDocument(`window.__qa100.fail(${JSON.stringify(armInitialId)});`);
+  const initialArm = armInitialId
+    ? `window.__qa100.fail(${JSON.stringify(armInitialId)});`
+    : "";
+  await page.evaluateOnNewDocument(INTERCEPT + initialArm);
   // Cookie login through the real endpoint (credentials never hit the URL).
   await page.goto(`${BASE}/login`, { waitUntil: "domcontentloaded" });
   const status = await page.evaluate(async (c) => {

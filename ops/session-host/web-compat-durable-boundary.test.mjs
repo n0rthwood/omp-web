@@ -8,6 +8,8 @@
 //      wait is post-boundary (seq > boundary.seq) and still delivered.
 //   D3 the settle loop re-settles when new persistence lands mid-wait, and a
 //      rejecting settle still captures (allSettled semantics).
+//   D4 (#176) a wire that never settles within the bounded passes FAILS the
+//      capture with an actionable error — no incomplete boundary is returned.
 // Individually runnable: bun test ops/session-host/web-compat-durable-boundary.test.mjs
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -221,4 +223,27 @@ test("D3: settle loop re-settles new mid-wait persistence; a rejecting settle st
   const response = anchorResponses(frames2, "a2")[0];
   assert.equal(response.success, true);
   assert.equal(response.data.journal.lastEntryId, idX);
+});
+
+test("D4: settle cap exhausted without a quiet wire FAILS instead of capturing an incomplete boundary", { timeout: 20000 }, async (t) => {
+  // #176: every settle pass advances the wire (the stub writes a frame during
+  // the settle), so the loop never sees a quiet seq. At the cap the capture
+  // must FAIL with an actionable error — never return a boundary whose seq
+  // may cover message_end frames whose journal entries are not durable yet.
+  let settleCalls = 0;
+  const { sm, transport, compat, frames } = await makeHost(t, {
+    settle: () => {
+      settleCalls++;
+      transport.stdoutAdapter.write(`${JSON.stringify({ type: "message_update", message: { role: "assistant", content: [{ type: "text", text: "streaming" }] }, messageId: "m-stream" })}\n`);
+      return Promise.resolve();
+    },
+  });
+  compat.handleInboundFrame({ type: "get_history_anchor", id: "a1" });
+  await until(() => frames.some((f) => f.type === "response" && f.command === "get_history_anchor" && f.id === "a1"), "settle-cap error response");
+  const response = frames.find((f) => f.type === "response" && f.command === "get_history_anchor" && f.id === "a1");
+  assert.equal(response.success, false, "cap-exhausted capture must FAIL, never return an incomplete boundary");
+  assert.match(response.error, /did not settle within 20 passes/, "the error names the bounded settle cap");
+  assert.match(response.error, /reconnect/i, "the error is actionable: reconnect and retry");
+  assert.ok(settleCalls >= 20, "the loop ran to the cap before failing");
+  assert.ok(!anchorResponses(frames, "a1").some((f) => f.success === true), "no success anchor ever arrives");
 });
