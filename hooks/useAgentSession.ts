@@ -1963,6 +1963,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       attempt.released = true;
       releaseLiveBuffer();
     }
+    // The page-loading latch belongs to the MOUNT, not to whichever load
+    // installed the window. The bootstrap `running` branch hands the whole
+    // attach to this coordinator (and a mount that probed a stale "running"
+    // state keeps the same latch), but every loadSession() call here runs
+    // with showLoading=false — so without this clear the initial `loading`
+    // state never resets and the opaque "Loading session..." screen covers a
+    // transcript that is already installed (#176 regression, 0.5.71).
+    setLoading(false);
     return true;
   }, [connectEvents, loadSession, releaseLiveBuffer, discardEventSource]);
 
@@ -3718,6 +3726,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         applyAgentState(agentState);
         const installed = await resyncOnce(sid);
         if (!current()) return;
+        // A resync that never installs must not leave the opaque page-loading
+        // screen up: the bounded detail load still works when only the live
+        // stream is broken (#100 fail-open on the mount path). A successful
+        // resync already cleared the latch.
+        if (!installed) setLoading(false);
         // #175: the stream is live, so a recap the host buffered while this
         // page was closed can reach it. Once per mount, existing sessions
         // only — and only after a successful install+release, so a recap can

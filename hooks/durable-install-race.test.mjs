@@ -233,3 +233,27 @@ test("runEventResync fails closed on a connected frame without a valid boundary"
   assert.doesNotMatch(resyncSource, /journal \?\? null/);
   assert.doesNotMatch(resyncSource, /if \(connection\.historyBoundary\) historyBoundaryRef/);
 });
+test("a successful resync clears the mount's page-loading latch (0.5.71 regression)", () => {
+  // The `running` bootstrap branch hands the whole attach to the coordinator,
+  // and every loadSession() it runs passes showLoading=false — so the initial
+  // `loading` state (useState(!isNew && !cachedTail)) is never cleared there.
+  // Without this clear, an already-installed transcript stays behind the
+  // opaque "Loading session..." screen forever.
+  const commit = resyncSource.indexOf("historyBoundaryRef.current = connection.historyBoundary;");
+  assert.ok(commit >= 0, "boundary commit missing");
+  const afterCommit = resyncSource.slice(commit);
+  const clear = afterCommit.indexOf("setLoading(false)");
+  const ret = afterCommit.indexOf("return true;");
+  assert.ok(clear >= 0, "runEventResync must release the page-loading latch on success");
+  assert.ok(clear < ret, "the latch must clear before the success return");
+
+  // The running branch must also release the latch when the coordinator could
+  // not install, so a broken live stream never blocks history browsing.
+  const runningBranch = bootstrapSource.slice(bootstrapSource.indexOf("if (agentState?.running) {"));
+  const installedCheck = runningBranch.indexOf("if (!installed) setLoading(false);");
+  assert.ok(installedCheck >= 0, "the running branch must release the latch on a failed resync");
+  assert.ok(
+    runningBranch.indexOf("const installed = await resyncOnce(sid);") < installedCheck,
+    "the failed-resync release must follow the coordinator await",
+  );
+});
