@@ -1,3 +1,18 @@
+omp-web (0.5.77) jammy; urgency=medium
+
+  * Packaging: create the directories the SDK patch writes into before running
+    `bun install` on a fresh dependency directory. bun's patch applier creates a
+    new file's parent relative to the install CWD and ignores EEXIST, so a
+    first-time materialization died with "EACCES: Permission denied (mkdir())"
+    and left dpkg half-configured. debian/rules already did this for the build
+    tree; install time now matches.
+  * Packaging: a failed dependency install now removes the partial node_modules
+    and aborts the postinst instead of restarting the service onto an incomplete
+    tree. Previously the leftover directory made the next run skip the install
+    and symlink a broken environment into the app.
+
+ -- JoySort Release Bot <release@joysort.cc>  Wed, 10 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.76) jammy; urgency=medium
 
   * OpenRouter free-model list: discovery now prunes bundled models the live

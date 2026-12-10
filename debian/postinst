@@ -166,7 +166,22 @@ case "$1" in
           cp -r "$OMP_WEB_SRC/patches" "$env_dir/"
           chown -R "$TARGET_USER:$TARGET_USER" "$env_dir/patches"
         fi
-        run_as_target "cd '$env_dir' && '$TARGET_HOME/.bun/bin/bun' install --frozen-lockfile --production"
+        # bun's patch applier creates a new file's parent directory relative to
+        # the install CWD and ignores EEXIST, so `bun install` dies with
+        # "EACCES: Permission denied (mkdir())" on a fresh env dir unless those
+        # directories already exist. debian/rules does the same for the build
+        # tree; this is the install-time counterpart. Keep in step with the
+        # paths the SDK patch adds.
+        mkdir -p "$env_dir/dist/types/session" "$env_dir/src/session"
+        chown -R "$TARGET_USER:$TARGET_USER" "$env_dir/dist" "$env_dir/src"
+        if ! run_as_target "cd '$env_dir' && '$TARGET_HOME/.bun/bin/bun' install --frozen-lockfile --production"; then
+          # A half-written node_modules is worse than none: the next run would
+          # see the directory, skip the install, and symlink an incomplete tree
+          # into the app. Remove it so the retry materializes from scratch.
+          echo "omp-web: dependency install failed; removing the partial env dir" >&2
+          rm -rf "$env_dir/node_modules"
+          return 1
+        fi
       else
         echo "omp-web: reusing existing dependencies for lock+patches $env_hash at $env_dir" >&2
       fi
@@ -204,7 +219,12 @@ case "$1" in
       # the overlay above never deletes, so reclaim it explicitly. Pure
       # build cache; `next start` never reads it.
       rm -rf "$DEST/.next/cache"
-      ensure_env
+      # A failed dependency install must abort the postinst, not restart the
+      # service onto a missing or partial node_modules.
+      if ! ensure_env; then
+        echo "omp-web: dependency materialization failed; not restarting the service" >&2
+        exit 1
+      fi
 
       if [ "$was_active" = 1 ]; then
         run_as_target 'systemctl --user daemon-reload && systemctl --user restart omp-web.service'
