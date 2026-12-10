@@ -1,3 +1,19 @@
+omp-web (0.5.76) jammy; urgency=medium
+
+  * OpenRouter free-model list: discovery now prunes bundled models the live
+    API no longer serves. The catalog shipped 64 ':free' ids while OpenRouter
+    serves 20, so removed models stayed selectable and failed at request time
+    (404 / 402). Chat rows are pruned by marking OpenRouter discovery
+    authoritative; retired embedding/rerank/judge rows are filtered out of the
+    static slice by id. Verified against all six OpenRouter listing endpoints:
+    the resolved roster now matches the live one exactly, with no over-pruning.
+  * Packaging: the shared dependency directory is now keyed on bun.lock AND the
+    patches/ tree content. bun.lock records patched dependencies by path only,
+    so a patch-content release previously reused the existing env directory and
+    silently kept running the old patched sources.
+
+ -- JoySort Release Bot <release@joysort.cc>  Wed, 10 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.75) jammy; urgency=medium
 
   * Composer voice input: after recording stops, the microphone button turns
