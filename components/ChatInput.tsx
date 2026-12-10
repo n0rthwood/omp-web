@@ -32,7 +32,7 @@ import {
 import { apiPath } from "@/lib/api-path";
 import { FolderIcon, getFileIcon } from "./FileIcons";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { useVoiceInput } from "@/hooks/useVoiceInput";
+import { formatRemainingSeconds, useVoiceInput } from "@/hooks/useVoiceInput";
 import { useI18n } from "@/hooks/useI18n";
 import { PRESET_DEFAULT, PRESET_FULL } from "@/lib/tool-presets";
 
@@ -791,7 +791,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     : voice.phase === "recording"
       ? t("chat.voiceRecording", { seconds: voice.elapsedSeconds })
       : voice.phase === "transcribing"
-        ? t("chat.voiceTranscribing")
+        ? t("chat.voiceTranscribingBusy", { seconds: formatRemainingSeconds(voice.remainingSeconds) })
         : t("chat.voiceStart");
   const voiceErrorKey = voice.errorKey;
   const clearVoiceError = voice.clearError;
@@ -814,17 +814,21 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         flexShrink: 0, alignSelf: "flex-end",
         display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
         height: 32, minWidth: 32,
-        padding: voice.phase === "recording" ? "0 8px" : 0,
-        background: voice.phase === "recording" ? "rgba(239,68,68,0.1)" : "none",
-        border: voice.phase === "recording" ? "1px solid rgba(239,68,68,0.35)" : "none",
+        padding: voice.phase === "recording" || voice.phase === "transcribing" ? "0 8px" : 0,
+        background: voice.phase === "recording" ? "rgba(239,68,68,0.1)" : voice.phase === "transcribing" ? "rgba(59,130,246,0.10)" : "none",
+        border: voice.phase === "recording" ? "1px solid rgba(239,68,68,0.35)" : voice.phase === "transcribing" ? "1px solid rgba(59,130,246,0.35)" : "none",
         borderRadius: 9,
-        color: voice.phase === "recording" ? "#ef4444" : voice.supported ? "var(--text-muted)" : "var(--text-dim)",
+        color: voice.phase === "recording" ? "#ef4444" : voice.phase === "transcribing" ? "var(--accent)" : voice.supported ? "var(--text-muted)" : "var(--text-dim)",
         cursor: (!voice.supported || voice.phase === "transcribing") ? "not-allowed" : "pointer",
         opacity: voice.supported ? 1 : 0.5,
         transition: "background 0.12s, color 0.12s",
       }}
     >
-      {voice.phase === "recording" ? (
+      {voice.phase === "transcribing" ? (
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" style={{ animation: "spin 0.8s linear infinite" }}>
+          <circle cx="12" cy="12" r="9" strokeDasharray="14 42" />
+        </svg>
+      ) : voice.phase === "recording" ? (
         <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><rect x="2" y="2" width="8" height="8" rx="1.5" /></svg>
       ) : (
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -836,6 +840,9 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       )}
       {voice.phase === "recording" && (
         <span style={{ fontSize: 12, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{voice.elapsedSeconds}s</span>
+      )}
+      {voice.phase === "transcribing" && (
+        <span style={{ fontSize: 12, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{formatRemainingSeconds(voice.remainingSeconds)}s</span>
       )}
     </button>
   );

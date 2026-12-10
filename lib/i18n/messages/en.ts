@@ -550,6 +550,7 @@ export const enLocale: LocalePlugin = {
     "chat.voiceStart": "Voice input",
     "chat.voiceRecording": "Recording… click to stop ({seconds}s)",
     "chat.voiceTranscribing": "Transcribing…",
+    "chat.voiceTranscribingBusy": "Transcribing… {seconds}s",
     "chat.voiceInsecure": "Voice input needs a secure connection — open omp-web over HTTPS",
     "chat.voiceErrorPermission": "Microphone access was denied — allow it in your browser settings",
     "chat.voiceErrorNoMic": "No microphone was found",

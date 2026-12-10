@@ -550,6 +550,7 @@ export const zhCNLocale: LocalePlugin = {
     "chat.voiceStart": "语音输入",
     "chat.voiceRecording": "录音中……点击停止（{seconds} 秒）",
     "chat.voiceTranscribing": "正在转写……",
+    "chat.voiceTranscribingBusy": "转写中…… {seconds}s",
     "chat.voiceInsecure": "语音输入需要安全连接——请通过 HTTPS 打开 omp-web",
     "chat.voiceErrorPermission": "麦克风访问被拒绝——请在浏览器设置中允许",
     "chat.voiceErrorNoMic": "未找到麦克风",
