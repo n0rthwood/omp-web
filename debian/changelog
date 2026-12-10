@@ -1,3 +1,14 @@
+omp-web (0.5.75) jammy; urgency=medium
+
+  * Composer voice input: after recording stops, the microphone button turns
+    into an explicit working state instead of waiting silently. A spinner
+    replaces the mic and a 0.1 s countdown starts at the recorded length, so
+    the user always sees transcription is still running; it clamps at 0.0 s
+    while work continues and never reads as finished. The idle mic and the
+    composer focus return only when the transcript is actually inserted.
+
+ -- JoySort Release Bot <release@joysort.cc>  Wed, 10 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.74) jammy; urgency=medium
 
   * Providers: a custom `models.yml` provider (joyai → the LiteLLM proxy) now
