@@ -1,3 +1,49 @@
+diff --git a/src/provider-models/openai-compat.ts b/src/provider-models/openai-compat.ts
+index 543ac9619c73020b6f0b64d80ee3727c2de59e00..dd0df3dea2a076e7b470449da76c79398ef2db0b 100644
+--- a/src/provider-models/openai-compat.ts
++++ b/src/provider-models/openai-compat.ts
+@@ -3546,6 +3546,21 @@ function mapOpenRouterThinking(entry: OpenAICompatibleModelRecord): ThinkingConf
+ 	};
+ }
+ 
++/**
++ * Ids OpenRouter no longer serves on any listing endpoint but which the
++ * bundled catalog still ships. Chat rows are pruned by discovery itself; these
++ * are the non-chat ones that only an explicit static-slice filter can remove.
++ * Re-check against /models, /models?output_modalities=embeddings|rerank|decisions
++ * before adding or removing an entry.
++ */
++const OPENROUTER_RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
++	"inception/mercury-decide:free",
++	"liquid/lfm-2.5-embedding-350m:free",
++	"nvidia/llama-nemotron-embed-vl-1b-v2:free",
++	"nvidia/llama-nemotron-rerank-vl-1b-v2:free",
++	"nvidia/nemotron-3-embed-1b:free",
++]);
++
+ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerConfig): ModelManagerOptions<Api> {
+ 	const apiKey = config?.apiKey;
+ 	const baseUrl = (config?.baseUrl ?? "https://openrouter.ai/api/v1").replace(/\/+$/g, "");
+@@ -3553,6 +3568,19 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
+ 	const references = createBundledReferenceMap<"openrouter">("openrouter");
+ 	return {
+ 		providerId: "openrouter",
++		// Discovery prunes bundled chat rows OpenRouter retired, but it keeps
++		// non-chat rows (embedding/rerank/judge) additively merged — the
++		// retention filter only drops `kind === "chat"`. Drop the retired
++		// non-chat rows from the static slice here rather than rewriting the
++		// 12 MB minified catalog for a handful of ids (#179).
++		staticModels: (getBundledModels("openrouter") as ModelSpec<Api>[]).filter(
++			model => !OPENROUTER_RETIRED_MODEL_IDS.has(model.id),
++		),
++		// A successful discovery fetch is OpenRouter's complete roster, so
++		// bundled rows it no longer serves are pruned instead of merged in
++		// forever (#179). Without this, removed `:free` models stay selectable
++		// and every request to them fails upstream.
++		dynamicModelsAuthoritative: true,
+ 		// Older builds cached OpenRouter discovery rows as `api: "openai-completions"`.
+ 		// Namespace the refreshed pseudo-API cache separately so those rows cannot
+ 		// override bundled `api: "openrouter"` models during online-if-uncached startup.
 diff --git a/src/wire/codex.ts b/src/wire/codex.ts
 index d15a39ccac84c0a326935df4796ea20a788a5ca0..439668be651a718dcf10bed6637fe9c3dd85fc55 100644
 --- a/src/wire/codex.ts
