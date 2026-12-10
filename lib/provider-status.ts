@@ -540,6 +540,10 @@ function pollerState(): PollerState {
   return globalThis.__ompProviderStatusPoller;
 }
 
+/** The runtime-backed dependency set, exported so tests can assert the real
+ * candidate list (issue #178) instead of a hand-built stub. */
+export const runtimeDepsForTests: () => Promise<ProviderStatusDeps> = () => runtimeDeps();
+
 async function runtimeDeps(): Promise<ProviderStatusDeps> {
   const { authStorage, modelRegistry } = await getOmpRuntime();
   // Lazy import (issue #178): see the readLocalUsage wiring below for why
@@ -567,10 +571,16 @@ async function runtimeDeps(): Promise<ProviderStatusDeps> {
       // Stored rows plus any provider with a concrete key source (env/.env,
       // models.yml) — the fleet keeps most plain keys in ~/.omp/agent/.env,
       // and those deserve presence dots too. Candidate ids come from the
-      // catalog descriptors + OAuth registry + stored rows; keys.source()
-      // decides concreteness, never key material.
+      // catalog descriptors + OAuth registry + stored rows + the configured
+      // model list; keys.source() decides concreteness, never key material.
+      //
+      // `getAvailable()` is what makes a custom `models.yml` provider
+      // addressable at all (#178): `joyai` is a LiteLLM block inherited from
+      // fleet config, not a catalog descriptor, so it was missing from this
+      // set and had no row in the strip while it was the busiest provider.
       const ids = new Set<string>(Object.keys(authStorage.credentials.all()));
       for (const descriptor of PROVIDER_DESCRIPTORS) ids.add(descriptor.providerId);
+      for (const model of modelRegistry.getAvailable()) ids.add(model.provider);
       for (const oauth of getOAuthProviders()) ids.add(oauth.storeCredentialsAs ?? oauth.id);
       return [...ids].filter((provider) => authStorage.keys.source(provider)?.concrete);
     },

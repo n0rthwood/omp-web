@@ -170,9 +170,8 @@ function tooltipText(
         requests: model.requests,
       }));
     }
-    const sampled = usage.sampledAt || dataTime;
-    if (sampled !== null) {
-      lines.push(t("providerStatus.localUsageMeasured", { time: formatResetTime(sampled) }));
+    if (usage.sampledAt) {
+      lines.push(t("providerStatus.localUsageMeasured", { time: formatResetTime(usage.sampledAt) }));
     }
   }
   if (entry.error) lines.push(t("providerStatus.errorLine", { error: entry.error }));
