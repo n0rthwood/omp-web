@@ -1,3 +1,15 @@
+omp-web (0.5.74) jammy; urgency=medium
+
+  * Providers: a custom `models.yml` provider (joyai → the LiteLLM proxy) now
+    appears in the status strip at all; the candidate list unions the configured
+    model list, which catalog descriptors alone never named.
+  * Providers: window-less providers read their measured usage from the local
+    omp-stats index — compact token total in the strip, today/7-day and
+    per-model breakdown in the tooltip. Local-only, no upstream probe, and
+    the dot stays driven by status (#178).
+
+ -- JoySort Release Bot <release@joysort.cc>  Wed, 10 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.73) jammy; urgency=medium
 
   * Chat: a session opened while its host reports a live state keeps its
