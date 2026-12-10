@@ -4,6 +4,7 @@
 //   T3 the trailing time is the oldest measurement on the line.
 //   T4 one line: nowrap row + mobile headline rule in globals.css.
 //   T5 mounted above the composer by ChatWindow, polled once by the shell.
+//   T7 measured local usage for window-less providers (issue #178).
 // Individually runnable: bun test components/ProviderStatusStrip.test.mjs
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -138,6 +139,7 @@ test("every strip string is translated in both locales", () => {
     "providerStatus.hiddenIcon", "providerStatus.hiddenTitle", "providerStatus.hiddenTotal",
     "providerStatus.hiddenProviderCounts",
     "providerStatus.hiddenAction", "providerStatus.hiddenWarningsTitle",
+    "providerStatus.localUsage", "providerStatus.localUsageModel", "providerStatus.localUsageMeasured",
   ]) {
     assert.equal(typeof enLocale.messages[key], "string", `en missing ${key}`);
     assert.equal(typeof zhCNLocale.messages[key], "string", `zh-CN missing ${key}`);
@@ -218,4 +220,73 @@ test("the shell owns the poll and the strip sits above the composer in both layo
   assert.equal(stripAt.length, 3, "both layouts mount the strip");
   assert.equal(inputAt.length, 2, "both layouts mount the composer");
   assert.ok(stripAt[0] < inputAt[0] && inputAt[0] < stripAt[1] && stripAt[2] < inputAt[1]);
+});
+
+// ── T7 measured local usage (#178) ───────────────────────────────────────────
+
+const CONTROL_AT = todayAt(9, 40);
+
+/** formatAge's wording, recomputed: the age depends on the wall clock. */
+function ageLabel(at) {
+  const minutes = Math.max(0, Math.round((Date.now() - at) / 60_000));
+  return minutes < 60 ? `${minutes} min ago` : `${Math.round(minutes / 60)} h ago`;
+}
+
+const CONTROL_DATA_AT = new Date(CONTROL_AT).toLocaleString(undefined, LONG_TIME);
+
+// Byte-for-byte the markup the PRE-change component renders for a plain
+// presence entry (captured from HEAD during #178 development; an A/B render
+// of HEAD vs. the changed component was identical). Only the locale-formatted
+// data time and its age are recomputed so the guard does not rot with the date.
+const PRE_CHANGE_JOYAI_MARKUP = `<div data-testid="provider-status-strip" style="display:flex;flex-wrap:nowrap;align-items:center;gap:12px;height:26px;flex-shrink:0;min-width:0;overflow:hidden;white-space:nowrap;font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);user-select:none"><div role="button" tabindex="0" aria-label="Provider status — click to open model settings" style="display:flex;align-items:center;gap:12px;flex:1 1 auto;min-width:0;overflow:hidden;white-space:nowrap;cursor:pointer"><span title="千问\nData as of ${CONTROL_DATA_AT}" style="display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0"><span style="flex-shrink:0;max-width:72px;overflow:hidden;text-overflow:ellipsis">千问</span><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:var(--success);flex-shrink:0;box-shadow:0 0 0 2px color-mix(in srgb, var(--success) 15%, transparent)"></span></span><span data-testid="provider-status-data-time" title="Data as of ${CONTROL_DATA_AT} · ${ageLabel(CONTROL_AT)}" style="flex-shrink:0;margin-left:auto;color:var(--text-dim)">as of ${clock(CONTROL_AT)}</span></div></div>`;
+
+function joyai(overrides = {}) {
+  return { id: "joyai", displayName: "千问", kind: "presence", status: "ok", windows: [], keyCount: 1, ...overrides };
+}
+
+const JOYAI_USAGE = {
+  window: "7d",
+  today: { requests: 312, inputTokens: 12_000, outputTokens: 4_400, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 16_400 },
+  total: { requests: 12_040, inputTokens: 240_000_000, outputTokens: 24_000_000, cacheReadTokens: 16_000_000, cacheWriteTokens: 6_000_000, totalTokens: 286_102_733 },
+  models: [
+    { provider: "joyai", model: "qwen4-35b-a3b", lastAt: CONTROL_AT, requests: 9_000, inputTokens: 180_000_000, outputTokens: 18_000_000, cacheReadTokens: 2_000_000, cacheWriteTokens: 0, totalTokens: 200_000_000 },
+    { provider: "joyai", model: "qwen3-coder", lastAt: CONTROL_AT, requests: 3_040, inputTokens: 60_000_000, outputTokens: 6_000_000, cacheReadTokens: 14_000_000, cacheWriteTokens: 6_000_000, totalTokens: 86_102_733 },
+  ],
+  lastAt: CONTROL_AT,
+  sampledAt: CONTROL_AT,
+};
+
+test("a presence entry with measured usage renders the compact token headline and tooltip", () => {
+  const html = render({ fetchedAt: Date.now(), nextPollAt: null, providers: [joyai({ usage: JOYAI_USAGE })] });
+  const shown = html.match(/provider-status-headline[^>]*>([^<]*)</)[1];
+  assert.equal(shown, "286M");
+  // Measured usage has no limit: the dot stays green, never warning/danger.
+  assert.match(html, /--success/);
+  assert.doesNotMatch(html, /--danger|--warning/);
+  // Tooltip: today/7d line, one line per model, and the measurement time.
+  assert.ok(html.includes("Today 16.4K · 7d 286M"));
+  assert.ok(html.includes("qwen4-35b-a3b 200M · 9000 requests"));
+  assert.ok(html.includes("qwen3-coder 86.1M · 3040 requests"));
+  assert.ok(html.includes(`Measured locally · data as of ${new Date(CONTROL_AT).toLocaleString(undefined, LONG_TIME)}`));
+});
+
+test("an entry without usage renders byte-identical markup to the pre-change component", () => {
+  const html = render({ fetchedAt: CONTROL_AT, nextPollAt: null, providers: [joyai()] });
+  assert.equal(html, PRE_CHANGE_JOYAI_MARKUP);
+});
+
+test("an entry with windows keeps its window headline even if usage is present", () => {
+  const html = render({
+    fetchedAt: Date.now(),
+    nextPollAt: null,
+    providers: [{
+      id: "zhipu-coding-plan", displayName: "Zhipu", kind: "presence", status: "ok",
+      windows: [{ id: "zai:weekly", label: "ZAI Weekly", unit: "percent", usedPercent: 41, status: "ok", windowId: "7d" }],
+      usage: JOYAI_USAGE,
+    }],
+  });
+  const shown = html.match(/provider-status-headline[^>]*>([^<]*)</)[1];
+  assert.equal(shown, "41%");
+  assert.ok(!html.includes("Measured locally"));
+  assert.ok(!html.includes("7d 286M"));
 });
