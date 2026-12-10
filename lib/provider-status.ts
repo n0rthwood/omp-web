@@ -32,6 +32,7 @@ import { usageStatus } from "@oh-my-pi/pi-ai/usage/shared";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { getOmpRuntime } from "./omp-runtime";
+import type { LocalUsageSummary } from "./local-usage";
 
 // ── Snapshot wire types (secret-free; shared with the strip component) ──────
 
@@ -86,6 +87,14 @@ export interface ProviderStatusEntry {
    * reports it as the credential's last refresh; absent without a report.
    */
   refreshedAt?: number;
+  /**
+   * Measured LOCAL usage for window-less providers (issue #178), read from
+   * the local omp-stats index: never proxied upstream, never secret, and
+   * never affecting `status` — measured usage has no limit. Absent when the
+   * index is unavailable, the provider has no measured rows, or the entry
+   * already carries upstream windows.
+   */
+  usage?: LocalUsageSummary;
 }
 
 export interface ProviderStatusSnapshot {
@@ -114,6 +123,8 @@ export interface ProviderStatusDeps {
   /** Usage-capable check (SDK registry); presence-only otherwise. */
   hasUsageProvider: (provider: string) => boolean;
   displayName: (provider: string) => string;
+  /** Measured local usage per provider (issue #178); sync, cheap, cached. */
+  readLocalUsage?: (provider: string) => LocalUsageSummary | null;
   fetchImpl?: typeof fetch;
 }
 
@@ -459,6 +470,21 @@ export async function collectProviderStatus(deps: ProviderStatusDeps) {
     entries.set("openrouter", await fetchOpenRouterStatus(openrouterKeys, fetchImpl));
   }
 
+
+  // Measured local usage (issue #178): window-less rows (e.g. joyai) can show
+  // their real measured usage. Purely additive — kind, status, windows, and
+  // ordering stay untouched; openrouter has its own block.
+  if (deps.readLocalUsage) {
+    for (const entry of entries.values()) {
+      if (entry.windows.length > 0 || entry.id === "openrouter") continue;
+      try {
+        const usage = deps.readLocalUsage(entry.id);
+        if (usage && usage.total.requests > 0) entry.usage = usage;
+      } catch {
+        // A failing lookup must never break the poll cycle.
+      }
+    }
+  }
   // Stable, human-friendly order: headline providers first, then the rest.
   const HEADLINE = ["anthropic", "openai-codex", "openrouter", "zhipu-coding-plan", "alibaba-coding-plan"];
   return [...entries.values()].sort((a, b) => {
@@ -516,6 +542,9 @@ function pollerState(): PollerState {
 
 async function runtimeDeps(): Promise<ProviderStatusDeps> {
   const { authStorage, modelRegistry } = await getOmpRuntime();
+  // Lazy import (issue #178): see the readLocalUsage wiring below for why
+  // this cannot be a static import.
+  const localUsageModule = await import("./local-usage").catch(() => null);
   return {
     fetchReports: async () => {
       // The usage path reads the in-process pool without adopting external
@@ -547,6 +576,22 @@ async function runtimeDeps(): Promise<ProviderStatusDeps> {
     },
     hasUsageProvider: (provider) => authStorage.usage.providerFor(provider) !== undefined,
     displayName: providerDisplayName,
+    // Lazy import per the #178 frozen contract: provider-status.ts is loaded
+    // by tests that must not require the local-usage module, and a failed
+    // import must never take the poll cycle down. Static import cannot work
+    // here because the dependency is optional by design.
+    readLocalUsage: localUsageModule
+      ? (provider) => {
+          // Providers with an upstream usage probe keep their own windows;
+          // measured local usage is only for the rest (joyai and friends).
+          if (authStorage.usage.providerFor(provider) !== undefined) return null;
+          try {
+            return localUsageModule.readLocalUsage(provider);
+          } catch {
+            return null;
+          }
+        }
+      : undefined,
   };
 }
 

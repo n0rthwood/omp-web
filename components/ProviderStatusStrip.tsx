@@ -60,6 +60,19 @@ function windowAmount(window: ProviderStatusWindow): string | null {
   return null;
 }
 
+/** Compact token count: B/M/K units, one decimal under 100 (`286M`, `1.2B`). */
+function compactTokens(tokens: number): string {
+  const units = [[1e9, "B"], [1e6, "M"], [1e3, "K"]] as const;
+  for (const [size, suffix] of units) {
+    if (tokens >= size) {
+      const value = tokens / size;
+      const text = value < 100 ? value.toFixed(1) : value.toFixed(0);
+      return `${text.replace(/\.0$/, "")}${suffix}`;
+    }
+  }
+  return String(tokens);
+}
+
 /** Headline numbers per provider kind; full detail lives in the tooltip. */
 function headline(entry: ProviderStatusEntry, t: (key: string, params?: Record<string, string | number>) => string): string | null {
   if (entry.kind === "openrouter") {
@@ -91,6 +104,12 @@ function headline(entry: ProviderStatusEntry, t: (key: string, params?: Record<s
       parts.push(`${meter.includes(":") ? `${meter.split(":")[0]} ` : ""}${tag} ${amount}`);
     }
     return parts.length > 0 ? parts.join(" · ") : null;
+  }
+  // Window-less rows can carry measured local usage (issue #178): the compact
+  // 7d token total. Measured usage has no limit, so it never turns the dot
+  // red — the colour stays driven by `status` alone.
+  if (entry.usage && entry.windows.length === 0 && entry.usage.total.totalTokens > 0) {
+    return compactTokens(entry.usage.total.totalTokens);
   }
   // Other usage-capable providers (zai, alibaba-token-plan, …): worst window %.
   const percents = entry.windows.map((w) => w.usedPercent).filter((p): p is number => p !== undefined);
@@ -134,6 +153,26 @@ function tooltipText(
       const quota = key.used !== undefined && key.limit !== undefined ? ` ${key.used}/${key.limit}` : "";
       const error = key.error ? ` (${key.error})` : "";
       lines.push(`· ${label}${quota}${error}`);
+    }
+  }
+  // Measured local usage (issue #178): window-less rows append today/7d,
+  // one line per model, and the measurement time — nothing is replaced.
+  if (entry.usage && entry.windows.length === 0 && entry.usage.total.totalTokens > 0) {
+    const usage = entry.usage;
+    lines.push(t("providerStatus.localUsage", {
+      today: compactTokens(usage.today.totalTokens),
+      total: compactTokens(usage.total.totalTokens),
+    }));
+    for (const model of usage.models) {
+      lines.push(t("providerStatus.localUsageModel", {
+        model: model.model,
+        amount: compactTokens(model.totalTokens),
+        requests: model.requests,
+      }));
+    }
+    const sampled = usage.sampledAt || dataTime;
+    if (sampled !== null) {
+      lines.push(t("providerStatus.localUsageMeasured", { time: formatResetTime(sampled) }));
     }
   }
   if (entry.error) lines.push(t("providerStatus.errorLine", { error: entry.error }));
