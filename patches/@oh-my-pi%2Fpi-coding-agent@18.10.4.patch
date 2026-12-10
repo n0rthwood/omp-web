@@ -297,12 +297,11 @@ diff --git a/src/sdk.ts b/src/sdk.ts
 index 4ff3b7005cec812e007e18521bb9825e854db10e..89fdf07d2d60a5d5a9185e1fd041ffdf6d22d035 100644
 --- a/src/sdk.ts
 +++ b/src/sdk.ts
-@@ -4171,8 +4171,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
- 
+@@ -4166,7 +4166,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  		// Final convertToLlm: live provider replay drops API-level refusal errors,
  		// then applies secret obfuscation to the remaining outbound context.
-+		// The last outbound view, kept on the session for hosts/tests that need to
-+		// inspect what a turn actually put on the wire (image scrubbing included).
++		// State the closure below assigns; declared before it so the hoisted
++		// reference resolves.
 +		let lastConvertedContext: Message[] | undefined;
  		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
  			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages));
