@@ -777,6 +777,8 @@ export class AgentSessionWrapper {
       const frame: Record<string, unknown> = { type, id };
       if ("value" in command) frame.value = command.value;
       if ("confirmed" in command) frame.confirmed = command.confirmed;
+      if ("data" in command) frame.data = command.data;
+      if ("timedOut" in command) frame.timedOut = command.timedOut;
       if ("cancelled" in command) frame.cancelled = command.cancelled;
       this.writeFrame(frame);
       this.pendingUiRequests.delete(id);
