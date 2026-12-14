@@ -11,17 +11,17 @@ import type { AgentMessage } from "./types";
 import type { HistoryPage, JournalAnchor } from "./session-history";
 import { machineStorageKey } from "./api-path";
 
-/** Initial durable window: the most recent 5 messages (owner decision). */
-export const INITIAL_HISTORY_WINDOW = 5;
-/** One explicit "Load earlier" click prepends 20 messages (owner decision). */
-export const EARLIER_PAGE_SIZE = 20;
+/** Initial durable window: the most recent 60 messages (owner decision; 3+ user+assistant exchanges even with tool calls interleaved). */
+export const INITIAL_HISTORY_WINDOW = 60;
+/** One explicit "Load earlier" click prepends 60 messages (owner decision). */
+export const EARLIER_PAGE_SIZE = 60;
 
-export const HISTORY_CACHE_VERSION = 1;
-const CACHE_PREFIX = "omp-web:history-window:v1:";
-/** One session's cached window may not exceed ~1MB of serialized JSON. */
-const MAX_CACHE_ENTRY_CHARS = 1_000_000;
-/** All cached windows together stay under ~8MB; oldest evicted first. */
-const MAX_CACHE_TOTAL_CHARS = 8_000_000;
+export const HISTORY_CACHE_VERSION = 2;
+const CACHE_PREFIX = "omp-web:history-window:v2:";
+/** One session's cached window may not exceed ~4MB of serialized JSON. */
+const MAX_CACHE_ENTRY_CHARS = 4_000_000;
+/** All cached windows together stay under ~16MB; oldest evicted first. */
+const MAX_CACHE_TOTAL_CHARS = 16_000_000;
 const ANONYMOUS_USER = "__anonymous";
 
 /** The durable journal window a session renders (live tail excluded). */
