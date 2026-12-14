@@ -150,13 +150,17 @@ export function writeModelRole(
   settings.setModelRole(role, selector);
 }
 
-/** Format a model plus optional thinking level back into a role selector. */
+/**
+ * Format a model plus optional thinking level back into a role selector.
+ * Every concrete level round-trips, including `off` — dropping it here (the
+ * old behavior) silently turned a `:off` pin into "use the default".
+ */
 export function formatRoleSelector(
   model: { provider: string; modelId: string },
   thinkingLevel?: string,
 ): string {
   const base = `${model.provider}/${model.modelId}`;
-  return thinkingLevel && thinkingLevel !== "off" ? `${base}:${thinkingLevel}` : base;
+  return thinkingLevel ? `${base}:${thinkingLevel}` : base;
 }
 
 /**
