@@ -398,7 +398,7 @@ export const zhCNLocale: LocalePlugin = {
     "systemPrompt.modeAppendHint": "始终追加到整份系统提示词的最末尾，在所有生成块之后。没有位置选择，也不会原地替换本块。",
     "systemPrompt.sdkSourceNote": "本块来自 SDK 内部模板或能力文件（浏览器会话、commit 命名空间、项目上下文等）。SDK 不支持在不修补 SDK 的情况下替换单个非基础块。请在此使用「追加到末尾」，或从块 1 替换整份基础模板。",
     "systemPrompt.baseReplaceNote": "保存会为新对话创建或更新托管基础模板，并覆盖原生 SYSTEM.md / SYSTEM_TEMPLATE.md。请保留所有模板占位符——编辑器以模板源填充，而非上方渲染后的块文本。",
-    "systemPrompt.appendExistingNote": "此作用域已有保存的附加指令。此处编辑将保存下方完整文本；新对话中它们会追加到提示词最末尾。",
+    "systemPrompt.appendExistingNote": "此作用域已有保存的附加指令；上方输入框为空，保存将用新内容整体替换已保存的指令。要查看或修改已保存内容，请到提示词工作区。",
     "systemPrompt.placeholdersMissing": "警告：原文中有 {count} 个模板占位符缺失：{list}。占位符缺失时渲染结果将为空或缺失。",
     "systemPrompt.emptyBaseHint": "基础模板不能为空。请恢复模板文本，或到「设置 → 提示词」中移除覆盖以继承 SDK 默认值。",
     "systemPrompt.openPromptsHint": "可在「设置 → 提示词」中微调基础模板、追加指令、规划附加指令等提示词层；那里的更改同样只对新对话生效。",

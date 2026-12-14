@@ -82,21 +82,33 @@ export function sdkBaseTemplateText(catalog: PromptCatalog): string {
 }
 
 /**
- * Initial editor text for a mode/scope, mirroring PromptsConfig inheritance:
- * the scope's own saved value wins, then (for project scope) the global value,
- * then the SDK default — the base template for replace, empty for append.
- * Note the rendered block shown in the transcript is NOT used as a seed:
+ * Initial editor text for a mode/scope.
+ * replace-base mirrors PromptsConfig inheritance: the scope's own saved value
+ * wins, then (for project scope) the global value, then the SDK default —
  * replacing must start from template source so placeholders survive.
+ * append ALWAYS starts empty: it writes NEW text that is force-appended to
+ * the very end of the prompt. Seeding it from the saved managed append made
+ * the box look like it contained the block's original text and made saving
+ * silently REPLACE the saved append (owner-reported confusion, 2026-12-14).
+ * The rendered block shown in the transcript is never used as a seed.
  */
 export function seedPromptBlockEditorText(catalog: PromptCatalog, scope: PromptScope, mode: PromptBlockEditMode): string {
-  const key = promptKeyForBlockEditMode(mode);
-  const own = catalog.scopes[scope]?.values[key];
+  if (mode === "append") return "";
+  const own = catalog.scopes[scope]?.values.baseTemplate;
   if (own !== undefined) return own;
   if (scope === "project") {
-    const inherited = catalog.scopes.global.values[key];
+    const inherited = catalog.scopes.global.values.baseTemplate;
     if (inherited !== undefined) return inherited;
   }
-  return mode === "replace-base" ? sdkBaseTemplateText(catalog) : "";
+  return sdkBaseTemplateText(catalog);
+}
+
+/** Saved managed append for a scope (own value, or global inherited), for hints only. */
+export function savedAppendText(catalog: PromptCatalog, scope: PromptScope): string {
+  const own = catalog.scopes[scope]?.values.append;
+  if (own !== undefined) return own;
+  if (scope === "project") return catalog.scopes.global.values.append ?? "";
+  return "";
 }
 
 /** Build the existing profile save request for one block edit. */

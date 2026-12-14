@@ -7,6 +7,7 @@ import {
   buildPromptBlockSaveRequest,
   derivePromptBlockEditTarget,
   missingTemplatePlaceholders,
+  savedAppendText,
   seedPromptBlockEditorText,
   type PromptBlockEditMode,
 } from "@/lib/prompt-block-editor";
@@ -106,7 +107,8 @@ export function PromptBlockEditor({ blockIndex, cwd = null, onClose }: Props) {
   const projectDisabled = !cwd || (catalog !== null && !catalog.scopes.project);
   const missingPlaceholders = mode === "replace-base" ? missingTemplatePlaceholders(seedText, text) : [];
   const baseEmpty = mode === "replace-base" && text.trim().length === 0;
-  const appendSeeded = mode === "append" && seedText.trim().length > 0;
+  const existingAppend = catalog !== null && mode === "append" ? savedAppendText(catalog, scope) : "";
+  const hasExistingAppend = existingAppend.trim().length > 0;
   const canSave = catalog !== null && !saving && !saved && !baseEmpty && !loading;
 
   const save = async () => {
@@ -227,7 +229,7 @@ export function PromptBlockEditor({ blockIndex, cwd = null, onClose }: Props) {
               </div>
 
               {mode === "replace-base" && <p style={noteStyle}>{t("systemPrompt.baseReplaceNote")}</p>}
-              {appendSeeded && <p style={noteStyle}>{t("systemPrompt.appendExistingNote")}</p>}
+              {hasExistingAppend && <p style={noteStyle}>{t("systemPrompt.appendExistingNote")}</p>}
               {missingPlaceholders.length > 0 && (
                 <p style={warnStyle} role="alert">
                   {t("systemPrompt.placeholdersMissing", { count: missingPlaceholders.length, list: missingPlaceholders.slice(0, 8).join(", ") })}
