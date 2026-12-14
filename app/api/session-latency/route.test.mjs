@@ -128,19 +128,19 @@ test("session scope returns per-turn detail plus summary and by-model aggregates
   assert.equal(body.turns[0].durationMs, 1000);
   assert.equal(body.turns[1].ttftMs, 300);
   assert.equal(body.turns[0].outputTokens, 90);
-  assert.equal(body.turns[0].tokensPerSecond, 100);
-  assert.equal(body.turns[1].tokensPerSecond, 200);
+  assert.equal(body.turns[0].tokensPerSecond, 90);
+  assert.equal(body.turns[1].tokensPerSecond, 180);
   assert.equal(body.summary.turnCount, 2);
   assert.equal(body.summary.avgDurationMs, 2000);
   assert.equal(body.summary.maxDurationMs, 3000);
   assert.equal(body.summary.tpsCount, 2);
-  assert.equal(body.summary.tpsAvg, 150);
-  assert.equal(body.summary.tpsMax, 200);
+  assert.equal(body.summary.tpsAvg, 135);
+  assert.equal(body.summary.tpsMax, 180);
   assert.equal(body.byModel[0].key, "prov-a/model-a");
-  assert.equal(body.byModel[0].tpsAvg, 150);
+  assert.equal(body.byModel[0].tpsAvg, 135);
   assert.equal(body.sessions.length, 1);
   assert.equal(body.sessions[0].sessionId, "sess-latency-1");
-  assert.equal(body.sessions[0].summary.tpsAvg, 150);
+  assert.equal(body.sessions[0].summary.tpsAvg, 135);
 });
 
 test("an unknown session id is a 404", async () => {
@@ -160,11 +160,11 @@ test("cwd scope aggregates the whole project without per-turn detail", async () 
   assert.equal(body.summary.avgDurationMs, 2000);
   assert.equal(body.summary.maxDurationMs, 3000);
   assert.equal(body.summary.tpsCount, 3);
-  assert.equal(body.summary.tpsAvg, 166.7);
-  assert.equal(body.summary.tpsMax, 200);
+  assert.equal(body.summary.tpsAvg, 150);
+  assert.equal(body.summary.tpsMax, 180);
   assert.equal(body.byModel[0].turnCount, 3);
-  assert.equal(body.byModel[0].tpsAvg, 166.7);
-  assert.deepEqual(body.sessions.map((s) => s.summary.tpsAvg).sort((a, b) => a - b), [150, 200]);
+  assert.equal(body.byModel[0].tpsAvg, 150);
+  assert.deepEqual(body.sessions.map((s) => s.summary.tpsAvg).sort((a, b) => a - b), [135, 180]);
 });
 
 test("projectRoot scope matches the cwd scope", async () => {

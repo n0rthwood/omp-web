@@ -63,10 +63,14 @@ export interface TurnLatency {
   /** Output tokens from `message.usage.output`, or null when absent/invalid. */
   outputTokens: number | null;
   /**
-   * Generation throughput: `outputTokens / generationSeconds`, where the
-   * generation window is `(duration − ttft)` when that exceeds 0.5s, else
-   * the full duration when that exceeds 0.5s. Null when either input is
-   * missing — never fabricated. Rounded to one decimal.
+   * Effective end-to-end generation rate: `outputTokens / (duration/1000)`,
+   * valid when output tokens are present and duration exceeds 0.5s. The
+   * denominator is the FULL turn duration (TTFT stays its own metric, it
+   * does not shrink the window) so the rate includes TTFT and reflects
+   * perceived speed on buffered providers, not burst delivery rate — a
+   * `(duration − ttft)` window inflated buffered-provider turns to
+   * implausible rates when all tokens arrived in a final burst. Null when
+   * either input is missing — never fabricated. Rounded to one decimal.
    */
   tokensPerSecond: number | null;
   durationSource: DurationSource;
@@ -241,11 +245,8 @@ export function deriveTurnLatencies(entries: readonly LatencySourceEntry[]): Tur
       const ttftMs = reportedTtft !== undefined ? Math.round(reportedTtft) : null;
       const outputTokens = outputTokensOf(message);
       let tokensPerSecond: number | null = null;
-      if (outputTokens !== null && durationMs !== null) {
-        const generationMs = ttftMs !== null && durationMs - ttftMs > 500 ? durationMs - ttftMs : durationMs;
-        if (generationMs > 500) {
-          tokensPerSecond = Math.round((outputTokens / (generationMs / 1000)) * 10) / 10;
-        }
+      if (outputTokens !== null && durationMs !== null && durationMs > 500) {
+        tokensPerSecond = Math.round((outputTokens / (durationMs / 1000)) * 10) / 10;
       }
 
       // The message's own provider/model always win (a mid-session model
