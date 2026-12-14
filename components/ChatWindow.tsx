@@ -32,6 +32,7 @@ import { OmpWordmark } from "./OmpWordmark";
 import { useI18n } from "@/hooks/useI18n";
 import { useAgentSession, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
 import { formatWaitSeconds, useWaitElapsed } from "@/hooks/useWaitElapsed";
+import { useSessionLatency } from "@/hooks/useSessionLatency";
 import { useDragDrop } from "@/hooks/useDragDrop";
 import type { SessionStatsInfo } from "@/lib/omp-types";
 import type { ProviderStatusSnapshot } from "@/lib/provider-status";
@@ -631,6 +632,8 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   // Provider status sits directly above the composer in both layouts. The
   // shell owns the poll, so a session switch (this component is re-keyed)
   // never blanks it.
+  // Journal turn latency (#186): refetch keyed on the landed message count so the strip summary tracks the journal as turns complete.
+  const turnLatency = useSessionLatency(session?.id, session?.cwd ?? newSessionCwd, messages.length);
   const providerStatusElement = providerStatus && onOpenModels ? (
     <ProviderStatusStrip
       snapshot={providerStatus}
@@ -640,6 +643,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
       hiddenByProvider={hiddenByProvider}
       modelScopeWarnings={modelScopeWarnings}
       cwd={session?.cwd ?? newSessionCwd}
+      latency={turnLatency}
     />
   ) : null;
 

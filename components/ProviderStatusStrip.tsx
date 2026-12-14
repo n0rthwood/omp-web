@@ -16,7 +16,7 @@
  * every provider keeps its icon + dot.
  */
 
-import { useEffect, useState } from "react";
+import { createElement, useEffect, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import type {
   ProviderStatusEntry,
@@ -30,6 +30,8 @@ import ZhipuColorIcon from "@lobehub/icons/es/Zhipu/components/Color";
 import QwenColorIcon from "@lobehub/icons/es/Qwen/components/Color";
 import ZAIIcon from "@lobehub/icons/es/ZAI/components/Mono";
 import { HiddenModelsNotice, hiddenNoticeVisible } from "./HiddenModelsNotice";
+import { TurnLatencySummary } from "./TurnLatencySummary";
+import type { SessionLatencyResponse } from "@/lib/session-latency";
 
 type IconComponent = React.ComponentType<{ size?: number | string; style?: React.CSSProperties }>;
 
@@ -184,7 +186,7 @@ function tooltipText(
   return lines.join("\n");
 }
 
-export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, hiddenModelCount, hiddenByProvider, modelScopeWarnings, cwd }: {
+export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, hiddenModelCount, hiddenByProvider, modelScopeWarnings, cwd, latency }: {
   /** Latest poll snapshot; `null` or an empty provider list renders nothing. */
   snapshot: ProviderStatusSnapshot | null;
   onOpenModels: () => void;
@@ -198,6 +200,8 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, h
   modelScopeWarnings?: string[];
   /** Session cwd; the icon's lazy id fetch is scoped to it. */
   cwd?: string | null;
+  /** Journal-derived turn latency for the current session (#186); the summary chip renders beside the providers. */
+  latency?: SessionLatencyResponse | null;
 }) {
   const { t } = useI18n();
   const providers = snapshot?.providers ?? [];
@@ -210,7 +214,8 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, h
   }, []);
   // A scope can hide models on a provider that has no credential row yet, so the
   // warning icon outlives an empty provider list.
-  if (providers.length === 0 && !hiddenNoticeVisible(hiddenModelCount, modelScopeWarnings)) return null;
+  // Turn latency likewise outlives an empty provider list.
+  if (providers.length === 0 && !hiddenNoticeVisible(hiddenModelCount, modelScopeWarnings) && !(latency && latency.summary.turnCount > 0)) return null;
 
   const fetchedAt = snapshot?.fetchedAt ?? null;
   // A report-backed entry carries its own measurement time; everything else
@@ -325,6 +330,8 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, h
           </span>
         )}
       </div>
+      {/* Turn latency (#186): compact summary beside the providers; its popover carries the detail. */}
+      {createElement(TurnLatencySummary, { latency })}
       {/* The notice never shrinks and sits last, so the provider region above
           absorbs the squeeze and the icon stays visible at 390px. */}
       <HiddenModelsNotice

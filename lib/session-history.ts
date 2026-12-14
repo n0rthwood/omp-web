@@ -37,6 +37,16 @@ import type { ContextUsage } from "./omp-types";
 import { getOmpRuntime } from "./omp-runtime";
 import { buildSessionContext, entryToUiMessage, parseDefaultModel } from "./session-reader";
 import { computeSessionTotalActiveMs } from "./session-timing";
+import {
+  deriveTurnLatencies,
+  summarizeTurns,
+  summarizeTurnsByModel,
+  type LatencySourceEntry,
+  type LatencySummary,
+  type ModelLatencySummary,
+  type TurnLatency,
+} from "./session-latency";
+import { getCachedSessionLatency, setCachedSessionLatency } from "./session-latency-cache";
 import { aggregateOutlineJobStatus, type OutlineJobInfo, type OutlineJobStatus, type SessionOutline, type SessionOutlineEntry } from "./session-outline";
 import type {
   AgentMessage,
@@ -200,6 +210,13 @@ interface JournalRecordMeta {
   stopReason?: string;
   /** assistant usage object when present (context usage anchor). */
   usage?: unknown;
+  /** assistant only (#186): journal-stamped timing/retry fields for latency derivation. */
+  messageTimestampMs?: number;
+  completedAtMs?: number;
+  durationMs?: number;
+  ttftMs?: number;
+  providerRetryCount?: number;
+  retryRecovery?: boolean;
   contextPromptTokens?: number;
   hasImage?: boolean;
   preview?: string;
@@ -719,6 +736,26 @@ function metaFromEntry(entry: Record<string, unknown>, offset: number, end: numb
     meta.model = typeof message.model === "string" ? message.model : undefined;
     meta.stopReason = typeof message.stopReason === "string" ? message.stopReason : undefined;
     if (message.usage !== undefined) meta.usage = message.usage;
+    // #186: assistant timing stamps (duration/ttft are performance-clock ms;
+    // message timestamp/completedAt are wall-clock epoch ms).
+    if (typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+      meta.messageTimestampMs = message.timestamp;
+    }
+    if (typeof message.completedAt === "number" && Number.isFinite(message.completedAt)) {
+      meta.completedAtMs = message.completedAt;
+    }
+    if (typeof message.duration === "number" && Number.isFinite(message.duration) && message.duration >= 0) {
+      meta.durationMs = message.duration;
+    }
+    if (typeof message.ttft === "number" && Number.isFinite(message.ttft) && message.ttft >= 0) {
+      meta.ttftMs = message.ttft;
+    }
+    if (Array.isArray(message.providerRetries) && message.providerRetries.length > 0) {
+      meta.providerRetryCount = message.providerRetries.length;
+    }
+    if (message.retryRecovery !== undefined && message.retryRecovery !== null) {
+      meta.retryRecovery = true;
+    }
     if (isPlainRecord(message.contextSnapshot) && typeof message.contextSnapshot.promptTokens === "number") {
       meta.contextPromptTokens = message.contextSnapshot.promptTokens;
     }
@@ -1563,6 +1600,87 @@ function totalActiveMsFromMeta(records: JournalRecordMeta[]): number {
     timestamp: meta.timestamp,
     ...(meta.role ? { message: { role: meta.role } } : {}),
   })));
+}
+
+// ============================================================================
+// Turn latency (#186)
+// ============================================================================
+
+/** Per-session latency derived from one journal's active branch. */
+export interface SessionLatencyStats {
+  turns: TurnLatency[];
+  summary: LatencySummary;
+  byModel: ModelLatencySummary[];
+}
+
+/** Project one spine record onto the latency derivation's source shape. */
+function latencySourceFromMeta(meta: JournalRecordMeta): LatencySourceEntry {
+  return {
+    id: meta.id,
+    type: meta.type,
+    timestamp: meta.timestamp,
+    ...(meta.type === "model_change" && meta.modelSelector ? { model: meta.modelSelector } : {}),
+    ...(meta.role || meta.provider || meta.model || meta.stopReason
+      || meta.durationMs !== undefined || meta.ttftMs !== undefined
+      || meta.providerRetryCount !== undefined || meta.retryRecovery
+      ? {
+          message: {
+            role: meta.role,
+            provider: meta.provider,
+            model: meta.model,
+            stopReason: meta.stopReason,
+            timestamp: meta.messageTimestampMs,
+            completedAt: meta.completedAtMs,
+            duration: meta.durationMs,
+            ttft: meta.ttftMs,
+            providerRetries: meta.providerRetryCount ? Array.from({ length: meta.providerRetryCount }) : undefined,
+            retryRecovery: meta.retryRecovery ? {} : undefined,
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * Derive per-turn latency for one journal's active branch (#186) from the
+ * timing fields already stamped on its assistant records — no journal
+ * writes, no stats.db. Results are memoized on the journal's
+ * (mtimeMs, size, entryCount) identity (session-latency-cache.ts), so a
+ * repeat poll only re-derives after an append/rewrite; the spine itself is
+ * the shared journal index. Returns undefined when the file does not exist.
+ */
+export async function readSessionLatencyStats(filePath: string) {
+  const normalized = normalizePath(filePath);
+  let loaded: LoadedJournal;
+  try {
+    loaded = loadIndex(normalized);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+    throw error;
+  }
+  const { fd, index, fileSize, mtimeMs } = loaded;
+  try {
+    ensureIndex(fd, index, fileSize, mtimeMs, fileSize);
+    const cached = getCachedSessionLatency(normalized, mtimeMs, fileSize, index.records.length);
+    if (cached) return cached;
+    let metas: JournalRecordMeta[];
+    if (index.version !== undefined && !(index.version >= 3)) {
+      const legacy = legacyView(fd, index, legacyScanExtent(index, index.records, null));
+      metas = branchMetaPath(legacy.byId, resolveLeafFromMeta(legacy.metas, legacy.byId));
+    } else {
+      metas = branchMetaPath(index.byId, resolveLeafFromMeta(index.records, index.byId));
+    }
+    const turns = deriveTurnLatencies(metas.map(latencySourceFromMeta));
+    const stats: SessionLatencyStats = {
+      turns,
+      summary: summarizeTurns(turns),
+      byModel: summarizeTurnsByModel(turns),
+    };
+    setCachedSessionLatency(normalized, mtimeMs, fileSize, index.records.length, stats);
+    return stats;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // ============================================================================
