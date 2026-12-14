@@ -138,6 +138,9 @@ type AgentStateResponse = {
   planMode?: WebPlanModeInfo | null;
   /** Mid-turn accumulated snapshot of the in-flight assistant message (#99). */
   activePartial?: { message: Partial<AgentMessage>; messageId?: string; hostSeq: number; truncated?: boolean } | null;
+  /** Server-owned wait stamps (#186 feature B, Unix ms); absent on older hosts. */
+  admittedAt?: number | null;
+  waitStartedAt?: number | null;
 };
 
 export interface QueuedMessages {
@@ -210,7 +213,7 @@ export function appendRecapNotice(notices: RecapNotice[], text: string, id: stri
 }
 
 export type AgentPhase =
-  | { kind: "waiting_model" }
+  | { kind: "waiting_model"; admittedAt?: number | null; waitStartedAt?: number | null }
   | { kind: "running_command" }
   | { kind: "running_tools"; tools: { id: string; name: string }[] }
   | null;
@@ -607,6 +610,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactResult, setCompactResult] = useState<CompactResultInfo | null>(null);
   const [agentPhase, setAgentPhase] = useState<AgentPhase>(null);
+  // #186 feature B: latest server-owned wait stamps (host stamps in
+  // host_wait_timing frames / get_state). The host frame for a transition
+  // lands BEFORE the SDK frame that caused it, so phase setters below stamp
+  // the new segment immediately; state snapshots resync on (re)attach.
+  const waitTimingRef = useRef({ admittedAt: null as number | null, waitStartedAt: null as number | null });
+  const syncWaitTiming = (admittedAt: number | null, waitStartedAt: number | null) => {
+    waitTimingRef.current = { admittedAt, waitStartedAt };
+  };
+  const waitingModelPhase = (): AgentPhase => ({
+    kind: "waiting_model",
+    admittedAt: waitTimingRef.current.admittedAt,
+    waitStartedAt: waitTimingRef.current.waitStartedAt,
+  });
   const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>([]);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [noticeState, dispatchNotice] = useReducer(noticeReducer, { visible: [], pending: [] });
@@ -2186,6 +2202,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunningRef.current = false;
     setAgentRunning(false);
     setAgentPhase(null);
+    syncWaitTiming(null, null);
     setRetryInfo(null);
     // The banner is turn-scoped: a settled run's fallback is history (the
     // journal model_change row), not a live notice (#138).
@@ -2278,7 +2295,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           rpcPromptPendingRef.current = Boolean(state?.isPromptRunning);
           agentRunningRef.current = true;
           setAgentRunning(true);
-          setAgentPhase(state?.isStreaming ? { kind: "waiting_model" } : { kind: "running_command" });
+          if (state?.admittedAt !== undefined || state?.waitStartedAt !== undefined) {
+            syncWaitTiming(state.admittedAt ?? null, state.waitStartedAt ?? null);
+          }
+          setAgentPhase(state?.isStreaming ? waitingModelPhase() : { kind: "running_command" });
           return;
         }
 
@@ -2536,7 +2556,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         sdkAgentActiveRef.current = true;
         agentRunningRef.current = true;
         setAgentRunning(true);
-        setAgentPhase({ kind: "waiting_model" });
+        setAgentPhase(waitingModelPhase());
         dispatch({ type: "start" });
         break;
       case "agent_end":
@@ -2562,6 +2582,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               if (d.state?.extensionWidgets !== undefined) setExtensionWidgets(d.state.extensionWidgets ?? []);
               if (d.state?.subagents !== undefined) setSubagents((current) => mergeSubagentSnapshots(current, d.state?.subagents ?? []));
               if (d.state?.planMode !== undefined) setPlanMode(d.state.planMode ?? null);
+              if (d.state?.admittedAt !== undefined || d.state?.waitStartedAt !== undefined) {
+                syncWaitTiming(d.state.admittedAt ?? null, d.state.waitStartedAt ?? null);
+              }
               // Aborted turns can leave messages queued in pi (delivered with the
               // next turn); dead wrapper (no state) means the queue is gone.
               setQueuedMessages(normalizeQueuedMessages(d.state?.queuedMessages));
@@ -2619,6 +2642,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         addNotice({ type: "error", message: (event.errorMessage as string | undefined) ?? "Command failed" });
         restoreRejectedPrompt(event);
         break;
+      case "host_wait_timing": {
+        // #186 feature B: server-owned admission/segment stamps. Landed via
+        // the ref so the SDK frame that caused the change (agent_start,
+        // message_end, ...) stamps the phase from it; refresh a phase already
+        // showing a wait (optimistic send, retry/compaction continuations).
+        syncWaitTiming(
+          typeof event.admittedAt === "number" ? event.admittedAt : null,
+          typeof event.waitStartedAt === "number" ? event.waitStartedAt : null,
+        );
+        setAgentPhase((prev) => (prev?.kind === "waiting_model" ? waitingModelPhase() : prev));
+        break;
+      }
       case "mode_change": {
         // Server-side transitions (toggle, /plan, plan approval) push the new
         // mode so every open browser tab follows without waiting for a poll.
@@ -2746,7 +2781,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // reachable before turn end (coalesced, never per streamed token).
         if (sid) void loadOutline();
         dispatch({ type: "reset" });
-        setAgentPhase({ kind: "waiting_model" });
+        setAgentPhase(waitingModelPhase());
         break;
       }
       case "tool_execution_start": {
@@ -2764,7 +2799,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setAgentPhase((prev) => {
           if (prev?.kind !== "running_tools") return prev;
           const tools = prev.tools.filter((t) => t.id !== id);
-          if (tools.length === 0) return { kind: "waiting_model" };
+          if (tools.length === 0) return waitingModelPhase();
           return { kind: "running_tools", tools };
         });
         break;
@@ -2863,6 +2898,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       case "auto_retry_start":
         setRetryInfo({ attempt: event.attempt as number, maxAttempts: event.maxAttempts as number, errorMessage: event.errorMessage as string | undefined });
+        // #186: a retry opens a new model-wait segment (the host frame has
+        // already restamped waitTimingRef).
+        setAgentPhase((prev) => (prev?.kind === "waiting_model" ? waitingModelPhase() : prev));
         break;
       case "auto_retry_end":
         setRetryInfo(null);
@@ -2908,6 +2946,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "auto_compaction_end":
       case "compaction_end":
         setIsCompacting(false);
+        // #186: the post-compaction continuation is a fresh wait segment.
+        setAgentPhase((prev) => (prev?.kind === "waiting_model" ? waitingModelPhase() : prev));
         if (event.errorMessage) {
           setCompactError(event.errorMessage as string);
           setCompactResult(null);
@@ -3010,7 +3050,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     promptRunIdRef.current = promptRunId;
     agentRunningRef.current = true;
     setAgentRunning(true);
-    setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : { kind: "waiting_model" });
+    syncWaitTiming(null, null);
+    setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : waitingModelPhase());
     dispatch({ type: "start" });
     // Sending leaves any historic browsing view (the user engages the live tail
     // again). Follow is NOT force-resumed: if the user had scrolled up to read,
@@ -3104,6 +3145,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       optimisticUserMessageKeyRef.current = null;
       setAgentRunning(false);
       setAgentPhase(null);
+      syncWaitTiming(null, null);
       dispatch({ type: "end" });
     }
   }, [isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, restoreFailedSubmission, cancelEventStreamGrace, closeEvents, submissions, clearHistoricView]);
@@ -3703,7 +3745,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         rpcPromptPendingRef.current = Boolean(state.isPromptRunning);
         agentRunningRef.current = true;
         setAgentRunning(true);
-        setAgentPhase(state.isStreaming ? { kind: "waiting_model" } : { kind: "running_command" });
+        if (state.admittedAt !== undefined || state.waitStartedAt !== undefined) {
+          syncWaitTiming(state.admittedAt ?? null, state.waitStartedAt ?? null);
+        }
+        setAgentPhase(state.isStreaming ? waitingModelPhase() : { kind: "running_command" });
         dispatch({ type: "start" });
         // Mid-turn attach: show the accumulated partial immediately (#99).
         if (state.activePartial?.message) {

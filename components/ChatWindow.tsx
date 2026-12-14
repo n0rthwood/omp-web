@@ -190,9 +190,10 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     return () => onRespondSideDialog?.(null);
   }, [respondToExtensionUi, onRespondSideDialog]);
   const sessionBusy = agentRunning || bashRunning;
-  // #170: one clock for both waiting labels (transcript + history pill). Model
-  // output streaming ends the wait even though the phase stays waiting_model.
-  const waitElapsedMs = useWaitElapsed(agentRunning && agentPhase?.kind === "waiting_model" && !streamState.streamingMessage);
+  // #170/#186: one clock for both waiting labels (transcript + history pill),
+  // derived from the server waitStartedAt stamp. Model output streaming
+  // ends the wait even though the phase stays waiting_model.
+  const waitElapsedMs = useWaitElapsed(agentRunning && agentPhase?.kind === "waiting_model" && !streamState.streamingMessage, agentPhase?.kind === "waiting_model" ? agentPhase.waitStartedAt : undefined);
 
   const isEmptyNew = isNew && messages.length === 0 && !streamState.isStreaming && !sessionBusy;
   const messageCwd = session?.cwd ?? newSessionCwd ?? undefined;
