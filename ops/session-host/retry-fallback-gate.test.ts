@@ -1,12 +1,8 @@
 /**
- * Issue #163: a retriable provider error must be retried on the SAME model
- * before any fallback is considered.
- *
- * Session 01a23115-014e observed `openai-codex/gpt-6.2-sol` answering a single
- * `server_is_overloaded` failure (`errorId` 135168 = `Flag.Class | Flag.Transient`)
- * by hopping to `anthropic/claude-sonnet-5-5`. `fallbackRevertPolicy:
- * cooldown-expiry` then restored Sol, which failed again on the preserved image
- * turn → another hop, 14 Sonnet turns and 474,883 cache-write tokens.
+ * Guards for the SDK `TurnRecovery` retry/fallback policy omp-web relies on:
+ * which failures walk the fallback chain, and how the recorded provider
+ * errors classify. The same-model-first gate from issue #163 was removed
+ * with the image-input recovery cluster; these cases pin upstream behaviour.
  *
  * These tests drive the real SDK (`TurnRecovery`) over a stub host so the
  * assertions are about the retry policy itself, not about a copy of it.
@@ -186,10 +182,6 @@ async function createHarness(
 		runAutoCompaction: async () => ({ continuationScheduled: false }),
 		shakeForRequestBodyReadTimeout: async () => false,
 		withBashBranchTransition: <T>(operation: () => T) => operation(),
-		localProtocolOptions: () => ({
-			getArtifactsDir: () => sessionManager.getArtifactsDir(),
-			getSessionId: () => sessionManager.getSessionId(),
-		}),
 	} satisfies TurnRecoveryHost;
 
 	if (options.credentialFor) {
@@ -210,7 +202,7 @@ function autoRetryStarts(events: readonly AgentSessionEvent[]): AutoRetryStart[]
 	return events.filter((event): event is AutoRetryStart => event.type === "auto_retry_start");
 }
 
-describe("retry fallback gate (issue #163)", () => {
+describe("retry fallback behaviour", () => {
 	let harness: Harness | undefined;
 	beforeEach(() => {
 		harness = undefined;
@@ -225,28 +217,9 @@ describe("retry fallback gate (issue #163)", () => {
 		expect(id).toBe(OVERLOAD_ID);
 		expect(AIError.retriable(id)).toBe(true);
 		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
-		// `Flag.UsageLimit` (0x80000) is disjoint from `Flag.Transient` (0x20000):
-		// the gate can reject the overload without touching quota fallback.
+		// `Flag.UsageLimit` (0x80000) is disjoint from `Flag.Transient` (0x20000).
 		expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(false);
 		expect((OVERLOAD_ID & AIError.Flag.UsageLimit) !== 0).toBe(false);
-	});
-
-	test("a transient overload retries the same model and never applies a fallback", async () => {
-		harness = await createHarness({ "retry.maxRetries": 3 });
-		const message = fakeMessage(OVERLOAD_ID, CODEX_OVERLOAD);
-
-		const retried = await harness.recovery.handleRetryableError(message);
-
-		expect(retried).toBe(true);
-		expect(fallbackApplied(harness.events)).toHaveLength(0);
-		expect(harness.model()?.provider).toBe("openai-codex");
-		expect(harness.model()?.id).toBe("gpt-6.2-sol");
-		// Same-model backoff is a real retry: it announces the attempt and
-		// schedules the continuation.
-		const starts = autoRetryStarts(harness.events);
-		expect(starts).toHaveLength(1);
-		expect(starts[0]?.attempt).toBe(1);
-		expect(harness.recovery.attempt).toBe(1);
 	});
 
 	test("once retry.maxRetries is exhausted the chain is still consulted", async () => {
@@ -278,9 +251,8 @@ describe("retry fallback gate (issue #163)", () => {
 
 	test("a usage-limit error still falls back without a same-model retry", async () => {
 		// Quota exhaustion is persistent: retrying the same account only burns
-		// budget, so the existing policy walks the chain immediately and the
-		// transient gate must leave that path alone. `Flag.UsageLimit` never sets
-		// `Flag.Transient`, so the predicate stays false. The single credential's
+		// budget, so the existing policy walks the chain immediately.
+		// `Flag.UsageLimit` never sets `Flag.Transient`. The single credential's
 		// provider-scoped cap leaves no sibling to rotate to, which is what sends
 		// the turn down the chain.
 		harness = await createHarness(

@@ -56,7 +56,6 @@
   },
   "patchedDependencies": {
     "@oh-my-pi/pi-catalog@19.4.11": "patches/@oh-my-pi%2Fpi-catalog@19.4.11.patch",
-    "@oh-my-pi/pi-coding-agent@19.4.11": "patches/@oh-my-pi%2Fpi-coding-agent@19.4.11.patch",
   },
   "packages": {
     "@alloc/quick-lru": ["@alloc/quick-lru@5.2.0", "", {}, "sha512-UrcABB+4bUrFABwbluTIBErXwvbsU/V7TZWfmbgJfbkwiBuziS9gxdODUyuiecfdGQ85jglMW6juS3+z5TsKLw=="],
