@@ -35,7 +35,7 @@ function user(id, parentId, sec) {
   return { type: "message", id, parentId, timestamp: TS(sec), message: { role: "user", content: "ask", timestamp: BASE + sec * 1000 } };
 }
 
-function assistant(id, parentId, sec, duration, ttft) {
+function assistant(id, parentId, sec, duration, ttft, outputTokens) {
   return {
     type: "message",
     id,
@@ -50,18 +50,19 @@ function assistant(id, parentId, sec, duration, ttft) {
       stopReason: "stop",
       duration,
       ttft,
+      ...(outputTokens === undefined ? {} : { usage: { input: 10, output: outputTokens, cacheRead: 0, cacheWrite: 0, totalTokens: 10 + outputTokens } }),
     },
   };
 }
 
 const journal1 = writeJournal("s1", [
   user("u1", null, 1),
-  assistant("a1", "u1", 10, 1000, 100),
-  assistant("a2", "a1", 20, 3000, 300),
+  assistant("a1", "u1", 10, 1000, 100, 90),
+  assistant("a2", "a1", 20, 3000, 300, 540),
 ]);
 const journal2 = writeJournal("s2", [
   user("u1", null, 1),
-  assistant("b1", "u1", 10, 2000, 200),
+  assistant("b1", "u1", 10, 2000, 200, 360),
 ]);
 
 function sessionInfo(id, path) {
@@ -126,12 +127,20 @@ test("session scope returns per-turn detail plus summary and by-model aggregates
   assert.equal(body.turns.length, 2);
   assert.equal(body.turns[0].durationMs, 1000);
   assert.equal(body.turns[1].ttftMs, 300);
+  assert.equal(body.turns[0].outputTokens, 90);
+  assert.equal(body.turns[0].tokensPerSecond, 100);
+  assert.equal(body.turns[1].tokensPerSecond, 200);
   assert.equal(body.summary.turnCount, 2);
   assert.equal(body.summary.avgDurationMs, 2000);
   assert.equal(body.summary.maxDurationMs, 3000);
+  assert.equal(body.summary.tpsCount, 2);
+  assert.equal(body.summary.tpsAvg, 150);
+  assert.equal(body.summary.tpsMax, 200);
   assert.equal(body.byModel[0].key, "prov-a/model-a");
+  assert.equal(body.byModel[0].tpsAvg, 150);
   assert.equal(body.sessions.length, 1);
   assert.equal(body.sessions[0].sessionId, "sess-latency-1");
+  assert.equal(body.sessions[0].summary.tpsAvg, 150);
 });
 
 test("an unknown session id is a 404", async () => {
@@ -150,7 +159,12 @@ test("cwd scope aggregates the whole project without per-turn detail", async () 
   // (1000 + 3000 + 2000) / 3, weighted by sample count.
   assert.equal(body.summary.avgDurationMs, 2000);
   assert.equal(body.summary.maxDurationMs, 3000);
+  assert.equal(body.summary.tpsCount, 3);
+  assert.equal(body.summary.tpsAvg, 166.7);
+  assert.equal(body.summary.tpsMax, 200);
   assert.equal(body.byModel[0].turnCount, 3);
+  assert.equal(body.byModel[0].tpsAvg, 166.7);
+  assert.deepEqual(body.sessions.map((s) => s.summary.tpsAvg).sort((a, b) => a - b), [150, 200]);
 });
 
 test("projectRoot scope matches the cwd scope", async () => {

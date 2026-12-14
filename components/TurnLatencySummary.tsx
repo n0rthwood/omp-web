@@ -30,6 +30,12 @@ export function formatLatencyDuration(ms: number | null | undefined): string {
   return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
 }
 
+/** Compact tok/s: one decimal (`40.0`); missing values render `—`. */
+export function formatTokensPerSecond(tps: number | null | undefined): string {
+  if (tps === null || tps === undefined || !Number.isFinite(tps) || !(tps >= 0)) return "—";
+  return tps.toFixed(1);
+}
+
 function turnTime(completedAt: string | null): string {
   if (!completedAt) return "—";
   const time = new Date(completedAt);
@@ -67,6 +73,7 @@ export function TurnLatencyPopover({ latency }: { latency: SessionLatencyRespons
         {t("providerStatus.latencyAvgTtft", { value: formatLatencyDuration(summary.avgTtftMs) })}
         {" · "}
         {t("providerStatus.latencyMaxTtft", { value: formatLatencyDuration(summary.maxTtftMs) })}
+        {summary.tpsAvg !== null ? <>{" · "}{t("providerStatus.latencyAvgTps", { value: formatTokensPerSecond(summary.tpsAvg) })}{" · "}{t("providerStatus.latencyMaxTps", { value: formatTokensPerSecond(summary.tpsMax) })}</> : ""}
       </div>
       {summary.totalRetries > 0 && (
         <div style={{ color: "var(--text-muted)" }}>
@@ -100,6 +107,7 @@ export function TurnLatencyPopover({ latency }: { latency: SessionLatencyRespons
                 turns: entry.turnCount,
                 avg: formatLatencyDuration(entry.avgDurationMs),
                 ttft: formatLatencyDuration(entry.avgTtftMs),
+                tps: formatTokensPerSecond(entry.tpsAvg),
               })}
               {entry.totalRetries > 0 ? ` · ↻ ${entry.totalRetries}` : ""}
             </div>
@@ -119,6 +127,7 @@ export function TurnLatencyPopover({ latency }: { latency: SessionLatencyRespons
                 session: session.sessionId.slice(0, 8),
                 turns: session.summary.turnCount,
                 avg: formatLatencyDuration(session.summary.avgDurationMs),
+                tps: formatTokensPerSecond(session.summary.tpsAvg),
               })}
             </div>
           ))}
@@ -141,6 +150,7 @@ export function TurnLatencyPopover({ latency }: { latency: SessionLatencyRespons
                 time: turnTime(turn.completedAt),
                 duration: formatLatencyDuration(turn.durationMs),
                 ttft: formatLatencyDuration(turn.ttftMs),
+                tps: formatTokensPerSecond(turn.tokensPerSecond),
                 model: turn.model ?? "unknown",
                 stopReason: turn.stopReason ?? "—",
               })}
@@ -203,6 +213,8 @@ export function TurnLatencySummary({ latency }: { latency: SessionLatencyRespons
     avg: formatLatencyDuration(latency.summary.avgDurationMs),
   })}${latency.summary.avgTtftMs !== null
     ? t("providerStatus.latencyTtftSuffix", { value: formatLatencyDuration(latency.summary.avgTtftMs) })
+    : ""}${latency.summary.tpsAvg !== null
+    ? t("providerStatus.latencyTpsSuffix", { value: formatTokensPerSecond(latency.summary.tpsAvg) })
     : ""}`;
 
   return (

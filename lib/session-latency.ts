@@ -29,6 +29,8 @@ export interface LatencySourceMessage {
   duration?: unknown;
   ttft?: unknown;
   completedAt?: unknown;
+  /** Assistant `usage` object (`Usage` in pi-catalog); output tokens are `usage.output`. */
+  usage?: unknown;
   providerRetries?: unknown;
   retryRecovery?: unknown;
 }
@@ -58,6 +60,15 @@ export interface TurnLatency {
   completedAt: string | null;
   durationMs: number | null;
   ttftMs: number | null;
+  /** Output tokens from `message.usage.output`, or null when absent/invalid. */
+  outputTokens: number | null;
+  /**
+   * Generation throughput: `outputTokens / generationSeconds`, where the
+   * generation window is `(duration − ttft)` when that exceeds 0.5s, else
+   * the full duration when that exceeds 0.5s. Null when either input is
+   * missing — never fabricated. Rounded to one decimal.
+   */
+  tokensPerSecond: number | null;
   durationSource: DurationSource;
   provider: string | null;
   model: string | null;
@@ -76,15 +87,21 @@ export interface TurnLatency {
 
 export interface LatencySummary {
   turnCount: number;
-  /** Turns with a known duration / TTFT (averages and maxima use only these). */
+  /** Turns with a known duration / TTFT / tok/s (averages and maxima use only these). */
   durationCount: number;
   ttftCount: number;
+  tpsCount: number;
   durationSumMs: number;
   ttftSumMs: number;
+  /** Sum of per-turn tok/s samples; kept so combined averages re-weight by count. */
+  tpsSum: number;
   avgDurationMs: number | null;
   maxDurationMs: number | null;
   avgTtftMs: number | null;
   maxTtftMs: number | null;
+  /** Plain arithmetic mean of per-turn tok/s over known samples (not token-weighted). */
+  tpsAvg: number | null;
+  tpsMax: number | null;
   totalRetries: number;
   providerRetryCount: number;
   retryRecoveryCount: number;
@@ -158,6 +175,13 @@ function modelChangeSelector(entry: LatencySourceEntry): { provider: string; mod
   const modelId = nonEmptyString(entry.modelId);
   return provider && modelId ? { provider, model: modelId } : undefined;
 }
+/** Output tokens (`usage.output`) when present and valid, else null. */
+function outputTokensOf(message: LatencySourceMessage): number | null {
+  const usage = message.usage;
+  if (!usage || typeof usage !== "object" || Array.isArray(usage) || !("output" in usage)) return null;
+  const output = finiteNonNegative(usage.output);
+  return output === undefined ? null : Math.round(output);
+}
 
 /**
  * Derive one TurnLatency per assistant message, in journal (branch-path)
@@ -214,6 +238,16 @@ export function deriveTurnLatencies(entries: readonly LatencySourceEntry[]): Tur
         startedAtMs = completedAtMs - durationMs;
       }
 
+      const ttftMs = reportedTtft !== undefined ? Math.round(reportedTtft) : null;
+      const outputTokens = outputTokensOf(message);
+      let tokensPerSecond: number | null = null;
+      if (outputTokens !== null && durationMs !== null) {
+        const generationMs = ttftMs !== null && durationMs - ttftMs > 500 ? durationMs - ttftMs : durationMs;
+        if (generationMs > 500) {
+          tokensPerSecond = Math.round((outputTokens / (generationMs / 1000)) * 10) / 10;
+        }
+      }
+
       // The message's own provider/model always win (a mid-session model
       // change attributes each turn to the model that actually ran it); the
       // tracked model_change selector only fills records that lack them.
@@ -231,7 +265,9 @@ export function deriveTurnLatencies(entries: readonly LatencySourceEntry[]): Tur
         completedAtMs,
         completedAt: completedAtMs !== null ? new Date(completedAtMs).toISOString() : null,
         durationMs,
-        ttftMs: reportedTtft !== undefined ? Math.round(reportedTtft) : null,
+        ttftMs,
+        outputTokens,
+        tokensPerSecond,
         durationSource,
         provider,
         model,
@@ -255,12 +291,16 @@ function emptySummary(): SummaryAccumulator {
     turnCount: 0,
     durationCount: 0,
     ttftCount: 0,
+    tpsCount: 0,
     durationSumMs: 0,
     ttftSumMs: 0,
+    tpsSum: 0,
     avgDurationMs: null,
     maxDurationMs: null,
     avgTtftMs: null,
     maxTtftMs: null,
+    tpsAvg: null,
+    tpsMax: null,
     totalRetries: 0,
     providerRetryCount: 0,
     retryRecoveryCount: 0,
@@ -287,6 +327,11 @@ function addTurn(acc: SummaryAccumulator, turn: TurnLatency): void {
   } else {
     acc.missingTtftCount += 1;
   }
+  if (turn.tokensPerSecond !== null) {
+    acc.tpsCount += 1;
+    acc.tpsSum += turn.tokensPerSecond;
+    acc.tpsMax = acc.tpsMax === null ? turn.tokensPerSecond : Math.max(acc.tpsMax, turn.tokensPerSecond);
+  }
   acc.totalRetries += turn.retries;
   acc.providerRetryCount += turn.providerRetries;
   if (turn.retryRecovery) acc.retryRecoveryCount += 1;
@@ -298,6 +343,9 @@ function addTurn(acc: SummaryAccumulator, turn: TurnLatency): void {
 function finalize(acc: SummaryAccumulator): LatencySummary {
   acc.avgDurationMs = acc.durationCount > 0 ? Math.round(acc.durationSumMs / acc.durationCount) : null;
   acc.avgTtftMs = acc.ttftCount > 0 ? Math.round(acc.ttftSumMs / acc.ttftCount) : null;
+  // Plain mean of per-turn rates over known samples (documented choice,
+  // not token-weighted); tpsSum keeps combined summaries count-weighted.
+  acc.tpsAvg = acc.tpsCount > 0 ? Math.round((acc.tpsSum / acc.tpsCount) * 10) / 10 : null;
   return acc;
 }
 
@@ -319,13 +367,18 @@ export function combineLatencySummaries(summaries: readonly LatencySummary[]): L
     acc.turnCount += summary.turnCount;
     acc.durationCount += summary.durationCount;
     acc.ttftCount += summary.ttftCount;
+    acc.tpsCount += summary.tpsCount;
     acc.durationSumMs += summary.durationSumMs;
     acc.ttftSumMs += summary.ttftSumMs;
+    acc.tpsSum += summary.tpsSum;
     if (summary.maxDurationMs !== null) {
       acc.maxDurationMs = acc.maxDurationMs === null ? summary.maxDurationMs : Math.max(acc.maxDurationMs, summary.maxDurationMs);
     }
     if (summary.maxTtftMs !== null) {
       acc.maxTtftMs = acc.maxTtftMs === null ? summary.maxTtftMs : Math.max(acc.maxTtftMs, summary.maxTtftMs);
+    }
+    if (summary.tpsMax !== null) {
+      acc.tpsMax = acc.tpsMax === null ? summary.tpsMax : Math.max(acc.tpsMax, summary.tpsMax);
     }
     acc.totalRetries += summary.totalRetries;
     acc.providerRetryCount += summary.providerRetryCount;

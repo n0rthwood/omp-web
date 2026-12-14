@@ -1622,6 +1622,7 @@ function latencySourceFromMeta(meta: JournalRecordMeta): LatencySourceEntry {
     ...(meta.type === "model_change" && meta.modelSelector ? { model: meta.modelSelector } : {}),
     ...(meta.role || meta.provider || meta.model || meta.stopReason
       || meta.durationMs !== undefined || meta.ttftMs !== undefined
+      || meta.usage !== undefined
       || meta.providerRetryCount !== undefined || meta.retryRecovery
       ? {
           message: {
@@ -1633,6 +1634,7 @@ function latencySourceFromMeta(meta: JournalRecordMeta): LatencySourceEntry {
             completedAt: meta.completedAtMs,
             duration: meta.durationMs,
             ttft: meta.ttftMs,
+            usage: meta.usage,
             providerRetries: meta.providerRetryCount ? Array.from({ length: meta.providerRetryCount }) : undefined,
             retryRecovery: meta.retryRecovery ? {} : undefined,
           },
