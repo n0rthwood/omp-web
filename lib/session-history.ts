@@ -45,6 +45,11 @@ import type {
   SessionHeader,
   SessionTreeNode,
 } from "./types";
+import {
+  SYSTEM_PROMPT_ENTRY_ID,
+  systemPromptPreviewText,
+  type TranscriptSystemPrompt,
+} from "./system-prompt-transcript";
 
 /** Durable journal position captured atomically with the host's ring seq. */
 export interface JournalAnchor {
@@ -102,6 +107,10 @@ export interface ReadSessionHistoryOptions {
   anchor?: JournalAnchor;
   deferThinking?: boolean;
   deferToolResultImages?: boolean;
+  /** Complete rendered system prompt (#185 follow-up, resolved by the route
+   *  from live inspection / sidecar). Attached to the default tail window's
+   *  context only — explicit around/before/after stay body-bounded. */
+  systemPrompt?: TranscriptSystemPrompt;
 }
 
 export interface SessionHistoryResult {
@@ -1337,6 +1346,33 @@ function spliceOutlineTitleEntries(entries: SessionOutlineEntry[], display: Jour
 }
 
 /**
+ * #185 follow-up: prepend the synthetic complete-system-prompt outline row.
+ * Only when a capture exists (blocks > 0): the row matches the transcript's
+ * synthesized top block, and every journal ordinal shifts by one. Applied
+ * AFTER title splicing (which keys off unshifted ordinals/positions).
+ */
+function prependSystemPromptOutlineEntry(
+  entries: SessionOutlineEntry[],
+  prompt: TranscriptSystemPrompt | undefined,
+): SessionOutlineEntry[] {
+  if (!prompt || prompt.blocks.length === 0) return entries;
+  const shifted = entries.map((entry) => ({ ...entry, ordinal: entry.ordinal + 1 }));
+  return [{
+    entryId: SYSTEM_PROMPT_ENTRY_ID,
+    role: "system",
+    preview: systemPromptPreviewText(prompt),
+    timestamp: prompt.capturedAt ?? entries[0]?.timestamp ?? new Date(0).toISOString(),
+    ordinal: 0,
+    systemPrompt: {
+      blocks: prompt.blocks.length,
+      source: prompt.source,
+      ...(prompt.capturedAt ? { capturedAt: prompt.capturedAt } : {}),
+      ...(prompt.truncated ? { truncated: true as const } : {}),
+    },
+  }, ...shifted];
+}
+
+/**
  * Inclusive around window over rendered positions (#104): centered on the
  * target, clamped at the transcript edges, at most `limit` positions. The
  * caller guarantees the target position exists.
@@ -1786,11 +1822,13 @@ export async function readSessionHistory(
       throw new HistoryTargetUnavailableError("not_found");
     }
 
+    const isDefaultWindow = options.around === undefined && options.after === undefined && options.before === undefined;
     const context: SessionContext = {
       messages,
       entryIds,
       thinkingLevel: settings.thinkingLevel,
       model: settings.model,
+      ...(isDefaultWindow && options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
     };
     const page: HistoryPage = {
       anchor,
@@ -1824,6 +1862,10 @@ export interface ReadSessionOutlineOptions {
   leafId?: string | null;
   /** Bound the outline to this durable position; stale anchors throw. */
   anchor?: JournalAnchor;
+  /** Complete rendered system prompt (#185 follow-up): when blocks exist, a
+   *  synthetic first outline row (SYSTEM_PROMPT_ENTRY_ID) is prepended and
+   *  every journal ordinal shifts by one to match the transcript top block. */
+  systemPrompt?: TranscriptSystemPrompt;
 }
 
 /**
@@ -1903,7 +1945,7 @@ export async function readSessionOutline(
         const entry = outlineEntryFromMeta(display[positions[ordinal]], ordinal, receipts);
         if (entry) entries.push(entry);
       }
-      return { anchor, leafId, entries: reconcileOutlineJobs(spliceOutlineTitleEntries(entries, display, positions), display) };
+      return { anchor, leafId, entries: prependSystemPromptOutlineEntry(reconcileOutlineJobs(spliceOutlineTitleEntries(entries, display, positions), display), options.systemPrompt) };
     }
 
     const replayedLeaf = resolveLeafFromMeta(visible, visibleById);
@@ -1920,7 +1962,7 @@ export async function readSessionOutline(
       const entry = outlineEntryFromMeta(display[positions[ordinal]], ordinal, receipts);
       if (entry) entries.push(entry);
     }
-    return { anchor, leafId, entries: reconcileOutlineJobs(spliceOutlineTitleEntries(entries, display, positions), display) };
+    return { anchor, leafId, entries: prependSystemPromptOutlineEntry(reconcileOutlineJobs(spliceOutlineTitleEntries(entries, display, positions), display), options.systemPrompt) };
   } finally {
     closeSync(fd);
   }
@@ -2041,7 +2083,11 @@ async function legacyRead(
       }
     }
   }
-  const full = buildSessionContext(entries, resolvedLeaf, deferOptions);
+  const isDefaultLegacyWindow = options.around === undefined && options.after === undefined && options.before === undefined;
+  const full = buildSessionContext(entries, resolvedLeaf, {
+    ...deferOptions,
+    ...(isDefaultLegacyWindow && options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+  });
   // around windows skip usage: it tokenizes the assistant anchor + tail, and
   // around responses stay bounded to the selected slice (legacy bodies are
   // already migrated in full by legacyView, the compatibility path).
@@ -2093,6 +2139,7 @@ async function legacyRead(
       entryIds: windowEntries.map((item) => item.id),
       thinkingLevel: full.thinkingLevel,
       model: full.model,
+      ...(full.systemPrompt ? { systemPrompt: full.systemPrompt } : {}),
     },
     page: {
       anchor,

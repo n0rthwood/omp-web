@@ -13,6 +13,7 @@ import {
 import { attachLiveHostIfExists, getRpcSession } from "@/lib/rpc-manager";
 import { requireVisibleSession } from "@/lib/web-session-guard";
 import { isApiRequestAllowed } from "@/lib/request-security";
+import { resolveTranscriptSystemPrompt } from "@/lib/prompt-blocks";
 
 export async function GET(
   req: Request,
@@ -63,6 +64,16 @@ export async function GET(
     if (outlineMode && url.searchParams.has("limit")) {
       return NextResponse.json({ error: "outline does not accept limit" }, { status: 400 });
     }
+    // #185 follow-up: complete rendered system prompt for the transcript top
+    // + outline first row. Resolved only for default/outline loads (explicit
+    // windows stay body-bounded); live inspection refreshes the sidecar.
+    const wantsSystemPrompt = outlineMode || (around === undefined && before === undefined && after === undefined);
+    const systemPrompt = wantsSystemPrompt
+      ? await resolveTranscriptSystemPrompt(filePath, liveRpc ? async () => {
+          const live = await liveRpc.send({ type: "get_prompt_inspection" }) as { systemPromptBlocks?: string[] };
+          return Array.isArray(live?.systemPromptBlocks) ? live.systemPromptBlocks : undefined;
+        } : undefined)
+      : undefined;
     if (windowModes.some(Boolean)) {
       const limitParam = tailParam ?? url.searchParams.get("limit");
       if (limitParam !== null && (!Number.isInteger(Number(limitParam)) || Number(limitParam) < 1)) {
@@ -94,6 +105,7 @@ export async function GET(
         const outline = await readSessionOutline(filePath, {
           ...(leafIdParam !== null ? { leafId: leafIdParam } : {}),
           ...(anchor ? { anchor } : {}),
+          ...(systemPrompt ? { systemPrompt } : {}),
         });
         return NextResponse.json({ outline });
       }
@@ -126,6 +138,7 @@ export async function GET(
         ...(anchor ? { anchor } : {}),
         deferThinking,
         deferToolResultImages,
+        ...(systemPrompt ? { systemPrompt } : {}),
       });
       return NextResponse.json({
         context: history.context,
@@ -143,6 +156,7 @@ export async function GET(
     const context = buildSessionContext(entries, leafId, {
       deferThinking,
       deferToolResultImages,
+      ...(systemPrompt ? { systemPrompt } : {}),
     });
     const contextUsage = await getHistoricalContextUsage(entries, leafId);
 

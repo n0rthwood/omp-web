@@ -95,3 +95,32 @@ test("irc:incoming without an envelope keeps the source label and plain body", (
   assert.doesNotMatch(html, /from scout/);
   assert.match(html, /plain body without envelope/);
 });
+test("#185 synthetic system-prompt message renders labeled complete blocks, first open", () => {
+  const html = renderCustom({
+    customType: "omp-web-system-prompt",
+    display: true,
+    text: "BASE TEMPLATE preview",
+    details: { blocks: ["BASE TEMPLATE full text here", "second block text"], source: "persisted", capturedAt: "2026-12-14T01:02:03.000Z" },
+  });
+  assert.match(html, /System prompt \(complete\)/);
+  assert.match(html, /2 blocks/);
+  assert.ok(html.includes("BASE TEMPLATE full text here"));
+  assert.ok(html.includes("second block text"));
+  assert.match(html, /<details><summary[^>]*>Show complete system prompt \(2 blocks\)<\/summary>/);
+  // First block open, second collapsed; summaries carry char counts.
+  assert.match(html, /<details[^>]*\bopen\b[^>]*>/);
+  assert.match(html, /Block 1 · 28 chars/);
+  assert.match(html, /Block 2 · 17 chars/);
+});
+
+test("#185 system-prompt hint variant renders not-captured guidance, no blocks", () => {
+  const html = renderCustom({
+    customType: "omp-web-system-prompt",
+    display: true,
+    text: "",
+    details: { blocks: [], source: "journal" },
+  });
+  assert.match(html, />System prompt</);
+  assert.match(html, /was not captured/);
+  assert.doesNotMatch(html, /Show complete system prompt/);
+});

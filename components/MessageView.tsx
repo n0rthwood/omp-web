@@ -19,6 +19,7 @@ import { apiPath } from "@/lib/api-path";
 import { localizedToolName } from "@/lib/tool-name-i18n";
 import { parseIrcEnvelope } from "@/lib/irc-message";
 import { classifyCustomType } from "@/lib/injection-sources";
+import { SYSTEM_PROMPT_MESSAGE_TYPE, buildSystemPromptMessage, parseSystemPromptDetails, type TranscriptSystemPrompt } from "@/lib/system-prompt-transcript";
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
 import type { WrittenFile } from "@/lib/turn-written-files";
 import type {
@@ -255,6 +256,10 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     }
     if ((message as CustomMessage).customType === "model_change") {
       return <ModelChangeMessageView message={message as CustomMessage} />;
+    }
+    if ((message as CustomMessage).customType === SYSTEM_PROMPT_MESSAGE_TYPE) {
+      const prompt = parseSystemPromptDetails((message as CustomMessage).details);
+      if (prompt) return <SystemPromptMessageView prompt={prompt} />;
     }
     return <CustomMessageView message={message as CustomMessage} cwd={cwd} onOpenFile={onOpenFile} />;
   }
@@ -2070,6 +2075,67 @@ function CompactionFileList({ title, files }: { title: string; files: string[] }
           <li key={file}>{file}</li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+
+/** #185 follow-up: complete rendered system prompt at the transcript top.
+ *  Collapsed by default, but the header always carries the block count and
+ *  capture source/time so collapsed never reads as "missing" (the #185
+ *  inspector lesson). The first (base-template) block starts open. */
+export function SystemPromptMessageView({ prompt }: { prompt: TranscriptSystemPrompt }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const hasBlocks = prompt.blocks.length > 0;
+  const captured = prompt.capturedAt ? formatTime(Date.parse(prompt.capturedAt)) : "";
+  const sourceLabel = t(prompt.source === "live" ? "systemPrompt.sourceLive" : prompt.source === "persisted" ? "systemPrompt.sourcePersisted" : "systemPrompt.sourceJournal");
+  const copyAll = () => {
+    copyText(prompt.blocks.join("\n\n")).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ border: "1px solid color-mix(in srgb, #0d9488 35%, var(--border))", borderRadius: 8, overflow: "hidden", background: "var(--bg)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 10px", borderBottom: "1px solid var(--border)", background: "var(--bg-panel)", color: "var(--text-muted)", fontSize: 12 }}>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="#0d9488" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
+            <path d="M5.1 1.2h1.8l.3 1.4a3.5 3.5 0 0 1 1.2.7l1.4-.5.9 1.6-1.1 1a3.5 3.5 0 0 1 0 1.4l1.1 1-.9 1.6-1.4-.5a3.5 3.5 0 0 1-1.2.7l-.3 1.4H5.1l-.3-1.4a3.5 3.5 0 0 1-1.2-.7l-1.4.5-.9-1.6 1.1-1a3.5 3.5 0 0 1 0-1.4l-1.1-1 .9-1.6 1.4.5a3.5 3.5 0 0 1 1.2-.7l.3-1.4Z" />
+            <circle cx="6" cy="6" r="1.6" />
+          </svg>
+          <span style={{ color: "#0d9488", fontFamily: "var(--font-mono)", fontSize: 11, fontWeight: 650 }}>
+            {hasBlocks ? t("systemPrompt.title") : t("systemPrompt.notCapturedTitle")}
+          </span>
+          {hasBlocks && <span style={{ color: "var(--text-dim)", fontSize: 11 }}>{t("systemPrompt.meta", { count: prompt.blocks.length, source: sourceLabel })}{captured ? ` · ${captured}` : ""}{prompt.truncated ? ` · ${t("systemPrompt.truncated")}` : ""}</span>}
+        </div>
+        {hasBlocks ? (
+          <details>
+            <summary style={{ padding: "8px 10px", cursor: "pointer", color: "var(--text-muted)", fontSize: 12 }}>
+              {t("systemPrompt.showComplete", { count: prompt.blocks.length })}
+            </summary>
+            <div style={{ padding: "0 10px 10px" }}>
+              {prompt.blocks.map((block, index) => (
+                <details key={index} open={index === 0} style={{ marginBottom: 8, border: "1px solid var(--border)", borderRadius: 6, overflow: "hidden" }}>
+                  <summary style={{ padding: "6px 9px", cursor: "pointer", background: "var(--bg-subtle)", color: "var(--text-muted)", fontSize: 12, fontFamily: "var(--font-mono)" }}>
+                    {t("systemPrompt.block", { index: index + 1 })} · {block.length} {t("systemPrompt.chars")}
+                  </summary>
+                  <pre style={{ margin: 0, padding: "9px 10px", background: "var(--bg)", color: "var(--text)", fontSize: 12, lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 520, overflow: "auto", fontFamily: "var(--font-mono)" }}>{block}</pre>
+                </details>
+              ))}
+            </div>
+          </details>
+        ) : (
+          <div style={{ padding: "8px 10px", color: "var(--text-dim)", fontSize: 12 }}>{t("systemPrompt.notCapturedHint")}</div>
+        )}
+        {hasBlocks && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 9px", borderTop: "1px solid var(--border)", background: "var(--bg-subtle)" }}>
+            <button onClick={copyAll} style={{ padding: "3px 7px", border: "none", background: "none", color: copied ? "var(--accent)" : "var(--text-dim)", cursor: "pointer", fontSize: 11 }}>
+              {copied ? t("i18n.copied") : t("i18n.copy")}
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

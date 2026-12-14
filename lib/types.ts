@@ -1,6 +1,7 @@
 import type { ContextUsage } from "./omp-types";
 import type { WebPlanModeInfo } from "./plan-mode-web";
 import type { HistoryPage } from "./session-history";
+import type { TranscriptSystemPrompt } from "./system-prompt-transcript";
 
 // Types mirrored from pi-mono coding-agent session-manager
 
@@ -485,6 +486,12 @@ export interface SessionContext {
   entryIds: string[]; // parallel to messages — the session entry id for each message
   thinkingLevel: string;
   model: { provider: string; modelId: string } | null;
+  /** Complete rendered system prompt (#185 follow-up): rendered as its own
+   *  first transcript block, deliberately OUTSIDE messages/entryIds so the
+   *  journal parallel-array invariant (fork/paging) is untouched. Present
+   *  only on default/legacy loads; absent on explicit windows. Empty blocks
+   *  = not captured (journal fallback). */
+  systemPrompt?: TranscriptSystemPrompt;
 }
 
 /**

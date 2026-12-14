@@ -23,6 +23,7 @@ import { stripIrcEnvelope } from "@/lib/irc-message";
  *  payload); its preview is then the bare id list, which is still localized,
  *  so a subagent row never shows the raw `task` / `todo, task`. */
 export function outlinePreviewText(entry: SessionOutlineEntry, t: (key: string, params?: Record<string, string | number>) => string): string {
+  if (entry.systemPrompt) return t("outline.systemPromptPreview", { count: entry.systemPrompt.blocks });
   if (entry.toolNames && entry.toolNames.length > 0) return localizedToolPreview(entry.preview, t);
   const text = stripIrcEnvelope(entry.preview);
   return isLocalizedToolPreview(text) ? localizedToolPreview(text, t) : text;

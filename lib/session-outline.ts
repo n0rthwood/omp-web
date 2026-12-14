@@ -50,6 +50,11 @@ export interface SessionOutlineEntry {
    * (falling back to the nearest preceding one when the rename is the last
    * record); absent when the transcript has no rendered entry at all. */
   anchorEntryId?: string;
+  /** #185 follow-up: synthetic first row for the complete rendered system
+   *  prompt (not a journal entry). entryId is SYSTEM_PROMPT_ENTRY_ID; the
+   *  client jumps to the synthesized transcript block, never an around fetch.
+   *  Present only when a capture exists (blocks > 0). */
+  systemPrompt?: { blocks: number; source: "live" | "persisted" | "journal"; capturedAt?: string; truncated?: true };
 }
 
 export interface SessionOutline {

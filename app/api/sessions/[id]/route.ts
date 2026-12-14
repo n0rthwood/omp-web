@@ -23,6 +23,7 @@ import { requireVisibleSession } from "@/lib/web-session-guard";
 import { projectTreeForResponse } from "@/lib/project-tree";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
 import { readJournalMessageStatsCached } from "@/lib/journal-stats";
+import { resolveTranscriptSystemPrompt } from "@/lib/prompt-blocks";
 
 /** Pre-order depth-first walk of the spine tree (parents before children,
  *  siblings in array order — children are timestamp-sorted by the reader). */
@@ -118,12 +119,19 @@ export async function GET(
       if (!readPath && !transientLive) {
         return NextResponse.json({ error: "Session not found" }, { status: 404 });
       }
+      const tailSystemPrompt = readPath && !transientLive
+        ? await resolveTranscriptSystemPrompt(readPath, liveRpc ? async () => {
+            const live = await liveRpc.send({ type: "get_prompt_inspection" }) as { systemPromptBlocks?: string[] };
+            return Array.isArray(live?.systemPromptBlocks) ? live.systemPromptBlocks : undefined;
+          } : undefined)
+        : undefined;
       const history = readPath && !transientLive
         ? await readSessionHistory(readPath, {
           limit,
           ...(anchor ? { anchor } : {}),
           deferThinking,
           deferToolResultImages,
+          ...(tailSystemPrompt ? { systemPrompt: tailSystemPrompt } : {}),
         })
         : undefined;
       const page = history?.page ?? {
@@ -216,7 +224,11 @@ export async function GET(
       ? (await liveRpc.send({ type: "get_tree" })) as { tree: SdkSessionTreeNode[] }
       : undefined;
     const tree = projectTreeForResponse(liveTree ? liveTree.tree : sm!.getTree());
-    const context = buildSessionContext(entries, leafId, { deferThinking, deferToolResultImages });
+    const legacySystemPrompt = await resolveTranscriptSystemPrompt(legacyFilePath || null, liveRpc ? async () => {
+      const live = await liveRpc.send({ type: "get_prompt_inspection" }) as { systemPromptBlocks?: string[] };
+      return Array.isArray(live?.systemPromptBlocks) ? live.systemPromptBlocks : undefined;
+    } : undefined);
+    const context = buildSessionContext(entries, leafId, { deferThinking, deferToolResultImages, systemPrompt: legacySystemPrompt });
     const contextUsage = await getHistoricalContextUsage(entries, leafId);
     const totalActiveMs = computeSessionTotalActiveMs(entries);
     const header = sm ? sm.getHeader() : (legacyFilePath ? readSessionHeader(legacyFilePath) : null);

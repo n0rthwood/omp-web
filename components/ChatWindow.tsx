@@ -20,7 +20,8 @@ import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { getAssistantErrorMessage, getDisplayableAssistantBlocks } from "@/lib/message-display";
 import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-files";
 import { localizedToolName } from "@/lib/tool-name-i18n";
-import { MessageView } from "./MessageView";
+import { MessageView, SystemPromptMessageView } from "./MessageView";
+import { SYSTEM_PROMPT_ENTRY_ID } from "@/lib/system-prompt-transcript";
 import { InlineFormDialog } from "./InlineFormDialog";
 import { SessionOutline } from "./SessionOutline";
 import type { SidePanelDialogRequest, SidePanelDialogResponder } from "./AskDialogContent";
@@ -960,6 +961,13 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
           <div ref={scrollContentRef} style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
             <div style={{ width: "100%", minWidth: 0, maxWidth: 820, margin: "0 auto" }}>
               <ExtensionWidgets widgets={aboveEditorWidgets} />
+              {/* #185 follow-up: complete rendered system prompt at the very top,
+                  above the journal messages (eager-task fragment included). */}
+              {!historyBrowsing && data?.context?.systemPrompt && messages.length > 0 && (
+                <div data-entry-id={SYSTEM_PROMPT_ENTRY_ID} className={highlightedEntryId === SYSTEM_PROMPT_ENTRY_ID ? "entry-target-flash" : undefined} style={{ minWidth: 0 }}>
+                  <SystemPromptMessageView prompt={data.context.systemPrompt} />
+                </div>
+              )}
 
             {(() => {
               const renderMessage = (idx: number, options: { writtenFiles?: WrittenFile[] } = {}): ReactNode => {

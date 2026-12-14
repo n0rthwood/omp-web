@@ -46,6 +46,7 @@ import {
   type HistoryWindowSnapshot,
   type RefreshCoalescer,
 } from "@/lib/history-window";
+import { SYSTEM_PROMPT_ENTRY_ID, type TranscriptSystemPrompt } from "@/lib/system-prompt-transcript";
 
 export interface SessionData {
   sessionId: string;
@@ -60,6 +61,7 @@ export interface SessionData {
     entryIds: string[];
     thinkingLevel: string;
     model: { provider: string; modelId: string } | null;
+    systemPrompt?: TranscriptSystemPrompt;
   };
   /** Present on the bounded tail path (#99): position of the loaded window. */
   historyPage?: HistoryPage;
@@ -1450,6 +1452,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const sid = sessionIdRef.current;
     if (!sid) return false;
     pauseAutoFollow();
+    // #185 follow-up: the synthetic system-prompt row is not a journal entry —
+    // leave any historic overlay, show the live transcript top, and seek there
+    // (ChatWindow queries the sentinel anchor; never an around fetch).
+    if (entryId === SYSTEM_PROMPT_ENTRY_ID) {
+      historyNavGenRef.current += 1;
+      historyNavAbortRef.current?.abort();
+      historyNavAbortRef.current = null;
+      historyOverlayRef.current = null;
+      setHistoryOverlay(null);
+      setHistoryNavigationLoading(false);
+      setHistoryNavigationError(null);
+      setHistoryTargetEntryId(entryId);
+      return true;
+    }
     const shownIds = historyBrowsingRef.current
       ? (historyOverlayRef.current?.entryIds ?? [])
       : entryIdsRef.current;

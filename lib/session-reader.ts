@@ -16,6 +16,7 @@ import { normalizeToolCalls } from "./normalize";
 import { sessionPathKey } from "./session-path";
 import { readJournalMessageStatsCached } from "./journal-stats";
 import { resolveProject, type ProjectInfo } from "./worktree";
+import type { TranscriptSystemPrompt } from "./system-prompt-transcript";
 
 // 18.x replaced the standalone estimateTokens() helper with Tokenizer
 // instances; a shared one keeps the per-message memo cache warm across reads.
@@ -360,7 +361,7 @@ export function parseDefaultModel(models: Record<string, string>): { provider: s
 export function buildSessionContext(
   entries: SessionEntry[],
   leafId?: string | null,
-  options: { deferThinking?: boolean; deferToolResultImages?: boolean } = {},
+  options: { deferThinking?: boolean; deferToolResultImages?: boolean; systemPrompt?: TranscriptSystemPrompt } = {},
 ): SessionContext {
   const byId = new Map<string, SessionEntry>();
   for (const e of entries) byId.set(e.id, e);
@@ -390,6 +391,7 @@ export function buildSessionContext(
     entryIds,
     thinkingLevel: ompCtx.thinkingLevel ?? "off",
     model: parseDefaultModel(ompCtx.models),
+    ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
   };
 }
 

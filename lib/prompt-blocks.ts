@@ -13,6 +13,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { PromptBlocksSource } from "./prompt-types";
+import type { TranscriptSystemPrompt } from "./system-prompt-transcript";
 
 export const PROMPT_BLOCKS_SIDECAR_SUFFIX = ".prompt-blocks.json";
 /** Total retained block bytes; larger renders are truncated to fit. */
@@ -139,4 +140,30 @@ export function pickPromptBlocks(live: readonly string[] | null | undefined, per
   if (live && live.length > 0) return { blocks: [...live], source: "live", sidecar: null };
   if (persisted && persisted.blocks.length > 0) return { blocks: [...persisted.blocks], source: "persisted", sidecar: persisted };
   return { blocks: null, source: "journal", sidecar: persisted };
+}
+
+/**
+ * Transcript-top system prompt (#185 follow-up): live host blocks win, then
+ * the sidecar capture, else the honest journal fallback (empty blocks — the
+ * UI renders a "not captured" hint instead of mistaking the eager-task
+ * fragment for the whole prompt). `fetchLiveBlocks` is the route's
+ * `get_prompt_inspection` call; failures fall through to the sidecar.
+ */
+export async function resolveTranscriptSystemPrompt(
+  sessionFile: string | null | undefined,
+  fetchLiveBlocks?: () => Promise<readonly string[] | null | undefined>,
+): Promise<TranscriptSystemPrompt> {
+  let live: readonly string[] | null | undefined;
+  if (fetchLiveBlocks) {
+    try { live = await fetchLiveBlocks(); } catch { live = undefined; }
+  }
+  const persisted = sessionFile ? readPromptBlocksSidecar(sessionFile) : null;
+  const picked = pickPromptBlocks(live, persisted);
+  if (!picked.blocks) return { blocks: [], source: "journal" };
+  return {
+    blocks: picked.blocks,
+    source: picked.source,
+    ...(picked.sidecar?.capturedAt ? { capturedAt: picked.sidecar.capturedAt } : {}),
+    ...(picked.sidecar?.truncated ? { truncated: true as const } : {}),
+  };
 }
