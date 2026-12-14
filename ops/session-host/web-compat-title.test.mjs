@@ -22,6 +22,7 @@ function makeCompat(t) {
     valueCache: [],
     warnState: { invalid: new Map(), items: new Map() },
     rawValue: (setting) => setting.id === "plan.defaultOnStartup" || setting.id === "plan.enabled" ? false : undefined,
+    reloadFromDisk: async () => {},
   };
   const sessionManager = {
     getEntries: () => [],
