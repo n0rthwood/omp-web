@@ -19,7 +19,7 @@
   "license": "MIT",
   "engines": {
     "node": ">=22.19.0",
-    "bun": ">=1.3.14"
+    "bun": ">=1.4.4"
   },
   "bin": {
     "omp-web": "bin/omp-web.js"
@@ -47,11 +47,11 @@
     "release": "npm version patch --no-git-tag-version && npm run build && npm publish --access public"
   },
   "dependencies": {
-    "@oh-my-pi/pi-agent-core": "18.10.4",
-    "@oh-my-pi/pi-ai": "18.10.4",
-    "@oh-my-pi/pi-coding-agent": "18.10.4",
-    "@oh-my-pi/pi-tui": "18.10.4",
-    "@oh-my-pi/pi-utils": "18.10.4",
+    "@oh-my-pi/pi-agent-core": "19.4.11",
+    "@oh-my-pi/pi-ai": "19.4.11",
+    "@oh-my-pi/pi-coding-agent": "19.4.11",
+    "@oh-my-pi/pi-tui": "19.4.11",
+    "@oh-my-pi/pi-utils": "19.4.11",
     "@xterm/addon-canvas": "^0.7.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-webgl": "^0.19.0",
@@ -95,8 +95,7 @@
     "typescript": "^5.9.3"
   },
   "patchedDependencies": {
-    "@oh-my-pi/pi-coding-agent@18.10.4": "patches/@oh-my-pi%2Fpi-coding-agent@18.10.4.patch",
-    "@oh-my-pi/pi-tui@18.10.4": "patches/@oh-my-pi%2Fpi-tui@18.10.4.patch",
-    "@oh-my-pi/pi-catalog@18.10.4": "patches/@oh-my-pi%2Fpi-catalog@18.10.4.patch"
+    "@oh-my-pi/pi-coding-agent@19.4.11": "patches/@oh-my-pi%2Fpi-coding-agent@19.4.11.patch",
+    "@oh-my-pi/pi-catalog@19.4.11": "patches/@oh-my-pi%2Fpi-catalog@19.4.11.patch"
   }
 }

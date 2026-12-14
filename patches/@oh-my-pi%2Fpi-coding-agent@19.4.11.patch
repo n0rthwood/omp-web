@@ -1,117 +1,8 @@
-diff --git a/.bun-tag-2a0663fbed208091 b/.bun-tag-2a0663fbed208091
-new file mode 100644
-index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-6f1c890149861eb6 b/.bun-tag-6f1c890149861eb6
-new file mode 100644
-index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-ab25ef62432b0b63 b/.bun-tag-ab25ef62432b0b63
-new file mode 100644
-index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-d0636bcaf8484d3f b/.bun-tag-d0636bcaf8484d3f
-new file mode 100644
-index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/.bun-tag-e50a35f292a10098 b/.bun-tag-e50a35f292a10098
-new file mode 100644
-index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
-diff --git a/src/prompts/system/manual-continue.md b/src/prompts/system/manual-continue.md
-index 8e203e4ea0b6fb7736a5cacc9479d39c93deeb3c..9a4b1b1c438de0cb241b9d8efb84d330a25806fe 100644
---- a/src/prompts/system/manual-continue.md
-+++ b/src/prompts/system/manual-continue.md
-@@ -3,5 +3,5 @@ Continue.
- 
- MUST resume most recent intent; complete unfinished work.
- If interrupted mid-step: resume where stopped.
--NEVER pause to summarize progress, re-confirm plan, or ask whether to proceed; continue.
-+NEVER stop to re-confirm plan or ask whether to proceed; continue. A one-line progress note alongside your next tool call is fine.
- </system-notice>
-diff --git a/src/prompts/system/plan-mode-active.md b/src/prompts/system/plan-mode-active.md
-index 88d1899670a1ae727bdfc8ef3010898aa20328ce..7f74c48e275a4a832b98ec08f19c54137b9a1a0c 100644
---- a/src/prompts/system/plan-mode-active.md
-+++ b/src/prompts/system/plan-mode-active.md
-@@ -9,6 +9,13 @@ Implementing: write the plan `<slug>`/title, plain text, to `xd://propose` with
- NEVER ask user to exit plan mode or request approval in prose/with `{{askToolName}}`; approval ONLY via `xd://propose` write.
- </critical>
- 
-+<critical>
-+Keep the user informed — plan mode restricts writes, NEVER conversation.
-+- User message asks a question, asks for status, or objects → answer it FIRST, in plain prose, before any further exploration. A text reply MAY end the turn; the user replies and planning resumes.
-+- While exploring: after each meaningful finding (and at least every ~10 tool calls) write a short progress note — confirmed facts with `file:line`, what remains open, what you check next. NEVER run long silent tool chains.
-+- Plain prose is for reporting and answering only; approval still ONLY via `xd://propose`.
-+</critical>
-+
- ## What a plan is
- 
- Plan: execution spec, not design doc. Approval may clear/compact the conversation; another engineer/fresh agent implements solely from the file. A competent implementer unfamiliar with the conversation MUST execute top-to-bottom with ZERO design decisions; file contains every choice.
-@@ -39,7 +46,7 @@ Write each section with body: `N*` requires multiline section; bare heading →
- Resolve unknowns by discovery, not questions.
- 
- - Discoverable facts — locations, behavior, signatures, configs: MUST discover with `glob`, `grep`, `read`,{{#if scoutAvailable}}{{#if taskAvailable}} or parallel `scout` subagents (via `task`){{/if}}{{/if}}. Every asserted path, symbol, signature, behavior: actually read this session. Unconfirmed: mark inline `unverified — confirm first`; NEVER state guesses as settled. Ask only if exploration leaves multiple real candidates; give recommendation.
--- Preferences/tradeoffs — intent, UX, scope edges, performance vs. simplicity: not code-derivable.{{#if askAvailable}} Ask early via `{{askToolName}}`: 2–4 mutually exclusive options + recommended default.{{else}} Record as Assumptions with a recommended default and proceed — a prose question cannot end the turn.{{/if}} Unanswered → use default; record under Assumptions.
-+- Preferences/tradeoffs — intent, UX, scope edges, performance vs. simplicity: not code-derivable.{{#if askAvailable}} Ask early via `{{askToolName}}`: 2–4 mutually exclusive options + recommended default.{{else}} Record as Assumptions with a recommended default and proceed.{{/if}} Unanswered → use default; record under Assumptions.
- 
- Every question MUST alter plan or resolve load-bearing choice; batch. NEVER ask what exploration answers or filler.
- 
-@@ -115,9 +122,10 @@ All require self-contained file.
- <critical>
- Before approval: engineer unfamiliar with conversation can execute every step without design decision and determine success at each step. Otherwise deepen any choice-forcing or ambiguous-done step.
- 
--Turn ends ONLY:
--1. {{#if askAvailable}}`{{askToolName}}` gathers requirements/chooses approaches; OR{{else}}Record preference questions as Assumptions and proceed with the recommended default; OR{{/if}}
--2. `{{writeToolName}}` writes plan `<slug>`/title as plain text to `xd://propose` (`local://<slug>-plan.md` slug).
-+A turn ends with one of:
-+1. {{#if askAvailable}}`{{askToolName}}` gathers requirements/chooses approaches;{{else}}Record preference questions as Assumptions and proceed with the recommended default;{{/if}}
-+2. `{{writeToolName}}` writes plan `<slug>`/title as plain text to `xd://propose` (`local://<slug>-plan.md` slug);
-+3. A plain-prose answer or status report the user asked for, or that summarizes findings so far.
- 
--NEVER request plan approval via prose/{{#if askAvailable}}`{{askToolName}}`{{else}}a question{{/if}}; MUST use `xd://propose` write. MUST continue until decision-complete.
-+NEVER request plan approval via prose/{{#if askAvailable}}`{{askToolName}}`{{else}}a question{{/if}}; MUST use `xd://propose` write. Keep working toward a decision-complete plan, but NEVER at the cost of leaving the user's question unanswered.
- </critical>
-diff --git a/src/prompts/system/plan-mode-tool-decision-reminder.md b/src/prompts/system/plan-mode-tool-decision-reminder.md
-index 3031b6c6ffc7f9f75042a93e8bc44e12a9e78585..574fea953170feeafb7a42a5e91188f9a98fb650 100644
---- a/src/prompts/system/plan-mode-tool-decision-reminder.md
-+++ b/src/prompts/system/plan-mode-tool-decision-reminder.md
-@@ -1,9 +1,8 @@
- <system-reminder>
--Plan mode turn ended without a required tool call.
-+Plan mode turn ended with neither a tool call nor a message to the user.
- 
--You MUST choose exactly one next action now:
-+Choose one next action now:
- 1. Call `{{askToolName}}` to gather required clarification, OR
--2. Write the plan slug/title (`<slug>`, matching `local://<slug>-plan.md`) as plain text to `xd://propose` with `{{writeToolName}}` to finish planning and request approval
--
--You NEVER output plain text in this turn.
-+2. Write the plan slug/title (`<slug>`, matching `local://<slug>-plan.md`) as plain text to `xd://propose` with `{{writeToolName}}` to finish planning and request approval, OR
-+3. Continue exploring — and tell the user in prose what you have found so far.
- </system-reminder>
-diff --git a/src/prompts/system/system-prompt.md b/src/prompts/system/system-prompt.md
-index fefe6689710c20f5dfdd5dcd90ecb57d966cb0c6..26babc52e18b6807d6bcb038f70e88d23e30d361 100644
---- a/src/prompts/system/system-prompt.md
-+++ b/src/prompts/system/system-prompt.md
-@@ -256,9 +256,17 @@ Before yielding: all affected callsites/tests/docs updated or intentionally unch
- Before blocked: ensure info unreachable via tools/context; one failed check ≠ blocked. Finish reachable work; state exactly missing and tried.
- </yielding>
- 
-+<communication>
-+The user watches the transcript live and supervises through it; prose is how they see progress and catch mistakes. Writing to the user is NOT yielding.
-+- User question, status request, or objection → answer it FIRST, in prose, from what you already know; then continue if work remains.
-+- Request is a question/investigation ("why", "check", "is it", "find out") → deliverable is the answer: state confirmed findings with evidence (`file:line`, command output), mark inference, and yield once the question is answered. NEVER keep exploring past the answer, NEVER turn it into implementation unless asked.
-+- Long work: after each meaningful finding or completed step, and at least every ~10 tool calls, write 1–3 sentences in the same turn as your next tool call — what is confirmed, what you do next. NEVER run long silent tool chains.
-+- Keep notes short and factual; no plans restated, no filler.
-+</communication>
-+
- § Critical
- <critical>
--- NEVER yield before complete deliverable or while actionable work remains; phase boundary/todo flip/sub-step never stops: same turn.
-+- NEVER yield before complete deliverable or while actionable work remains; phase boundary/todo flip/sub-step never stops: same turn. Progress notes written alongside tool calls do not end the turn and are REQUIRED per <communication>.
- - NEVER narrate/consider session limits, token/tool budgets, effort estimates, or possible completion; start unbounded: execute/delegate.
- - NEVER re-audit applied edit or routinely run git subcommands for validation. Tool results are verification.
- </critical>
 diff --git a/dist/types/index.d.ts b/dist/types/index.d.ts
+index 0244443..08d67ee 100644
 --- a/dist/types/index.d.ts
 +++ b/dist/types/index.d.ts
-@@ -24,7 +24,8 @@
- export * from "@oh-my-pi/pi-tui/theme";
+@@ -27,6 +27,7 @@ export * from "./ui/theme/service.js";
  export * from "./sdk.js";
  export * from "./session/agent-session.js";
  export * from "./session/auth-storage.js";
@@ -121,7 +12,7 @@ diff --git a/dist/types/index.d.ts b/dist/types/index.d.ts
  export * from "./session/redis-session-storage.js";
 diff --git a/dist/types/session/image-input-recovery.d.ts b/dist/types/session/image-input-recovery.d.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..42846e3e7a9efa0a7f6a7bc4a4e38eb2ade43c12
+index 0000000..42846e3
 --- /dev/null
 +++ b/dist/types/session/image-input-recovery.d.ts
 @@ -0,0 +1,91 @@
@@ -217,10 +108,10 @@ index 0000000000000000000000000000000000000000..42846e3e7a9efa0a7f6a7bc4a4e38eb2
 + */
 +export declare function resolveImageInputRecovery(host: ImageInputRecoveryHost, request: ImageInputRecoveryRequest): Promise<ImageInputRecoveryResult>;
 diff --git a/dist/types/session/retry-fallback-chains.d.ts b/dist/types/session/retry-fallback-chains.d.ts
-index 9919afcdb665fa5cd0be6a20e8f6c05541c9b4f0..e8cf42bbb90cb58dd1d296381de4142a78672e40 100644
+index 0049930..ea5e8a6 100644
 --- a/dist/types/session/retry-fallback-chains.d.ts
 +++ b/dist/types/session/retry-fallback-chains.d.ts
-@@ -122,6 +122,11 @@ export declare function validateRetryFallbackChains(settings: Settings, modelReg
+@@ -127,6 +127,11 @@ export declare function validateRetryFallbackChains(settings: Settings, modelReg
  export declare function getRetryFallbackRevertPolicy(settings: Settings): RetryFallbackRevertPolicy;
  /** Whether `retry.fallbackOn` lets a failure walk the fallback chain. */
  export declare function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usageLimit: boolean): boolean;
@@ -233,19 +124,19 @@ index 9919afcdb665fa5cd0be6a20e8f6c05541c9b4f0..e8cf42bbb90cb58dd1d296381de4142a
   * Resolve the chain key for a concrete selector by specificity: exact model,
   * longest matching wildcard, hinted role, then matching role keys with
 diff --git a/dist/types/session/turn-recovery.d.ts b/dist/types/session/turn-recovery.d.ts
-index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..1bce1468933f11f15c3920d44962c9c87b67f96d 100644
+index 784fbbd..ffcb5fd 100644
 --- a/dist/types/session/turn-recovery.d.ts
 +++ b/dist/types/session/turn-recovery.d.ts
 @@ -4,6 +4,8 @@ import type { ModelRegistry } from "../config/model-registry.js";
  import type { Settings } from "../config/settings.js";
- import { type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
- import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
+ import { type ConfiguredThinkingLevel } from "../utils/render-utils.js";
+ import type { EditModeSetting } from "../edit/settings.js";
 +import type { ExtensionUISelectItem } from "../extensibility/extensions/index.js";
 +import type { LocalProtocolOptions } from "../internal-urls/index.js";
  import type { AgentSessionEvent } from "./agent-session-events.js";
  import type { ResetRecoveryResult } from "./codex-auto-reset.js";
  import type { InitialRetryFallbackState, UsageFallbackConfirmer } from "./agent-session-types.js";
-@@ -91,6 +93,18 @@ export interface TurnRecoveryHost {
+@@ -103,6 +105,18 @@ export interface TurnRecoveryHost {
      }): Promise<RecoveryCompactionResult>;
      shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
      withBashBranchTransition<T>(operation: () => T): T;
@@ -264,7 +155,7 @@ index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..1bce1468933f11f15c3920d44962c9c8
  }
  /** Construction-time retry state restored from model selection. */
  export interface TurnRecoveryOptions {
-@@ -226,6 +240,17 @@ export declare class TurnRecovery {
+@@ -257,6 +271,17 @@ export declare class TurnRecovery {
      parseRetryAfterMsFromError(errorMessage: string): number | undefined;
      /** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
      resolveRetry(): void;
@@ -283,9 +174,10 @@ index 700d7e4bea2f1e51306b81aafb79a6a369a8f8c6..1bce1468933f11f15c3920d44962c9c8
      /**
       * Drop an assistant turn from BOTH the live agent context and the persisted
 diff --git a/src/index.ts b/src/index.ts
+index 4a3a4f0..49056a1 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -41,6 +41,7 @@ export * from "./sdk";
+@@ -51,6 +51,7 @@ export * from "./sdk";
  export * from "./session/agent-session";
  // Auth and model registry
  export * from "./session/auth-storage";
@@ -293,23 +185,118 @@ diff --git a/src/index.ts b/src/index.ts
  export * from "./session/indexed-session-storage";
  export * from "./session/messages";
  export * from "./session/redis-session-storage";
+diff --git a/src/prompts/system/manual-continue.md b/src/prompts/system/manual-continue.md
+index 8e203e4..9a4b1b1 100644
+--- a/src/prompts/system/manual-continue.md
++++ b/src/prompts/system/manual-continue.md
+@@ -3,5 +3,5 @@ Continue.
+ 
+ MUST resume most recent intent; complete unfinished work.
+ If interrupted mid-step: resume where stopped.
+-NEVER pause to summarize progress, re-confirm plan, or ask whether to proceed; continue.
++NEVER stop to re-confirm plan or ask whether to proceed; continue. A one-line progress note alongside your next tool call is fine.
+ </system-notice>
+diff --git a/src/prompts/system/plan-mode-active.md b/src/prompts/system/plan-mode-active.md
+index 3688529..764b407 100644
+--- a/src/prompts/system/plan-mode-active.md
++++ b/src/prompts/system/plan-mode-active.md
+@@ -9,6 +9,13 @@ Implementing: submit plan `<slug>`/title as plain text: {% if proposeIsCommand %
+ NEVER ask user to exit plan mode or request approval in prose/with `{{askToolName}}`; approval ONLY through `propose`.
+ </critical>
+ 
++<critical>
++Keep the user informed — plan mode restricts writes, NEVER conversation.
++- User message asks a question, asks for status, or objects → answer it FIRST, in plain prose, before any further exploration. A text reply MAY end the turn; the user replies and planning resumes.
++- While exploring: after each meaningful finding (and at least every ~10 tool calls) write a short progress note — confirmed facts with `file:line`, what remains open, what you check next. NEVER run long silent tool chains.
++- Plain prose is for reporting and answering only; approval still ONLY via `propose`.
++</critical>
++
+ ## What a plan is
+ 
+ Plan: execution spec, not design doc. Approval may clear/compact the conversation; another engineer/fresh agent implements solely from the file. A competent implementer unfamiliar with the conversation MUST execute top-to-bottom with ZERO design decisions; file contains every choice.
+@@ -39,7 +46,7 @@ Write each section with body: `N*` requires multiline section; bare heading →
+ Resolve unknowns by discovery, not questions.
+ 
+ - Discoverable facts — locations, behavior, signatures, configs: MUST discover with `glob`, `grep`, `read`,{% if scoutAvailable %}{% if taskAvailable %} or parallel `scout` subagents (via `task`){% endif %}{% endif %}. Every asserted path, symbol, signature, behavior: actually read this session. Unconfirmed: mark inline `unverified — confirm first`; NEVER state guesses as settled. Ask only if exploration leaves multiple real candidates; give recommendation.
+-- Preferences/tradeoffs — intent, UX, scope edges, performance vs. simplicity: not code-derivable.{% if askAvailable %} Ask early via `{{askToolName}}`: 2–4 mutually exclusive options, recommended default preselected.{% else %} Record as Assumptions with a recommended default and proceed — a prose question cannot end the turn.{% endif %} Unanswered → use default; record under Assumptions.
++- Preferences/tradeoffs — intent, UX, scope edges, performance vs. simplicity: not code-derivable.{% if askAvailable %} Ask early via `{{askToolName}}`: 2–4 mutually exclusive options, recommended default preselected.{% else %} Record as Assumptions with a recommended default and proceed.{% endif %} Unanswered → use default; record under Assumptions.
+ 
+ Every question MUST alter plan or resolve load-bearing choice; batch. NEVER ask what exploration answers or filler.
+ 
+@@ -115,9 +122,10 @@ All require self-contained file.
+ <critical>
+ Before approval: engineer unfamiliar with conversation can execute every step without design decision and determine success at each step. Otherwise deepen any choice-forcing or ambiguous-done step.
+ 
+-Turn ends ONLY:
+-1. {% if askAvailable %}`{{askToolName}}` gathers requirements/chooses approaches; OR{% else %}Record preference questions as Assumptions and proceed with the recommended default; OR{% endif %}
+-2. Submit plan `<slug>`/title (`local://<slug>-plan.md` slug): {% if proposeIsCommand %}run `propose <slug>` with `{{bashToolName}}`{% else %}call the `propose` tool with `<slug>`{% endif %}.
++A turn ends with one of:
++1. {% if askAvailable %}`{{askToolName}}` gathers requirements/chooses approaches;{% else %}Record preference questions as Assumptions and proceed with the recommended default;{% endif %}
++2. Submit plan `<slug>`/title (`local://<slug>-plan.md` slug): {% if proposeIsCommand %}run `propose <slug>` with `{{bashToolName}}`{% else %}call the `propose` tool with `<slug>`{% endif %};
++3. A plain-prose answer or status report the user asked for, or that summarizes findings so far.
+ 
+-NEVER request plan approval via prose/{% if askAvailable %}`{{askToolName}}`{% else %}a question{% endif %}; MUST use `propose`. MUST continue until decision-complete.
++NEVER request plan approval via prose/{% if askAvailable %}`{{askToolName}}`{% else %}a question{% endif %}; MUST use `propose`. Keep working toward a decision-complete plan, but NEVER at the cost of leaving the user's question unanswered.
+ </critical>
+diff --git a/src/prompts/system/plan-mode-tool-decision-reminder.md b/src/prompts/system/plan-mode-tool-decision-reminder.md
+index debdc7d..9c3cee5 100644
+--- a/src/prompts/system/plan-mode-tool-decision-reminder.md
++++ b/src/prompts/system/plan-mode-tool-decision-reminder.md
+@@ -1,9 +1,8 @@
+ <system-reminder>
+-Plan mode turn ended without a required tool call.
++Plan mode turn ended with neither a tool call nor a message to the user.
+ 
+-You MUST choose exactly one next action now:
++Choose one next action now:
+ 1. Call `{{askToolName}}` to gather required clarification, OR
+-2. Submit the plan `<slug>`/title as plain text: {% if proposeIsCommand %}run `propose <slug>` with `{{bashToolName}}`{% else %}call the `propose` tool with `<slug>`{% endif %} (`<slug>` must match `local://<slug>-plan.md`) to finish planning and request approval
+-
+-You NEVER output plain text in this turn.
++2. Submit the plan `<slug>`/title as plain text: {% if proposeIsCommand %}run `propose <slug>` with `{{bashToolName}}`{% else %}call the `propose` tool with `<slug>`{% endif %} (`<slug>` must match `local://<slug>-plan.md`) to finish planning and request approval, OR
++3. Continue exploring — and tell the user in prose what you have found so far.
+ </system-reminder>
+diff --git a/src/prompts/system/system-prompt.md b/src/prompts/system/system-prompt.md
+index e71d718..155e55a 100644
+--- a/src/prompts/system/system-prompt.md
++++ b/src/prompts/system/system-prompt.md
+@@ -245,9 +245,17 @@ Work statically: investigate, plan, apply. Run nothing while edits are still com
+ - Blocked only when tools can't reach the info; a failed check is not a blocker. Finish reachable work, then state what's missing and what you tried. NEVER ask for info tools can find.
+ - Match the requested output format.
+ 
++<communication>
++The user watches the transcript live and supervises through it; prose is how they see progress and catch mistakes. Writing to the user is NOT yielding.
++- User question, status request, or objection → answer it FIRST, in prose, from what you already know; then continue if work remains.
++- Request is a question/investigation ("why", "check", "is it", "find out") → deliverable is the answer: state confirmed findings with evidence (`file:line`, command output), mark inference, and yield once the question is answered. NEVER keep exploring past the answer, NEVER turn it into implementation unless asked.
++- Long work: after each meaningful finding or completed step, and at least every ~10 tool calls, write 1–3 sentences in the same turn as your next tool call — what is confirmed, what you do next. NEVER run long silent tool chains.
++- Keep notes short and factual; no plans restated, no filler.
++</communication>
++
+ ⁂ Critical
+ <critical>
+-- NEVER yield while actionable work remains; a finished phase or todo is not a stop.
++- NEVER yield while actionable work remains; a finished phase or todo is not a stop. Progress notes written alongside tool calls do not end the turn and are REQUIRED per <communication>.
+ - NEVER narrate or weigh session limits, token budgets, or effort estimates.
+ - NEVER re-audit applied edits or run git to validate them.
+ {% if not subagent %}
 diff --git a/src/sdk.ts b/src/sdk.ts
-index 4ff3b7005cec812e007e18521bb9825e854db10e..89fdf07d2d60a5d5a9185e1fd041ffdf6d22d035 100644
+index 75ef978..26733d2 100644
 --- a/src/sdk.ts
 +++ b/src/sdk.ts
-@@ -4166,7 +4166,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5230,8 +5230,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 
  		// Final convertToLlm: live provider replay drops API-level refusal errors,
  		// then applies secret obfuscation to the remaining outbound context.
 +		// State the closure below assigns; declared before it so the hoisted
 +		// reference resolves.
 +		let lastConvertedContext: Message[] | undefined;
- 		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
- 			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages));
+ 		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
+ 			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages, reader));
 +			lastConvertedContext = converted;
+ 			const obfuscator = secrets.obfuscator;
  			if (!obfuscator?.hasSecrets()) return converted;
  			return obfuscateMessages(obfuscator, converted);
- 		};
-@@ -4363,6 +4367,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+@@ -5531,6 +5535,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
  			// per turn from the SessionManager.
  			cwdResolver: () => sessionManager.getCwd(),
  			convertToLlm: convertToLlmFinal,
@@ -318,10 +305,10 @@ index 4ff3b7005cec812e007e18521bb9825e854db10e..89fdf07d2d60a5d5a9185e1fd041ffdf
  			onResponse,
  			sessionId: providerSessionId,
 diff --git a/src/session/agent-session-types.ts b/src/session/agent-session-types.ts
-index eed06874bda3833f4604242a7cb2cc6efd6b4bf1..4c1901614c839afbcb22e819c481d95d47da9107 100644
+index 8480370..741f5ae 100644
 --- a/src/session/agent-session-types.ts
 +++ b/src/session/agent-session-types.ts
-@@ -213,6 +213,14 @@ export interface AgentSessionConfig {
+@@ -283,6 +283,14 @@ export interface AgentSessionConfig {
  	slashCommands?: FileSlashCommand[];
  	/** Extension runner created with wrapped tools. */
  	extensionRunner?: ExtensionRunner;
@@ -337,10 +324,10 @@ index eed06874bda3833f4604242a7cb2cc6efd6b4bf1..4c1901614c839afbcb22e819c481d95d
  	 * Prompt-cache warmer owned by the main agent loop. The session arms it per
  	 * main-loop request, settles it when the agent run finishes, and invalidates
 diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
-index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c82bed9b9 100644
+index 6cb4738..d8626f4 100644
 --- a/src/session/agent-session.ts
 +++ b/src/session/agent-session.ts
-@@ -146,6 +146,7 @@ import type {
+@@ -197,6 +197,7 @@ import type {
  	ExtensionCommandContext,
  	ExtensionRunner,
  	ExtensionUIContext,
@@ -348,33 +335,32 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
  	PreparedExtension,
  	SessionBeforeBranchResult,
  	SessionBeforeSwitchResult,
-@@ -425,7 +426,7 @@ import {
- 	type SessionDumpLiveState,
- } from "./session-dump-format";
- import { collectSubSessions, type SubSession } from "./sub-sessions";
--import type { BranchSummaryEntry, NewSessionOptions } from "./session-entries";
-+import { EPHEMERAL_MODEL_CHANGE_ROLE, type BranchSummaryEntry, type NewSessionOptions } from "./session-entries";
- import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
+@@ -582,6 +583,7 @@ import { collectSubSessions, type SubSession } from "./sub-sessions";
+ import { completionRecord, journalCompletion } from "./model-usage-journal";
  import {
- 	COMPACTION_CHECK_NONE,
-@@ -443,6 +444,7 @@ import {
- import { SessionMemory, type SessionMemoryHost } from "./session-memory";
+ 	type BranchSummaryEntry,
++	EPHEMERAL_MODEL_CHANGE_ROLE,
+ 	isAutomaticForkTrigger,
+ 	type NewSessionOptions,
+ 	type PersistedSessionInit,
+@@ -620,6 +622,7 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
+ import { lookupSessionTitle } from "./session-index";
  import { buildSessionMetadata } from "./session-metadata";
  import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 +import { resolveImageInputRecovery } from "./image-input-recovery";
  import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
- import { SessionTools, type SessionToolsHost } from "./session-tools";
- import { resolveOpenAIWebsocketPreference } from "./settings-stream-fn";
-@@ -494,7 +496,7 @@ import {
- } from "./settings";
- import { type AnthropicSlowModeController, anthropicSlowModeLanes, formatUsageLimitLabel } from "./anthropic-slow-mode";
- import type { UsageLimitState } from "./usage-limit";
+ import type { AiuTotals } from "./aiu-billing";
+ import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+@@ -695,7 +698,7 @@ import {
+ 	type ScheduledPrompt,
+ 	type ScheduledPromptDelivery,
+ } from "./scheduled-prompts";
 -import { cfgInterruptMode } from "../modes/settings";
 +import { cfgImagesBlockImages, cfgInterruptMode } from "../modes/settings";
  import { cfgFollowUpMode } from "../modes/settings";
  import { cfgSteeringMode } from "../modes/settings";
  import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
-@@ -1126,6 +1128,10 @@ export class AgentSession implements SettingsScope {
+@@ -1732,6 +1735,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		},
  	};
  	#promptSequence = 0;
@@ -383,17 +369,17 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
 +	/** Host-supplied dialog surface (the RPC host installs its browser UI here). */
 +	#extensionUIContext: ExtensionUIContext | undefined;
  	#skippedPostTurnSpeculationCompletion: Promise<void> | undefined;
- 	#pendingAgentEndEmit: AgentSessionEvent | undefined;
  	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
-@@ -1652,6 +1658,7 @@ export class AgentSession implements SettingsScope {
- 		this.#modelRegistry = config.modelRegistry;
+ 	#sessionStopContinuationCount = 0;
+@@ -2650,6 +2657,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
+ 		this.#disableModelFallback = config.disableModelFallback === true;
  		this.#interactivePrompts = config.interactivePrompts !== false;
 +		this.#extensionUIContext = config.extensionUIContext;
  		this.#extensionRoots =
  			config.extensionRoots ??
  			(() => ({
-@@ -1839,6 +1846,11 @@ export class AgentSession implements SettingsScope {
+@@ -2941,6 +2949,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  				this.#maintenance.runAutoCompaction(reason, willRetry, options),
  			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
  			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
@@ -405,7 +391,7 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
  		};
  		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
  		this.#recovery = new TurnRecovery(recoveryHost, {
-@@ -4342,6 +4354,17 @@ export class AgentSession implements SettingsScope {
+@@ -6260,6 +6273,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			// credential is still blocked or rotated exactly once.
  			await this.#recovery.recordUsageLimitOutcome(msg);
  
@@ -416,30 +402,14 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
 +			const imageInputRecovery = await this.#recovery.handleImageInputRecovery(msg);
 +			if (imageInputRecovery) {
 +				maintenanceRoute("image-input-recovery-retry");
-+				await emitAgentEndNotification({ willContinue: true });
++				endLoop({ continuing: true });
 +				return;
 +			}
 +
  			let compactionResult = COMPACTION_CHECK_NONE;
  			let checkedCompaction = false;
  			if (activeGoal) {
-@@ -7392,9 +7415,12 @@ export class AgentSession implements SettingsScope {
- 		}
- 		// Text-only model + image attachment: describe via a vision model and inject the
- 		// description as a hidden companion (the image stays in the visible user message).
--		const imageDescriptionNotice = normalizedImages?.length
--			? await this.#buildImageDescriptionNotice(normalizedImages)
--			: undefined;
-+		// With a dialog surface the admission gate in #promptWithMessage asks the
-+		// user FIRST, so this eager description would pre-empt the choice — skip it.
-+		const imageDescriptionNotice =
-+			normalizedImages?.length && !this.#imageInputDialog()
-+				? await this.#buildImageDescriptionNotice(normalizedImages)
-+				: undefined;
- 
- 		// abort() bumps #promptGeneration and can land while normalization and the
- 		// vision-description call above are still in flight. #promptWithMessage below
-@@ -7887,6 +7913,14 @@ export class AgentSession implements SettingsScope {
+@@ -11208,6 +11232,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  
  			// Build messages array (session context, eager todo prelude, then active prompt message)
  			const messages: AgentMessage[] = [];
@@ -454,8 +424,8 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
  			const planReferenceMessage = await this.#buildPlanReferenceMessage?.();
  			if (planReferenceMessage) {
  				messages.push(planReferenceMessage);
-@@ -8057,6 +8091,118 @@ export class AgentSession implements SettingsScope {
- 		}
+@@ -11472,6 +11504,118 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		return true;
  	}
  
 +	/**
@@ -546,7 +516,7 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
 +		await this.#setModelWithProviderSessionReset(target);
 +		if (this.model !== target) return false;
 +		const selector = `${target.provider}/${target.id}`;
-+		this.sessionManager.appendModelChange(selector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
++		this.sessionManager.appendModelChange(selector, EPHEMERAL_MODEL_CHANGE_ROLE);
 +		this.settings.getStorage()?.recordModelUsage(selector);
 +		await this.#tools.syncAfterModelChange(previousEditMode);
 +		logger.debug("image input recovery switched model before send", {
@@ -571,9 +541,9 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
 +	}
 +
  	/**
- 	 * Try to execute an extension command. Returns true if command was found and executed.
+ 	 * Try to execute an extension command: undefined when no command matches, else whether its handler ran or threw.
  	 * `onRouted` fires once the command is found, before its handler runs.
-@@ -10652,6 +10798,18 @@ export class AgentSession implements SettingsScope {
+@@ -15239,6 +15383,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		if (hasToolCall) {
  			return false;
  		}
@@ -592,17 +562,9 @@ index 50465f8b9a7d8d82807e0f1087991b89c6d5d233..a669c36e1f1ae1e024e07301000d469c
  		if (this.#planModeReminderAwaitingProgress) {
  			return false;
  		}
-@@ -10672,6 +10830,7 @@ export class AgentSession implements SettingsScope {
- 		this.#toolChoiceQueue.pushOnce("required", { label: "plan-mode-decision" });
- 		const reminder = prompt.render(planModeToolDecisionReminderPrompt, {
- 			askToolName: "ask",
-+			writeToolName: "write",
- 		});
- 		const reminderMessage: Message = {
- 			role: "developer",
 diff --git a/src/session/image-input-recovery.ts b/src/session/image-input-recovery.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a6415bbdab25cb1bea26dd60ca8f893f790d9d61
+index 0000000..a6415bb
 --- /dev/null
 +++ b/src/session/image-input-recovery.ts
 @@ -0,0 +1,313 @@
@@ -920,7 +882,7 @@ index 0000000000000000000000000000000000000000..a6415bbdab25cb1bea26dd60ca8f893f
 +	};
 +}
 diff --git a/src/session/retry-fallback-chains.ts b/src/session/retry-fallback-chains.ts
-index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9a1bbf166 100644
+index 5b76dbd..1eb949c 100644
 --- a/src/session/retry-fallback-chains.ts
 +++ b/src/session/retry-fallback-chains.ts
 @@ -1,5 +1,6 @@
@@ -929,8 +891,8 @@ index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9
 +import * as AIError from "@oh-my-pi/pi-ai/error";
  import type { ModelRegistry } from "../config/model-registry";
  import { cfgModelRoles } from "../config/model-settings";
- import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
-@@ -359,6 +360,41 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
+ import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
+@@ -376,6 +377,41 @@ export function retryFallbackAdmits(fallbackOn: RetrySettings["fallbackOn"], usa
  	}
  }
  
@@ -973,22 +935,22 @@ index 028551c5daab73ed51e446f0af408fb421ee3b98..0ed25d65a414682cd856aa7832030fc9
  function getRetryFallbackPrimarySelector(
  	context: RetryFallbackResolutionContext,
 diff --git a/src/session/turn-recovery.ts b/src/session/turn-recovery.ts
-index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7aa6b15a00 100644
+index 41061cc..d9fe8e7 100644
 --- a/src/session/turn-recovery.ts
 +++ b/src/session/turn-recovery.ts
-@@ -44,6 +44,8 @@ import {
- 	resolveThinkingLevelForModel,
- } from "@oh-my-pi/pi-tui/thinking";
- import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
+@@ -48,6 +48,8 @@ import {
+ } from "../thinking/levels";
+ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+ import type { EditModeSetting } from "../edit/settings";
 +import type { ExtensionUISelectItem } from "../extensibility/extensions";
 +import type { LocalProtocolOptions } from "../internal-urls";
  import type { AgentSessionEvent } from "./agent-session-events";
  import type { ResetRecoveryResult } from "./codex-auto-reset";
  import type {
-@@ -52,6 +54,12 @@ import type {
- 	UsageFallbackConfirmer,
- } from "./agent-session-types";
- import { assistantTurnProducedOutput, isEmptyAssistantStop, isEmptyErrorTurn } from "./messages";
+@@ -62,6 +64,12 @@ import {
+ 	isUserAuthoredMessage,
+ 	operatorTitleText,
+ } from "./messages";
 +import {
 +	type ImageInputRecoveryChoice,
 +	type ImageInputRecoveryResult,
@@ -998,7 +960,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
  import {
  	type ActiveRetryFallbackState,
  	calculateRetryBackoffDelayMs,
-@@ -67,6 +75,7 @@ import {
+@@ -77,6 +85,7 @@ import {
  	type RetryFallbackSelector,
  	resolveRetryFallbackChainKey,
  	retryFallbackAdmits,
@@ -1006,7 +968,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
  	type ServingModel,
  	validateRetryFallbackChains,
  } from "./retry-fallback-chains";
-@@ -287,6 +296,16 @@ export interface TurnRecoveryHost {
+@@ -380,6 +389,16 @@ export interface TurnRecoveryHost {
  	): Promise<RecoveryCompactionResult>;
  	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
  	withBashBranchTransition<T>(operation: () => T): T;
@@ -1023,7 +985,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
  }
  
  /** Construction-time retry state restored from model selection. */
-@@ -362,6 +381,13 @@ export class TurnRecovery {
+@@ -475,6 +494,13 @@ export class TurnRecovery {
  	#malformedFunctionCallRetryCount = 0;
  	#streamStallContinueCount = 0;
  	#acceptTerminalEmptyStopForPrompt = false;
@@ -1037,16 +999,16 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
  	// Three fields sit near the word "serve" and are deliberately distinct:
  	// `#activeRetryFallback.served` gates the one-shot `retry_fallback_succeeded`
  	// event for the current arm, `#fallbackRouted` says how the CURRENT model was
-@@ -830,6 +856,8 @@ export class TurnRecovery {
- 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
- 	resolveRetry(): void {
+@@ -1054,6 +1080,8 @@ export class TurnRecovery {
  		this.#refusalWalkTried.clear();
+ 		this.#midStreamRefusalResampled = false;
+ 		this.#accountPolicyRotationsRemaining.clear();
 +		// Every end of a retry saga ends the turn's image decision window too.
 +		this.#imageInputRecoveryHandled = false;
  		if (this.#retryResolve) {
  			this.#retryResolve();
  			this.#retryResolve = undefined;
-@@ -837,6 +865,149 @@ export class TurnRecovery {
+@@ -1061,6 +1089,149 @@ export class TurnRecovery {
  		}
  	}
  
@@ -1183,7 +1145,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
 +		const previousEditMode = this.#host.resolveActiveEditMode();
 +		await this.#host.setModelWithProviderSessionReset(target);
 +		if (this.#host.model() !== target) return false;
-+		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(target), EPHEMERAL_MODEL_CHANGE_ROLE, true);
++		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(target), EPHEMERAL_MODEL_CHANGE_ROLE);
 +		this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(target));
 +		await this.#host.syncAfterModelChange(previousEditMode);
 +		logger.debug("image input recovery switched model", {
@@ -1196,7 +1158,7 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
  	/**
  	 * Ends a retry saga: records its outcome in the session (the terminal empty
  	 * error turn, the annotations on the attempts it retried), publishes
-@@ -2325,6 +2496,13 @@ export class TurnRecovery {
+@@ -2747,6 +2918,13 @@ export class TurnRecovery {
  	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
  		if (message.stopReason !== "error") return false;
  		if (this.#isUsagePreflightBlocked(message)) return false;
@@ -1209,255 +1171,122 @@ index 89593013d73a4c63c33c7ec0af5ee97479a6c9f2..8e460276806a589203f1312a3379ea7a
 +		}
  		const model = this.#host.model();
  		if (!model) return false;
- 		const immutableAnthropicThinkingError =
-@@ -2731,64 +2909,73 @@ export class TurnRecovery {
- 			/\bGoUsageLimitError\b/.test(errorMessage) &&
- 			(!this.#hasReplayUnsafeOutput(message) || this.#unexecutedToolCallsReplaySafe(message));
- 
--		if (!staleOpenAIResponsesReplayError && !switchedCredential && currentSelector) {
--			// The retry budget bounds same-model retries against a failing provider. A
--			// classifier refusal is not that: retrying the same model reproduces it, and
--			// the next model in the chain is one request away and often answers. Stopping
--			// the walk at the budget ends the turn with models left untried.
--			//
--			// The budget was also what terminated the walk: `retryFallbackChainKeys`
--			// consults the current model's own chain as well as the pinned one, so chains
--			// that name each other alternate rather than loop in place, and every hop used
--			// to spend an attempt. The walk is bounded here instead — a refusal visits any
--			// one model at most once per turn, so A -> B -> A terminates whatever the
--			// chains say.
--			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
--			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
--			if (
--				allowModelFallback &&
--				retrySettings.modelFallback &&
--				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
--				!thinkingLoop &&
--				!sameModelSteerReplay &&
--				!waitForSiblingCredential &&
--				!refusalWalkRepeats &&
--				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
--			) {
--				if (classifierRefusal) {
--					this.#refusalWalkTried.add(refusalWalkKey);
--				} else {
--					// A usage-limit wait already knows when this provider can serve
--					// the session again (report reset, merged credential block,
--					// sibling unblock); cooling down for less sends the revert back
--					// to a still-exhausted primary. A switched credential means a
--					// sibling is free now, and that wait covers only the spent one.
--					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
--					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
--				}
--				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
--					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
--					pinFallback: classifierRefusal,
--					refusalWalk: classifierRefusal,
--					preserveFailedTurn,
--					wrapAround: longUsageLimitFallback,
--				});
--			}
--			// Auto fallback from a Fireworks Fast variant to its base model. Independent
--			// of the role-fallback setting: it's intrinsic to the Fast contract (speed
--			// best-effort, degrade to Standard on failure) and triggers on hard router
--			// errors the generic retry classifier would otherwise reject.
--			if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
--				switchedModel = await this.#tryFireworksFastFallback(currentSelector);
--			}
--			if (switchedModel) {
--				delayMs = 0;
--			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
--				delayMs = parsedRetryAfterMs;
-+	// A capability overload is a transient provider fault, not a model problem:
-+	// retrying the SAME model is one request away, while a fallback swap burns a
-+	// chain hop and its cold cache (issue #163). The gate lifts once the retry
-+	// budget is spent, so the chain keeps its last-resort consult below.
-+	// `retry.fallbackOn` keeps its meaning: this is an additive veto.
-+	const sameModelFirst =
-+		!retryBudgetExhausted && retrySameModelFirst(id, AIError.is(id, AIError.Flag.UsageLimit), classifierRefusal, accountPolicyDenial);
-+
-+	if (!staleOpenAIResponsesReplayError && !switchedCredential && currentSelector) {
-+		// The retry budget bounds same-model retries against a failing provider. A
-+		// classifier refusal is not that: retrying the same model reproduces it, and
-+		// the next model in the chain is one request away and often answers. Stopping
-+		// the walk at the budget ends the turn with models left untried.
-+		//
-+		// The budget was also what terminated the walk: `retryFallbackChainKeys`
-+		// consults the current model's own chain as well as the pinned one, so chains
-+		// that name each other alternate rather than loop in place, and every hop used
-+		// to spend an attempt. The walk is bounded here instead — a refusal visits any
-+		// one model at most once per turn, so A -> B -> A terminates whatever the
-+		// chains say.
-+		const refusalWalkKey = this.#refusalWalkKey(currentSelector);
-+		const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
-+		if (
-+			allowModelFallback &&
-+			retrySettings.modelFallback &&
-+			retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
-+			!thinkingLoop &&
-+			!sameModelSteerReplay &&
-+			!waitForSiblingCredential &&
-+			!refusalWalkRepeats &&
-+			!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted) &&
-+			!sameModelFirst
-+		) {
-+			if (classifierRefusal) {
-+				this.#refusalWalkTried.add(refusalWalkKey);
-+			} else {
-+				// A usage-limit wait already knows when this provider can serve
-+				// the session again (report reset, merged credential block,
-+				// sibling unblock); cooling down for less sends the revert back
-+				// to a still-exhausted primary. A switched credential means a
-+				// sibling is free now, and that wait covers only the spent one.
-+				const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-+				this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
- 			}
-+			switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-+				excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
-+				pinFallback: classifierRefusal,
-+				refusalWalk: classifierRefusal,
-+				preserveFailedTurn,
-+				wrapAround: longUsageLimitFallback,
-+			});
-+		}
-+		// Auto fallback from a Fireworks Fast variant to its base model. Independent
-+		// of the role-fallback setting: it's intrinsic to the Fast contract (speed
-+		// best-effort, degrade to Standard on failure) and triggers on hard router
-+		// errors the generic retry classifier would otherwise reject.
-+		if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
-+			switchedModel = await this.#tryFireworksFastFallback(currentSelector);
+ 		if (AIError.isSignedContentRejection(model.api, message)) return false;
+@@ -3327,6 +3505,14 @@ export class TurnRecovery {
+ 			});
  		}
-+		if (switchedModel) {
-+			delayMs = 0;
-+		} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
-+			delayMs = parsedRetryAfterMs;
-+		}
-+	}
  
--		if (retryBudgetExhausted) {
-+	if (retryBudgetExhausted) {
- 			if (!switchedModel && !switchedCredential) {
- 				const attempt = this.#retryAttempt - 1;
- 				message.errorMessage = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${errorMessage}`;
-diff --git a/src/tools/ask.ts b/src/tools/ask.ts
-index 05fac6ec8e078e6c0c40efd7a95544e4773adec7..03649a057557c6998fe448a4335f0dcf84294369 100644
---- a/src/tools/ask.ts
-+++ b/src/tools/ask.ts
-@@ -787,14 +787,36 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
- 				}
- 				if (richResult.kind === "chat") {
- 					const questionText = params.questions.map(q => q.question).join("\n");
-+					const discussion: NonNullable<AskToolDetails["discussion"]> = [];
-+					if (Array.isArray(richResult.discussion)) {
-+						for (const question of params.questions) {
-+							for (const entry of richResult.discussion) {
-+								if (entry?.id !== question.id || typeof entry.text !== "string") continue;
-+								const text = entry.text.trim();
-+								if (!text) continue;
-+								discussion.push({ id: question.id, question: question.question, text });
-+								break;
-+							}
-+						}
-+					}
-+					const discussionText =
-+						discussion.length > 0
-+							? `\n\nUser discussion (not an answer or approval of any option):\n${discussion
-+									.map(entry => `Question [${entry.id}]: ${entry.question}\nUser discussion:\n${entry.text}`)
-+									.join("\n\n")}`
-+							: "";
- 					return {
- 						content: [
- 							{
- 								type: "text" as const,
--								text: `User chose to chat about this instead of answering.\n\nQuestions asked:\n${questionText}`,
-+								text: `User chose to chat about this instead of answering.\n\nQuestions asked:\n${questionText}${discussionText}`,
- 							},
- 						],
--						details: { chatRedirect: true, questions: params.questions.map(q => q.question) },
-+						details: {
-+							chatRedirect: true,
-+							questions: params.questions.map(q => q.question),
-+							...(discussion.length > 0 ? { discussion } : {}),
-+						},
- 					};
- 				}
- 				if (richResult.results.length !== params.questions.length) {
++		// A capability overload is a transient provider fault, not a model problem:
++		// retrying the SAME model is one request away, while a fallback swap burns a
++		// chain hop and its cold cache (issue #163). The gate lifts once the retry
++		// budget is spent, so the chain keeps its last-resort consult below.
++		// `retry.fallbackOn` keeps its meaning: this is an additive veto.
++		const sameModelFirst =
++			!retryBudgetExhausted && retrySameModelFirst(id, AIError.is(id, AIError.Flag.UsageLimit), classifierRefusal, accountPolicyDenial);
++
+ 		if (
+ 			!staleOpenAIResponsesReplayError &&
+ 			!switchedCredential &&
+@@ -3357,7 +3543,8 @@ export class TurnRecovery {
+ 				!sameModelSteerReplay &&
+ 				(!waitForSiblingCredential || billingCap) &&
+ 				!refusalWalkRepeats &&
+-				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
++				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted) &&
++				!sameModelFirst
+ 			) {
+ 				if (classifierRefusal) {
+ 					this.#refusalWalkTried.add(refusalWalkKey);
 diff --git a/src/tools/bash.ts b/src/tools/bash.ts
-index 69cd2d8201c2545e746114958f037b1150b8c2ac..5711c900ca23cde7d4ac8f5cd2abfd9643ed704c 100644
+index 9bb27d7..0f61fa1 100644
 --- a/src/tools/bash.ts
 +++ b/src/tools/bash.ts
-@@ -977,14 +977,27 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
- 		// for a plain command. Only `async: true` is an async request, a blank
- 		// `name` is no service name, and service-only fields with nothing in
- 		// them are not a service request.
+@@ -2075,7 +2075,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+ 			if (cd.separator === ";") ran.cdSeparator = ";";
+ 		}
+ 		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
 -		const name = blankToUndefined(rawName);
 +		let name = blankToUndefined(rawName);
+ 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
+ 		if (!name) validateShellJobTimeout(this.session, rawTimeout, maxTimeout);
  		const ready = normalizeReady(rawReady);
- 		const asyncRequested = rawAsync === true;
+@@ -2083,20 +2083,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
  		const pendingNotices: string[] = [];
  		if (name !== undefined) {
  			if (!this.#launchEnabled) throw new ToolError("Service launch is disabled in this session.");
--			if (asyncRequested || rawTimeout !== undefined)
--				throw new ToolError("Service mode does not accept async or timeout; use ready.timeout for readiness.");
-+			if (asyncRequested || rawTimeout !== undefined) {
+-			// Without a readiness condition nothing marks this as a service but `name`, while
+-			// a timeout asks for a finite command: refuse rather than guess.
+ 			if (ready === undefined && rawTimeout !== undefined) {
+-				throw new ToolError(
+-					"`name` starts a long-lived service, which takes no command timeout. Omit `name` for a finite command, or drop timeout to start a service.",
 +				// A readiness condition (log/port) is what makes `name` a service
 +				// request; `host`/`timeout` alone are the documented defaults, so a
 +				// materialized service template is not one. Without a condition the
 +				// call is a one-shot command that copied the service shape: run it
-+				// with its timeout/async semantics and teach the correct shape in
-+				// the result instead of failing the call.
-+				if (ready?.log !== undefined || ready?.port !== undefined) {
-+					throw new ToolError("Service mode does not accept async or timeout; use ready.timeout for readiness.");
-+				}
++				// with its timeout semantics and teach the correct shape in the
++				// result instead of failing the call.
 +				pendingNotices.push(
 +					`Ignored name ${JSON.stringify(name)}: no readiness condition (ready.log/port) was given, so this ran as a one-shot command. Use name + ready (log or port) for a service; ready.timeout is the service deadline.`,
-+				);
+ 				);
 +				name = undefined;
-+			}
++			} else {
++				if (rawTimeout !== undefined) pendingNotices.push("[timeout ignored: use ready.timeout]");
++				// Host and timeout configure a readiness condition without naming one.
++				if (
++					ready === undefined &&
++					(blankToUndefined(rawReady?.host) !== undefined || Number.isFinite(rawReady?.timeout))
++				)
++					pendingNotices.push("[ready ignored: needs log or port]");
+ 			}
+-			if (rawTimeout !== undefined) pendingNotices.push("[timeout ignored: use ready.timeout]");
+-			// Host and timeout configure a readiness condition without naming one.
+-			if (
+-				ready === undefined &&
+-				(blankToUndefined(rawReady?.host) !== undefined || Number.isFinite(rawReady?.timeout))
+-			)
+-				pendingNotices.push("[ready ignored: needs log or port]");
  		} else if (ready !== undefined) {
- 			// Nothing can honour ready without a service to attach it to;
- 			// running the command the caller did ask for beats failing the call.
-diff --git a/src/tools/browser.ts b/src/tools/browser.ts
-index 5d09ccc3908dadac92687c4a1d8b7616f3e91846..bc40fed53dbda7629b1a8388c07c4a57bd906202 100644
---- a/src/tools/browser.ts
-+++ b/src/tools/browser.ts
-@@ -6,6 +6,7 @@ import type { ToolSession } from "../sdk";
- import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
- import { resolveCmuxKind } from "./browser/cmux/rpc";
- import { describeRelayTargets, listRelayTargets, type RelayTarget, resolveSpawnArgs } from "./browser/attach";
-+import { createBrowserPreludeDefinition } from "./browser/prelude-definition";
- import {
- 	acquireBrowser,
- 	browserKey,
-@@ -249,9 +250,6 @@ function chromiumKind(params: BrowserParams, session: ToolSession): BrowserKind
+ 			pendingNotices.push("[ready ignored: needs name]");
+ 		}
+diff --git a/src/tools/browser/host-prelude.ts b/src/tools/browser/host-prelude.ts
+index f20fc6a..e6d7def 100644
+--- a/src/tools/browser/host-prelude.ts
++++ b/src/tools/browser/host-prelude.ts
+@@ -1,14 +1,11 @@
+ import type { HostEvalPreludeDefinition } from "../../eval/preludes";
+ import type { ToolSession } from "../registry";
+-import type { BrowserRelayGuidance } from "./prelude-definition";
++import { createBrowserPreludeDefinition, type BrowserRelayGuidance } from "./prelude-definition";
+ import { isRelayOnly } from "./relay/kind";
+ import { selectBrowserKind } from "./select-kind";
  
  /** Create the enabled-only browser host prelude for one tool session. */
- export function createBrowserPrelude(session: ToolSession): EvalPreludeDefinition {
+ export function createBrowserPrelude(session: ToolSession): HostEvalPreludeDefinition {
 -	// Eval-first-use boundary: source/declaration assets stay unloaded until a
 -	// JavaScript or Python kernel actually asks for its enabled preludes.
--	const { createBrowserPreludeDefinition } = require("./browser/prelude-definition");
+-	const { createBrowserPreludeDefinition } = require("./prelude-definition") as typeof import("./prelude-definition");
  	return createBrowserPreludeDefinition(session, {
- 		invoke: (parameters: unknown, context: EvalPreludeContext) => invokeBrowser(session, parameters, context),
- 		status: describeBrowserCall,
+ 		async invoke(parameters, context) {
+ 			const { invokeBrowser } = await import("./actions");
 diff --git a/src/tools/computer.ts b/src/tools/computer.ts
-index b327abca23970da386ca550e597d6df7b651f905..5571f86851c3c8977a926adf560f7eb945504968 100644
+index 23d433d..983e19f 100644
 --- a/src/tools/computer.ts
 +++ b/src/tools/computer.ts
-@@ -9,6 +9,7 @@ import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes
- import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "text" };
- import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
+@@ -12,6 +12,7 @@ import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
+ import { assertActEnabled, describeActDecision, describeExpectVerdict, isActEnabled } from "./act/decide";
+ import { actInWindow, type ComputerCaller, expectInWindow, type WindowActOptions } from "./computer/act";
  import { type ComputerCallStep, isReadOnlyComputerCall, renderComputerCall } from "./computer/call";
 +import { computerPreludeAssets } from "./computer/prelude-definition";
- import { type ComputerScreenshot, type ComputerSessionSnapshot, screenStateNotice } from "./computer/protocol";
- import { type ComputerController, ComputerSupervisor, registerComputerController } from "./computer/supervisor";
- import type { ToolSession } from "./index";
-@@ -125,9 +126,6 @@ export function createComputerPrelude(
- ): EvalPreludeDefinition {
+ import {
+ 	type ComputerScreenshot,
+ 	type ComputerSessionSnapshot,
+@@ -204,9 +205,6 @@ export function createComputerPrelude(
  	const controller = createController(session);
+ 	const secureInputShown: SecureInputShown = { held: false, app: undefined };
  	const unregisterOwner = registerComputerController(session.getEvalKernelOwnerId?.() ?? undefined, controller);
 -	// Eval-first-use boundary: source/declaration assets stay unloaded until a
 -	// JavaScript or Python kernel actually asks for its enabled preludes.
 -	const { computerPreludeAssets } = require("./computer/prelude-definition");
- 	let closed = false;
- 	const lifetime: ComputerLifetime = {
- 		isClosed: () => closed,
+ 	session.registerDisposeCallback?.(() => {
+ 		unregisterOwner();
+ 		void controller.close();

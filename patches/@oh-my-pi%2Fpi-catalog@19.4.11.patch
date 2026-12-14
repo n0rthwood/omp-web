@@ -1,0 +1,41 @@
+diff --git a/src/provider-models/openai-compat.ts b/src/provider-models/openai-compat.ts
+index f1e0b61..4363df2 100644
+--- a/src/provider-models/openai-compat.ts
++++ b/src/provider-models/openai-compat.ts
+@@ -2406,6 +2406,21 @@ export function fetchOpenRouterChatModels(
+ type OpenRouterListingFields<TApi extends Api> = Pick<ModelSpec<TApi>, "kind" | "input"> &
+ 	Partial<Pick<ModelSpec<TApi>, "baseUrl" | "cost" | "contextWindow" | "maxTokens">>;
+ 
++/**
++ * Ids OpenRouter no longer serves on any listing endpoint but which the
++ * bundled catalog still ships. Chat rows are pruned by discovery itself; these
++ * are the non-chat ones that only an explicit static-slice filter can remove.
++ * Re-check against /models, /models?output_modalities=embeddings|rerank|decisions
++ * before adding or removing an entry.
++ */
++const OPENROUTER_RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
++	"inception/mercury-decide:free",
++	"liquid/lfm-2.5-embedding-350m:free",
++	"nvidia/llama-nemotron-embed-vl-1b-v2:free",
++	"nvidia/llama-nemotron-rerank-vl-1b-v2:free",
++	"nvidia/nemotron-3-embed-1b:free",
++]);
++
+ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+ 	const apiKey = config?.apiKey;
+ 	const baseUrl = (config?.baseUrl ?? OPENROUTER_BASE_URL).replace(/\/+$/g, "");
+@@ -2450,6 +2465,14 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
+ 	};
+ 	return {
+ 		providerId: "openrouter",
++		// Discovery prunes bundled chat rows OpenRouter retired, but it keeps
++		// non-chat rows (embedding/rerank/judge) additively merged — the
++		// retention filter only drops `kind === "chat"`. Drop the retired
++		// non-chat rows from the static slice here rather than rewriting the
++		// 12 MB minified catalog for a handful of ids (#179).
++		staticModels: (getBundledModels("openrouter") as ModelSpec<Api>[]).filter(
++			model => !OPENROUTER_RETIRED_MODEL_IDS.has(model.id),
++		),
+ 		// Hides legacy `openai-completions` cache rows; key-scoped because guardrails filter the roster.
+ 		cacheProviderId: resolveModelCacheProviderId("openrouter", { apiKey, baseUrl }),
+ 		// A keyed `/models` lists only guardrail-allowed models; bundled rows must not widen it.
