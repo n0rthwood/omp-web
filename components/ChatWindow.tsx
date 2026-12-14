@@ -69,6 +69,21 @@ interface Props {
   unlockAudio?: () => void;
 }
 
+/**
+ * Scroll position that lifts a dialog's bottom edge to `boundTop` (the composer
+ * bar's top edge). Already-visible dialogs keep their scroll position; dialogs
+ * taller than the available space still get bottom priority so the last row
+ * and Submit stay reachable above the composer.
+ */
+export function extensionDialogScrollTop(args: {
+  scrollTop: number;
+  dialogBottom: number;
+  boundTop: number;
+}): number {
+  const overflow = args.dialogBottom - args.boundTop;
+  return overflow > 0 ? args.scrollTop + overflow : args.scrollTop;
+}
+
 function phaseLabel(phase: AgentPhase, t: (key: string, params?: Record<string, string | number>) => string): string | null {
   if (phase?.kind === "running_tools") {
     // #143: the hint shows localized tool names, falling back to the raw id.
@@ -183,6 +198,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
 
   // --- #104 outline / scroll UI state (hook owns follow + history navigation) ---
   const chatRegionRef = useRef<HTMLDivElement | null>(null);
+  const composerBarRef = useRef<HTMLDivElement | null>(null);
   const [regionWidth, setRegionWidth] = useState(0);
   // Rail needs room for the transcript column AND the outline: below this
   // container width (also true when a side panel eats width on a wide screen)
@@ -435,11 +451,27 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   // Inline extension dialogs (ask questions) render at the end of the
   // transcript; bring them into view when they appear. History browsing
   // keeps the reader's position — the pending dialog waits host-side.
+  // The composer bar bounds the visible bottom: a tall form's last rows must
+  // land above it, not merely at the transcript's scroll end.
   useEffect(() => {
     if (!extensionDialog || historyBrowsing) return;
     const raf = window.requestAnimationFrame(() => {
       const container = scrollContainerRef.current;
-      if (container) container.scrollTop = container.scrollHeight;
+      if (!container) return;
+      const dialog = container.querySelector<HTMLElement>('[data-testid="extension-inline-dialog"], [data-testid="ask-inline-card"], [data-testid="plan-inline-card"]');
+      if (!dialog) {
+        container.scrollTop = container.scrollHeight;
+        return;
+      }
+      const dialogRect = dialog.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      const composerRect = composerBarRef.current?.getBoundingClientRect();
+      const boundTop = Math.min(composerRect?.top ?? containerRect.bottom, containerRect.bottom);
+      container.scrollTop = extensionDialogScrollTop({
+        scrollTop: container.scrollTop,
+        dialogBottom: dialogRect.bottom,
+        boundTop,
+      });
     });
     return () => window.cancelAnimationFrame(raf);
   }, [extensionDialog?.id, historyBrowsing, scrollContainerRef]);
@@ -1213,7 +1245,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
         </div>
       </div>
 
-      <div className="relative">
+      <div ref={composerBarRef} className="relative">
         <div
           style={{
             padding: `0 ${CHAT_COLUMN_PADDING}px`,

@@ -8,7 +8,7 @@ const jiti = createJiti(import.meta.url, {
   jsx: { runtime: "automatic" },
   tsconfigPaths: true,
 });
-const { ExtensionDialog } = await jiti.import("./ChatWindow.tsx");
+const { ExtensionDialog, extensionDialogScrollTop } = await jiti.import("./ChatWindow.tsx");
 const { applyInlineFormChoice, collectInlineFormData, InlineFormDialog, parseSafeFormHtml } = await jiti.import("./InlineFormDialog.tsx");
 const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
 
@@ -32,6 +32,11 @@ const codexResetRequest = {
     { label: "No", description: "Do not auto-redeem saved Codex resets." },
   ],
 };
+
+test("dialog arrival math lifts the bottom above the composer bound", () => {
+  assert.equal(extensionDialogScrollTop({ scrollTop: 120, dialogBottom: 900, boundTop: 720 }), 300);
+  assert.equal(extensionDialogScrollTop({ scrollTop: 120, dialogBottom: 700, boundTop: 720 }), 120);
+});
 
 test("renders select options that carry label/description objects without throwing", () => {
   const html = renderDialog(codexResetRequest);
