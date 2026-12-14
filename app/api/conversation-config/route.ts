@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { existsSync } from "node:fs";
 import { resolve } from "path";
-import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-access";
+import { getAllowedFileRoots, isExistingFilePathAllowed, isFilePathAllowed } from "@/lib/file-access";
 import {
   ConversationConfigError,
   applyConversationConfig,
@@ -23,6 +24,19 @@ async function requireAllowedCwd(rawCwd: string | null | undefined): Promise<{ c
   if (!rawCwd) return { error: NextResponse.json({ error: "cwd required" }, { status: 400, headers: NO_STORE }) };
   const cwd = resolve(rawCwd);
   const allowedRoots = await getAllowedFileRoots();
+  // Ordering is deliberate (#186 follow-up): the string allow-list check
+  // runs FIRST and answers identically (403) for existing and missing
+  // foreign paths, so existence of unlisted paths is never leaked. Only
+  // a path that IS allowed — e.g. a session cwd deleted after the session
+  // was created, which stays in the roots — gets the explicit 404 below.
+  // isExistingFilePathAllowed alone conflates "missing" with "outside"
+  // (and drops stale roots), which is what produced the bare 403.
+  if (!isFilePathAllowed(cwd, allowedRoots)) {
+    return { error: NextResponse.json({ error: "Access denied" }, { status: 403, headers: NO_STORE }) };
+  }
+  if (!existsSync(cwd)) {
+    return { error: NextResponse.json({ error: `cwd does not exist: ${cwd}` }, { status: 404, headers: NO_STORE }) };
+  }
   if (!isExistingFilePathAllowed(cwd, allowedRoots)) {
     return { error: NextResponse.json({ error: "Access denied" }, { status: 403, headers: NO_STORE }) };
   }

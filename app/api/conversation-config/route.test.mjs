@@ -4,8 +4,8 @@
 // can only forward the route with an allow-list row, asserted here too.
 // Individually runnable: bun test app/api/conversation-config/route.test.mjs
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 
@@ -19,7 +19,7 @@ mkdirSync(agentDir, { recursive: true });
 
 const { Settings } = await import("@oh-my-pi/pi-coding-agent");
 const { GET, PUT } = await import("./route.ts");
-const { allowFileRoot } = await import("@/lib/file-access");
+const { allowFileRoot, getAllowedFileRoots, isFilePathAllowed } = await import("@/lib/file-access");
 const { isProxyablePath } = await import("@/lib/machines/proxy-allowlist");
 
 const savedRuntime = globalThis.__ompRuntimePromise;
@@ -122,4 +122,40 @@ test("GET returns the layered snapshot; PUT persists with conflict protection", 
     defaults: { thinkingLevel: "off" },
   })));
   assert.equal(invalid.status, 400);
+});
+
+test("allowed-but-deleted cwd answers an explicit 404, not a bare 403 (#186 follow-up)", async () => {
+  // Under an allowed root but missing on disk (owner deleted the session
+  // directory; sessions still reference it).
+  const deletedUnderRoot = join(base, "deleted-proj");
+  const under = await json(await GET(getReq(`?cwd=${encodeURIComponent(deletedUnderRoot)}`)));
+  assert.equal(under.status, 404);
+  assert.equal(under.body.error, `cwd does not exist: ${deletedUnderRoot}`);
+
+  // The deleted directory IS the allowed root itself (roots are derived
+  // from session cwds, so a deleted session cwd stays listed as a string).
+  const deletedRoot = join(base, "gone-root");
+  allowFileRoot(deletedRoot);
+  const root = await json(await GET(getReq(`?cwd=${encodeURIComponent(deletedRoot)}`)));
+  assert.equal(root.status, 404);
+  assert.equal(root.body.error, `cwd does not exist: ${deletedRoot}`);
+});
+
+test("foreign paths answer 403 whether or not they exist (no existence leak)", async () => {
+  // Roots include real session cwds from this host, so probe for a path
+  // that is genuinely outside every root instead of assuming one.
+  const roots = await getAllowedFileRoots();
+  const missingForeign = ["/opt/omp186-foreign-proj", "/srv/omp186-foreign-proj", join(homedir(), "omp186-foreign-proj")]
+    .find((candidate) => !isFilePathAllowed(candidate, roots));
+  assert.ok(missingForeign, "expected a foreign-path candidate outside all roots");
+  const missing = await json(await GET(getReq(`?cwd=${encodeURIComponent(missingForeign)}`)));
+  assert.equal(missing.status, 403);
+  assert.equal(missing.body.error, "Access denied");
+
+  const existingForeign = ["/opt", "/srv", homedir(), "/usr"]
+    .find((candidate) => existsSync(candidate) && !isFilePathAllowed(candidate, roots));
+  assert.ok(existingForeign, "expected an existing foreign candidate outside all roots");
+  const existing = await json(await GET(getReq(`?cwd=${encodeURIComponent(existingForeign)}`)));
+  assert.equal(existing.status, 403);
+  assert.equal(existing.body.error, "Access denied");
 });

@@ -135,7 +135,12 @@ export function ConversationConfigEditor(props: Props) {
         cache: "no-store",
         signal,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        // Surface the server's own reason (e.g. "cwd does not exist: …"
+        // for a deleted session directory) instead of a bare HTTP code.
+        const body = await res.json().catch(() => null) as { error?: string } | null;
+        throw new Error(body?.error ?? `HTTP ${res.status}`);
+      }
       const snap = await res.json() as ConversationConfigSnapshot;
       if (signal?.aborted) return;
       setSnapshot(snap);
