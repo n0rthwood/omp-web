@@ -1,3 +1,35 @@
+omp-web (0.5.80) jammy; urgency=medium
+
+  * Prompt inspector and editing (#185): the rendered system prompt persists
+    to a session sidecar so dead sessions keep their full block view; the
+    transcript top and outline show the COMPLETE prompt; per-block editors
+    (block 1 replace-base + append, SDK-internal blocks append-only with an
+    honesty note); managed-key editors are writable before first save;
+    append-mode editors start from an EMPTY box — saving replaces the saved
+    append, with an explicit hint (owner-reported confusion fixed).
+  * Conversation settings (#186): aggregate editor in the composer mode row
+    (model / plan / thinking / tools, global+project scope) backed by
+    GET/PUT /api/conversation-config with layered snapshots and revision
+    conflict guards; new-chat controls seed from the server snapshot instead
+    of browser defaults; thinking "off" sync and :off selector round-trip
+    fixed; missing cwd now answers 404 with an explicit message instead of a
+    bare 403.
+  * Server-owned wait timing (#186): admittedAt/waitStartedAt unix-ms stamps
+    from the session host; the waiting clock survives reload/new tab
+    (measured 1.9s -> 8.2s continuous across a mid-wait reload).
+  * Turn latency stats (#186): journal-derived per-turn duration/TTFT/
+    provider/model/stopReason/retries and end-to-end tok/s
+    (usage.output / full duration), aggregated per session/project/model;
+    GET /api/session-latency; provider-strip chip + hover popover. Message-
+    level tok/s now uses the host meter (streaming) and real usage
+    (completed) — the fabricated client estimate that spiked after reload is
+    gone.
+  * Bounded history window widened: initial load 5 -> 60 entries, load-earlier
+    page 20 -> 60, cache v2 with 4MB/session caps (stale 5-entry windows are
+    discarded, not misread).
+
+ -- joysort <joysort@joysort.cn>  Sun, 14 Dec 2026 20:30:00 +0800
+
 omp-web (0.5.79) jammy; urgency=medium
 
   * Upgrade bundled @oh-my-pi SDK to 19.4.11 and the omp CLI to 19.6.0
