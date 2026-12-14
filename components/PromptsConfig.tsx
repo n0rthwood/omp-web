@@ -181,7 +181,7 @@ export const PromptsConfig = forwardRef<PromptsConfigHandle, Props>(function Pro
               </details>;
             })}
           </section>}
-          <h3>{t("prompts.systemBlocks")}</h3>{inspection.systemPromptBlocks?.length ? inspection.systemPromptBlocks.map((block, index) => <details className={styles.sourceDetails} key={index}><summary>{t("prompts.block")} {index + 1}</summary><pre>{block}</pre></details>) : <p>{t("prompts.unavailable")}</p>}
+          <h3>{t("prompts.systemBlocks")} <span className={styles.muted}>({t(inspection.blocksSource === "live" ? "prompts.blocksLive" : inspection.blocksSource === "persisted" ? "prompts.blocksPersisted" : "prompts.blocksJournal")})</span></h3>{inspection.systemPromptBlocks?.length ? inspection.systemPromptBlocks.map((block, index) => <details className={styles.sourceDetails} key={index}><summary>{t("prompts.block")} {index + 1}</summary><pre>{block}</pre></details>) : <p>{t("prompts.unavailable")}</p>}
           <h3>{t("prompts.instructions")}</h3>{inspection.instructions.map((message, index) => <details className={styles.sourceDetails} key={message.id ?? index}><summary>{message.source} · {message.role}</summary><pre>{message.content}</pre><button onClick={() => requestLeave(() => setView("injections"))}>{t("prompts.availableInjectionControls")}</button></details>)}
           <button onClick={() => setView("defaults")}>{t("prompts.editDefaults")}</button></>}
       </section> : loading && !catalog ? <p>{t("prompts.loading")}</p> : catalog && <>

@@ -64,6 +64,7 @@ import type { SessionTransport } from "./transport";
 import type { WebUiDecoration } from "./ui-decoration";
 import { inheritPromptProfile, type ManagedPromptProfile } from "../../lib/prompt-store";
 import { afterPlanApprovalText } from "../../lib/prompt-runtime";
+import { writePromptBlocksSidecar } from "../../lib/prompt-blocks";
 
 const MAX_SUBAGENT_HISTORY = 128;
 
@@ -499,6 +500,25 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   let autoTitleInFlight = false;
   let forceEmptySystemPrompt = false;
   let disposed = false;
+  let promptBlocksCaptured = false;
+  /**
+   * #185: persist rendered system blocks next to the journal so the prompts
+   * inspector can serve them after this host exits. First capture happens at
+   * the first agent_start, when the per-turn before_agent_start override
+   * (managed append etc.) is live in session.systemPrompt; get_prompt_inspection
+   * refreshes it. Failures never break the session.
+   */
+  function capturePromptBlocks(force = false): void {
+    if (promptBlocksCaptured && !force) return;
+    try {
+      const sessionFile = sessionManager.getSessionFile() ?? session.sessionFile;
+      if (!sessionFile) return;
+      const blocks = [...session.systemPrompt];
+      if (blocks.length === 0) return;
+      writePromptBlocksSidecar(sessionFile, blocks);
+      promptBlocksCaptured = true;
+    } catch { /* inspector nicety only; never fail the turn */ }
+  }
 
   // #175 idle recap: timer + ephemeral side turn, armed on terminal
   // agent_end, cancelled by any activity (prompt, agent_start, compaction,
@@ -1257,6 +1277,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
 
         switch (type) {
           case "get_prompt_inspection":
+            capturePromptBlocks(true);
             respondSuccess(id, type, {
               systemPromptBlocks: [...session.systemPrompt],
               profile: options.promptProfile?.marker ?? null,
@@ -1534,6 +1555,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       // hours-old recap on a later mount.
       recap.cancel();
       recap.clearBuffered();
+      capturePromptBlocks();
     } else if (type === "agent_end") {
       recap.arm();
     } else if (type === "auto_compaction_start") {

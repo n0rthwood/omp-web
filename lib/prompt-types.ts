@@ -37,6 +37,7 @@ export interface PromptProfileMarker {
   digest: string;
   savedAt: string;
 }
+export type PromptBlocksSource = "live" | "persisted" | "journal";
 export interface PromptInspection {
   sessionId: string;
   profile: PromptProfileMarker | null;
@@ -44,6 +45,8 @@ export interface PromptInspection {
   /** Raw pinned sources: returned only by the admin-owned inspector endpoint. */
   managedValues?: PromptValues | null;
   systemPromptBlocks: string[] | null;
+  /** Where systemPromptBlocks came from (#185): live host, persisted sidecar, or journal fallback (blocks null). */
+  blocksSource?: PromptBlocksSource;
   observation: string;
   instructions: Array<{ id?: string; role: string; source: string; content: string }>;
   note?: string;
