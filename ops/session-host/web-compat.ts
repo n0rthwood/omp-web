@@ -23,10 +23,10 @@ import {
   readRpcSubagentTranscript,
   RpcSubagentRegistry,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
-import { isRpcSessionSettled } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
+import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import type { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
@@ -968,10 +968,10 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       interruptMode: session.interruptMode,
       sessionName: session.sessionName,
       queuedMessageCount: session.queuedMessageCount,
-      hasPendingAsyncWork: session.hasPendingAsyncWork(),
+      hasPendingAsyncWork: session.wakeSources !== undefined,
       // The SDK's goal-turn probe lives inside runRpcMode; session_settled
       // frames close any goal-scheduled gap the host cannot see here.
-      isSettled: isRpcSessionSettled(session),
+      isSettled: isSessionSettled(session),
       todoPhases: session.getTodoPhases(),
       fastModeEnabled: session.isFastModeEnabled(),
       // TUI composer parity (interactive-mode.ts#tokenRateLabel): the

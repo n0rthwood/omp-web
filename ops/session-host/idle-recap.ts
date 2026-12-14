@@ -23,17 +23,17 @@ const RECAP_IDLE_DEFAULT_SECONDS = 240;
 /**
  * Inline copy of the SDK recap prompt template:
  * node_modules/@oh-my-pi/pi-coding-agent/src/prompts/system/recap-user.md
- * (SDK 18.10.4). Rendered with the same pi-utils `prompt.render` the TUI uses,
+ * (SDK 19.4.11). Rendered with the same pi-utils `prompt.render` the TUI uses,
  * so the wire prompt matches the terminal byte-for-byte.
  */
 const RECAP_USER_TEMPLATE = `<recap>
 User stepped away; returning. Recap: <40 words, 1–2 plain sentences, no markdown. Lead: overall goal, current task; then one next action. Skip: root-cause narrative, fix internals, secondary to-dos, em-dash tangents.
-{{#if goal}}
+{% if goal %}
 Overall goal: {{goal}}
-{{/if}}
-{{#if task}}
+{% endif %}
+{% if task %}
 Active task: {{task}}
-{{/if}}
+{% endif %}
 </recap>`;
 
 export interface IdleRecapOptions {

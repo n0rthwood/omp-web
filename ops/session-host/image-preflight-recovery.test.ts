@@ -335,7 +335,7 @@ async function runTurn(options: {
 		enableMCP: false,
 		enableLsp: false,
 		skipPythonPreflight: true,
-		cacheWarming: false,
+		cacheWarming: "off",
 		autoTitle: false,
 	});
 	modelRegistry.registerProvider(

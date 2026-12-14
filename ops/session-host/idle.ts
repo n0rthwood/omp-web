@@ -9,7 +9,7 @@
  * and a reaped host would lose the recap it still owes).
  */
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
-import { isRpcSessionSettled } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
+import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import type { SessionTransport } from "./transport";
 
 const DEFAULT_IDLE_MS = 10 * 60 * 1000;
@@ -48,7 +48,13 @@ export function startIdleReaper(options: IdleReaperOptions): IdleReaper {
 
   function active(): boolean {
     return (
-      !isRpcSessionSettled(options.session)
+      !isSessionSettled(options.session)
+      // isSessionSettled dropped the old isRpcSessionSettled async-work leg
+      // (SDK 19.4.11 folds it into isRunActive for a paused run); a reaped
+      // host would kill owner-scoped background jobs outright, so the
+      // reaper keeps that leg via the upstream wake-source surface
+      // (rpc-mode.ts get_state: `session.wakeSources !== undefined`).
+      || options.session.wakeSources !== undefined
       || options.transport.hasOpenPrompt()
       || options.hasLiveSubagents()
       || options.session.isBashRunning

@@ -320,6 +320,7 @@ export const zhCNLocale: LocalePlugin = {
     "toolName.ida": "IDA 分析",
     "toolName.eval": "代码执行",
     "toolName.github": "GitHub",
+    "toolName.gitlab": "GitLab",
     "toolName.glob": "文件匹配",
     "toolName.grep": "搜索",
     "toolName.find": "语义查找",

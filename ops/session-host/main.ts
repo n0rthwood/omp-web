@@ -184,7 +184,7 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
 
   // Some extensions access the SDK's global theme even outside the terminal UI.
-  await initTheme(false);
+  initTheme();
   const agentDir = getAgentDir();
   // Foreign-lease probe before first write (contract §5: "Host probes same way
   // before first write"). A live foreign holder (TUI/CLI, or another web

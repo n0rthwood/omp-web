@@ -1,9 +1,9 @@
 import {
-  getAvailableThemes,
+  getAvailableThemesWithPaths,
   getResolvedThemeColors,
   getThemeExportColors,
   isLightTheme,
-} from "@oh-my-pi/pi-tui/theme";
+} from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { Settings } from "@oh-my-pi/pi-coding-agent";
 import { getOmpSetting } from "@/lib/omp-setting-access";
 import type { WebThemeConfig, WebThemePalette } from "@/lib/settings-api";
@@ -263,6 +263,6 @@ export async function getWebThemeConfig(settings: Settings): Promise<WebThemeCon
 }
 
 export async function getAvailableWebThemes(): Promise<Array<{ name: string; colorScheme: "dark" | "light" }>> {
-  const names = await getAvailableThemes();
-  return names.map((name) => ({ name, colorScheme: isLightTheme(name) ? "light" : "dark" }));
+  const themes = await getAvailableThemesWithPaths();
+  return themes.map(({ name }) => ({ name, colorScheme: isLightTheme(name) ? "light" : "dark" }));
 }

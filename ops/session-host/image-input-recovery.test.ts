@@ -166,7 +166,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
 		},
 		{ storage },
 	);
-	const store = storage.authStore as SqliteAuthCredentialStore;
+	const store = await SqliteAuthCredentialStore.open(join(scratchRoot, "agent.db"));
 	const authStorage = new AuthStorage(store);
 	authStorage.keys.setRuntime("openai-codex", "test-key");
 	authStorage.keys.setRuntime("anthropic", "test-key");

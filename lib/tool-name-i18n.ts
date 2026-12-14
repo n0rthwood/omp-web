@@ -30,6 +30,7 @@ export const LOCALIZED_TOOL_NAMES = [
   "ida",
   "eval",
   "github",
+  "gitlab",
   "glob",
   "grep",
   "find",

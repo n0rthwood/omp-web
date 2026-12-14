@@ -320,6 +320,7 @@ export const enLocale: LocalePlugin = {
     "toolName.ida": "ida",
     "toolName.eval": "eval",
     "toolName.github": "github",
+    "toolName.gitlab": "gitlab",
     "toolName.glob": "glob",
     "toolName.grep": "grep",
     "toolName.find": "find",

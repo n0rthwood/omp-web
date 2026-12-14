@@ -8,13 +8,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { startIdleReaper } from "./idle.ts";
 
-/** Minimal surface isRpcSessionSettled + the reaper's own guards read. */
+/** Minimal surface isSessionSettled + the reaper's own guards read. */
 function settledSession() {
   return {
+    isRunActive: false,
     isStreaming: false,
     hasAdmittedSubmission: false,
     queuedMessageCount: 0,
-    hasPendingAsyncWork: () => false,
+    wakeSources: undefined,
     isBashRunning: false,
     isCompacting: false,
   };

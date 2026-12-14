@@ -12,46 +12,33 @@
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
+	ExtensionTheme,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import type { ThemeBg, ThemeColor } from "@oh-my-pi/pi-tui/theme";
-import { Theme } from "@oh-my-pi/pi-coding-agent";
-import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@oh-my-pi/pi-tui";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { randomUUID } from "crypto";
 import { createHeadlessCustomUiTui, DEFAULT_CUSTOM_UI_COLUMNS } from "../../lib/custom-ui-terminal";
 import type { ExtensionUiResponse, ExtensionWidgetItem } from "../../lib/types";
 
-// Extensions require a complete Theme, while the web UI applies its own styling.
-class PlainTextTheme extends Theme {
-	constructor() {
-		super(
-			{ thinkingXhigh: "" } as Record<ThemeColor, string | number>,
-			{} as Record<ThemeBg, string | number>,
-			"truecolor",
-			"unicode",
-			{},
-		);
-	}
-
-	override fg(color: ThemeColor, text: string): string { return text; }
-	override bg(color: ThemeBg, text: string): string { return text; }
-	override bold(text: string): string { return text; }
-	override italic(text: string): string { return text; }
-	override underline(text: string): string { return text; }
-	override inverse(text: string): string { return text; }
-	override strikethrough(text: string): string { return text; }
-	override getFgAnsi(): string { return ""; }
-	override getBgAnsi(): string { return ""; }
-	override getThinkingBorderColor(): (text: string) => string {
-		return (text) => text;
-	}
-	override getBashModeBorderColor(): (text: string) => string { return (text) => text; }
-}
-
-const PLAIN_TEXT_THEME = new PlainTextTheme();
-const CUSTOM_UI_KEYBINDINGS = new TuiKeybindingsManager(TUI_KEYBINDINGS);
+// Extensions require a complete Theme, while the web UI applies its own styling:
+// PLAIN_THEME passes text through unstyled; the attribute helpers the old
+// PlainTextTheme overrode stay identity functions (ExtensionTheme = pi-tui
+// Theme + bold/italic/underline/strikethrough/inverse).
+const PLAIN_TEXT_THEME: ExtensionTheme = {
+	...PLAIN_THEME,
+	bold: (text) => text,
+	italic: (text) => text,
+	underline: (text) => text,
+	strikethrough: (text) => text,
+	inverse: (text) => text,
+};
+// In-memory manager: keybinding defaults are built into the manager now
+// (its KEYBINDINGS spreads TUI_KEYBINDINGS), unlike the old pi-tui
+// constructor which took the definitions map.
+const CUSTOM_UI_KEYBINDINGS = KeybindingsManager.inMemory();
 
 type PendingUiResponse = {
 	resolve: (response: ExtensionUiResponse) => void;
@@ -360,7 +347,8 @@ export function decorateWebUiContext(
 	ctx.setFooter = () => {};
 	ctx.setHeader = () => {};
 	ctx.addAutocompleteProvider = () => {};
-	ctx.setEditorComponent = () => {};
+	// ctx.setEditorComponent was removed upstream (replaced by ctx.ui.composer
+	// hooks); the web host has no composer to customize, so nothing to stub.
 	ctx.getToolsExpanded = () => false;
 	ctx.setToolsExpanded = () => {};
 	ctx.onTerminalInput = () => () => {};

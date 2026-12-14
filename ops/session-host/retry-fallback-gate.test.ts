@@ -186,6 +186,10 @@ async function createHarness(
 		runAutoCompaction: async () => ({ continuationScheduled: false }),
 		shakeForRequestBodyReadTimeout: async () => false,
 		withBashBranchTransition: <T>(operation: () => T) => operation(),
+		localProtocolOptions: () => ({
+			getArtifactsDir: () => sessionManager.getArtifactsDir(),
+			getSessionId: () => sessionManager.getSessionId(),
+		}),
 	} satisfies TurnRecoveryHost;
 
 	if (options.credentialFor) {
