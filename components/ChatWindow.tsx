@@ -622,6 +622,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
       onAudioUnlock={unlockAudio}
       draftKey={session?.id ?? (newSessionCwd ? `new:${newSessionCwd}` : undefined)}
       cwd={session?.cwd ?? newSessionCwd}
+      sessionId={session?.id ?? null}
       onUploadFiles={uploadSessionFiles}
     />
   );

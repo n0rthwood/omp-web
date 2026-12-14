@@ -42,6 +42,7 @@ export interface AttachedImage {
   previewUrl: string; // object URL for display
 }
 
+import { ConversationConfigEditor } from "./ConversationConfigEditor";
 interface ModelOption {
   provider: string;
   modelId: string;
@@ -517,6 +518,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   onPromptWithStreamingBehavior,
   draftKey,
   cwd,
+  sessionId,
   contextUsage,
   tokensPerSecond,
   onUploadFiles,
@@ -529,6 +531,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const [modelFilter, setModelFilter] = useState("");
   const [toolDropdownOpen, setToolDropdownOpen] = useState(false);
   const [thinkingDropdownOpen, setThinkingDropdownOpen] = useState(false);
+  const [conversationConfigOpen, setConversationConfigOpen] = useState(false);
   const [controlsMenuOpen, setControlsMenuOpen] = useState(false);
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>(() => (
     draftKey ? draftImagesToAttachedImages(getDraft(draftKey)?.images) : []
@@ -1154,6 +1157,10 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     : null;
 
   const planModeEnabled = planMode?.enabled ?? false;
+  // #186: an explicit null planMode means "server state still loading" —
+  // render a neutral placeholder, never a guessed Execute/Plan toggle.
+  // (undefined keeps the legacy bare-composer rendering.)
+  const planModeLoading = planMode === null;
   const planModeAvailable = planMode?.available ?? true;
   const planModePlanFile = planModeEnabled ? planMode?.planFilePath : undefined;
 
@@ -1690,12 +1697,16 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   const compactResultText = compactResult
     ? `${compactResult.reason && compactResult.reason !== "manual" ? `${compactResult.reason[0].toUpperCase()}${compactResult.reason.slice(1)} ` : t("chat.compacted")} ${formatTokenCount(compactResult.tokensBefore)} -> ${formatTokenCount(compactResult.estimatedTokensAfter)} tokens (${t("chat.tokensSaved", { saved: formatTokenCount(compactSavedTokens) })})`
     : null;
-  const thinkingDisplayLabel = (() => {
+  // #186: null thinking/tools = server state still loading — show "…",
+  // never a browser-guessed level/preset.
+  const thinkingDisplayLabel = thinkingLevel === null ? "…" : (() => {
     const lvl = thinkingLevel ?? "auto";
     if (lvl === "auto" || !thinkingLevelMap) return lvl;
     return thinkingLevelMap[lvl] ?? lvl;
   })();
-  const toolPresetLabel = Object.entries(TOOL_PRESET_MAP).find(([, v]) => v === (toolPreset ?? "default"))?.[0] ?? "default";
+  const toolPresetLabel = toolPreset === null
+    ? "…"
+    : (Object.entries(TOOL_PRESET_MAP).find(([, v]) => v === (toolPreset ?? "default"))?.[0] ?? "default");
 
   // Close dropdowns on outside click
   useEffect(() => {
@@ -2479,11 +2490,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
           <button
             type="button"
             onClick={() => onSetPlanMode?.(!planModeEnabled)}
-            disabled={!onSetPlanMode || !planModeAvailable}
+            disabled={!onSetPlanMode || !planModeAvailable || planModeLoading}
             aria-pressed={planModeEnabled}
-            title={!planModeAvailable
-              ? t("chat.planModeUnavailable")
-              : planModeEnabled ? t("chat.planModeExitHint") : t("chat.planModeEnterHint")}
+            aria-busy={planModeLoading || undefined}
+            title={planModeLoading
+              ? t("chat.modeLoading")
+              : !planModeAvailable
+                ? t("chat.planModeUnavailable")
+                : planModeEnabled ? t("chat.planModeExitHint") : t("chat.planModeEnterHint")}
             style={{
               display: "inline-flex", alignItems: "center", gap: 5,
               padding: "3px 10px",
@@ -2492,7 +2506,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               background: planModeEnabled ? "color-mix(in srgb, var(--accent) 12%, transparent)" : "none",
               color: planModeEnabled ? "var(--accent)" : "var(--text-muted)",
               fontSize: 11, fontWeight: 600, letterSpacing: "0.01em",
-              cursor: onSetPlanMode && planModeAvailable ? "pointer" : "not-allowed",
+              cursor: onSetPlanMode && planModeAvailable && !planModeLoading ? "pointer" : "not-allowed",
               opacity: planModeAvailable ? 1 : 0.55,
               transition: "background 0.12s, color 0.12s, border-color 0.12s",
             }}
@@ -2505,8 +2519,28 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                 boxShadow: planModeEnabled ? "0 0 6px color-mix(in srgb, var(--accent) 60%, transparent)" : "none",
               }}
             />
-            {planModeEnabled ? t("chat.planModeOn") : t("chat.modeExecute")}
+            {planModeLoading ? t("chat.modeLoading") : planModeEnabled ? t("chat.planModeOn") : t("chat.modeExecute")}
           </button>
+          {cwd && (
+            <button
+              type="button"
+              onClick={() => setConversationConfigOpen(true)}
+              title={t("chat.conversationSettings")}
+              aria-label={t("chat.conversationSettings")}
+              style={{
+                display: "inline-flex", alignItems: "center", gap: 5,
+                padding: "3px 10px", border: "1px solid var(--border)", borderRadius: 999,
+                background: "none", color: "var(--text-muted)", fontSize: 11, fontWeight: 600, letterSpacing: "0.01em",
+              }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <line x1="4" y1="7" x2="20" y2="7" /><circle cx="9" cy="7" r="2" fill="var(--bg)" />
+                <line x1="4" y1="12" x2="20" y2="12" /><circle cx="15" cy="12" r="2" fill="var(--bg)" />
+                <line x1="4" y1="17" x2="20" y2="17" /><circle cx="7" cy="17" r="2" fill="var(--bg)" />
+              </svg>
+              {t("chat.conversationSettings")}
+            </button>
+          )}
           {planModePlanFile && (
             <span
               style={{ fontSize: 10.5, color: "var(--text-dim)", fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}
@@ -2516,6 +2550,18 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             </span>
           )}
         </div>
+
+        <ConversationConfigEditor
+          open={conversationConfigOpen}
+          onClose={() => setConversationConfigOpen(false)}
+          cwd={cwd ?? null}
+          sessionId={sessionId ?? null}
+          modelList={modelList}
+          onModelChange={onModelChange}
+          onThinkingLevelChange={onThinkingLevelChange}
+          onToolPresetChange={onToolPresetChange}
+          onSetPlanMode={onSetPlanMode}
+        />
 
         {/* Bash mode status label */}
         {bashMode && (
@@ -2953,7 +2999,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               <div ref={thinkingDropdownRef} style={{ position: "relative" }}>
                 <button
                   onClick={() => !isStreaming && setThinkingDropdownOpen((v) => !v)}
-                  disabled={isStreaming}
+                  disabled={isStreaming || thinkingLevel === null}
                    title={t("chat.changeReasoning", { level: thinkingDisplayLabel })}
                    aria-label={t("chat.changeReasoningLabel")}
                   style={{
@@ -3040,7 +3086,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               <div ref={toolDropdownRef} style={{ position: "relative" }}>
                 <button
                   onClick={() => !isStreaming && setToolDropdownOpen((v) => !v)}
-                  disabled={isStreaming}
+                  disabled={isStreaming || toolPreset === null}
                    title={t("chat.changeToolPreset") + `: ${toolPresetLabel}`}
                    aria-label={t("chat.changeToolPreset")}
                   style={{
