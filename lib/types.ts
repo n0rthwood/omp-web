@@ -228,6 +228,10 @@ export type ExtensionUiRequest =
       options: ExtensionUiSelectItem[];
       timeout?: number;
       expiresAt?: number;
+      initialIndex?: number;
+      selectionMarker?: "radio" | "checkbox";
+      checkedIndices?: number[];
+      markableCount?: number;
     }
   | {
       type: "extension_ui_request";

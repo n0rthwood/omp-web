@@ -51,3 +51,59 @@ test("still renders plain-string select options", () => {
   assert.match(html, />Alpha</);
   assert.match(html, />Beta</);
 });
+
+test("renders as an in-flow transcript block, not a full-screen overlay", () => {
+  const html = renderDialog({
+    type: "extension_ui_request",
+    id: "select-inline",
+    method: "select",
+    title: "Context\n\nWhich region?",
+    options: ["Alpha", "Beta"],
+  });
+  assert.match(html, /data-testid="extension-inline-dialog"/);
+  assert.match(html, /Which region\?/);
+  assert.doesNotMatch(html, /position:absolute/);
+  assert.doesNotMatch(html, /aria-modal/);
+});
+
+test("radio selects mark the preselected row", () => {
+  const html = renderDialog({
+    type: "extension_ui_request",
+    id: "select-radio",
+    method: "select",
+    title: "Pick one",
+    options: ["Alpha", "Beta"],
+    selectionMarker: "radio",
+    initialIndex: 1,
+  });
+  assert.match(html, /○ Alpha/);
+  assert.match(html, /● Beta/);
+});
+
+test("checkbox selects mark checked rows and leave the Done row plain", () => {
+  const html = renderDialog({
+    type: "extension_ui_request",
+    id: "select-checkbox",
+    method: "select",
+    title: "(1 selected) Pick many",
+    options: ["Alpha", "Beta", "✓ Done selecting"],
+    selectionMarker: "checkbox",
+    checkedIndices: [1],
+    markableCount: 2,
+  });
+  assert.match(html, /☐ Alpha/);
+  assert.match(html, /☑ Beta/);
+  assert.match(html, />✓ Done selecting</);
+});
+
+test("input dialogs (ask free-text / Other answers) render inline with their placeholder", () => {
+  const html = renderDialog({
+    type: "extension_ui_request",
+    id: "input-other",
+    method: "input",
+    title: "Which region?",
+    placeholder: "Type your own",
+  });
+  assert.match(html, /data-testid="extension-inline-dialog"/);
+  assert.match(html, /placeholder="Type your own"/);
+});

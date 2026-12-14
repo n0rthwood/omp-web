@@ -143,3 +143,31 @@ test("a timed-out select settles its default and tells the browser to close", as
   assert.ok(cancel, "browser gets the wrapper-consumed dismissal");
   assert.equal(cancel.targetId, hostFrames[0].id);
 });
+
+test("formDialog is hidden so the ask tool falls back to decorated field-by-field selects", async () => {
+  const frames = [];
+  const sdkContext = {};
+  // The SDK RPC context exposes formDialog as an always-present prototype
+  // getter; the ask tool prefers it over its field-by-field fallback.
+  Object.defineProperty(sdkContext, "formDialog", {
+    configurable: true,
+    get: () => () => Promise.resolve(undefined),
+  });
+  assert.equal(typeof sdkContext.formDialog, "function", "getter present before decoration");
+  const decoration = decorateWebUiContext(sdkContext, (frame) => frames.push(frame));
+  assert.equal(sdkContext.formDialog, undefined, "decoration shadows the getter with undefined");
+
+  // A fallback-style radio select round-trips its presentation options.
+  const pending = sdkContext.select("Context\n\nPick one?", ["Alpha", "Beta"], {
+    selectionMarker: "radio",
+    initialIndex: 1,
+    outline: true,
+    helpText: "navigate",
+  });
+  await until(() => frames.length === 1, "fallback select frame emission");
+  assert.equal(frames[0].method, "select");
+  assert.equal(frames[0].selectionMarker, "radio");
+  assert.equal(frames[0].initialIndex, 1);
+  decoration.resolveResponse(frames[0].id, { type: "extension_ui_response", id: frames[0].id, value: "Beta" });
+  assert.equal(await pending, "Beta");
+});

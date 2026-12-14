@@ -243,7 +243,16 @@ export function decorateWebUiContext(
 
 	ctx.select = (title: string, options: ExtensionUISelectItem[], opts?: ExtensionUIDialogOptions) =>
 		requestExtensionUi(
-			{ method: "select", title, options, ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+			{
+				method: "select",
+				title,
+				options,
+				...(opts?.timeout ? { timeout: opts.timeout } : {}),
+				...(opts?.initialIndex !== undefined ? { initialIndex: opts.initialIndex } : {}),
+				...(opts?.selectionMarker !== undefined ? { selectionMarker: opts.selectionMarker } : {}),
+				...(opts?.checkedIndices !== undefined ? { checkedIndices: [...opts.checkedIndices] } : {}),
+				...(opts?.markableCount !== undefined ? { markableCount: opts.markableCount } : {}),
+			},
 			undefined,
 			(response) => "value" in response ? response.value : undefined,
 			opts?.timeout,
@@ -298,6 +307,19 @@ export function decorateWebUiContext(
 				opts?.timeout,
 				opts?.signal,
 			),
+	});
+
+	// The web tier has no HTML-form surface, so hide the SDK RPC context's
+	// formDialog (a prototype getter that always returns a function). Without
+	// this, the ask tool prefers formDialog over its field-by-field fallback
+	// and emits a method:"form" frame (raw HTML) that no client union member
+	// handles — the question renders nothing and the turn hangs until the ask
+	// timeout. With formDialog undefined, ask walks its fields through the
+	// decorated select/input/editor above, answered via this same channel.
+	Object.defineProperty(ctx, "formDialog", {
+		configurable: true,
+		writable: true,
+		value: undefined,
 	});
 
 	ctx.notify = (message: string, type?: "info" | "warning" | "error") => {

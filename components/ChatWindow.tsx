@@ -431,6 +431,18 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     playDoneSoundRef.current();
   }, [extensionDialog]);
 
+  // Inline extension dialogs (ask questions) render at the end of the
+  // transcript; bring them into view when they appear. History browsing
+  // keeps the reader's position — the pending dialog waits host-side.
+  useEffect(() => {
+    if (!extensionDialog || historyBrowsing) return;
+    const raf = window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (container) container.scrollTop = container.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [extensionDialog?.id, historyBrowsing, scrollContainerRef]);
+
   // Register the abort handler for the global Esc shortcut
   useEffect(() => {
     registerAbortHandler(sessionBusy ? handleAbort : null);
@@ -680,12 +692,6 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
         </div>
       )}
 
-      {extensionDialog && extensionDialog.method !== "ask" && extensionDialog.method !== "plan_review" && (
-        <ExtensionDialog
-          request={extensionDialog}
-          onRespond={respondToExtensionUi}
-        />
-      )}
 
       {extensionCustomUi && (
         <ExtensionCustomPanel
@@ -1133,6 +1139,13 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               />
             )}
 
+            {extensionDialog && extensionDialog.method !== "ask" && extensionDialog.method !== "plan_review" && (
+              <ExtensionDialog
+                request={extensionDialog}
+                onRespond={respondToExtensionUi}
+              />
+            )}
+
             {(extensionDialog?.method === "ask" || extensionDialog?.method === "plan_review") && (
               <div
                 data-testid={extensionDialog.method === "plan_review" ? "plan-inline-card" : "ask-inline-card"}
@@ -1350,31 +1363,19 @@ export function ExtensionDialog({
 
   return (
     <div
+      data-testid="extension-inline-dialog"
+      role="group"
+      aria-label={request.title}
       style={{
-        position: "absolute",
-        inset: 0,
-        zIndex: 90,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 20,
-        background: "rgba(0,0,0,0.18)",
+        margin: "10px 0",
+        border: "1px solid var(--border)",
+        borderRadius: 8,
+        background: "var(--bg)",
+        overflow: "hidden",
       }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        style={{
-          width: "min(560px, 100%)",
-          border: "1px solid var(--border)",
-          borderRadius: 8,
-          background: "var(--bg)",
-          boxShadow: "0 20px 60px rgba(0,0,0,0.28)",
-          overflow: "hidden",
-        }}
-      >
         <div style={{ padding: "12px 14px", borderBottom: "1px solid var(--border)" }}>
-          <div style={{ color: "var(--text)", fontSize: 14, fontWeight: 650 }}>{request.title}</div>
+          <div style={{ color: "var(--text)", fontSize: 14, fontWeight: 650, whiteSpace: "pre-wrap" }}>{request.title}</div>
           <div style={{ marginTop: 3, color: "var(--text-dim)", fontSize: 11, fontFamily: "var(--font-mono)" }}>{t("chat.extensionRequest")}</div>
         </div>
 
@@ -1387,6 +1388,12 @@ export function ExtensionDialog({
               {request.options.map((option, index) => {
                 const label = typeof option === "string" ? option : option.label;
                 const description = typeof option === "string" ? undefined : option.description;
+                const markable = request.markableCount === undefined || index < request.markableCount;
+                const marker = !markable ? "" : request.selectionMarker === "checkbox"
+                  ? (request.checkedIndices?.includes(index) ? "☑ " : "☐ ")
+                  : request.selectionMarker === "radio"
+                    ? (index === request.initialIndex ? "● " : "○ ")
+                    : "";
                 return (
                   <button
                     key={`${label}:${index}`}
@@ -1403,7 +1410,7 @@ export function ExtensionDialog({
                       fontSize: 13,
                     }}
                   >
-                    <span style={{ display: "block" }}>{label}</span>
+                    <span style={{ display: "block" }}>{marker}{label}</span>
                     {description && (
                       <span style={{ display: "block", marginTop: 3, color: "var(--text-muted)", fontSize: 11, lineHeight: 1.45 }}>
                         {description}
@@ -1508,7 +1515,6 @@ export function ExtensionDialog({
           ) : null}
         </div>
       </div>
-    </div>
   );
 }
 
