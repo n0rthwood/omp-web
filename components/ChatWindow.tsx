@@ -1156,7 +1156,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                 content is hidden from the transcript body. Global agent
                 activity still shows in the header controls + composer. */}
             {!historyBrowsing && streamState.isStreaming && streamState.streamingMessage && (
-              <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} />
+              <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming tokensPerSecond={tokensPerSecond} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} />
             )}
 
             {!historyBrowsing && agentRunning && !streamState.streamingMessage && agentPhase && (

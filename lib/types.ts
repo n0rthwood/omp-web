@@ -68,6 +68,10 @@ export interface AssistantMessage {
   stopReason?: string;
   errorMessage?: string;
   timestamp?: number;
+  /** SDK-measured generation duration (ms, performance-clock) on journal records. */
+  duration?: number;
+  /** SDK-measured time to first token (ms) on journal records. */
+  ttft?: number;
   usage?: {
     input: number;
     output: number;
