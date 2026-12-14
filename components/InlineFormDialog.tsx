@@ -450,6 +450,7 @@ export function InlineFormDialog({ request, onRespond }: {
     const style = BLOCK_TAGS.has(node.tag) ? { display: "block", margin: node.tag === "p" ? "7px 0" : undefined, lineHeight: 1.5 } : undefined;
     if (node.tag === "fieldset") return <fieldset key={index} style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "8px 10px", margin: "8px 0" }}>{children}</fieldset>;
     if (node.tag === "legend") return <legend key={index} style={{ padding: "0 5px", color: "var(--text)", fontWeight: 650 }}>{children}</legend>;
+    if (node.tag === "label") return <label key={index} style={{ display: "block", cursor: "pointer" }}>{children}</label>;
     return <span key={index} style={style}>{children}</span>;
   };
 

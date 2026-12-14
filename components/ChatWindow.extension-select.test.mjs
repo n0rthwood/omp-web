@@ -119,13 +119,14 @@ test("form dialogs render an inline safe surface without injecting raw HTML", ()
           type: "extension_ui_request",
           id: "form-safe",
           method: "form",
-          html: "<form><script>alert(1)</script><input name=\"color\" /></form>",
+          html: "<form><script>alert(1)</script><label><input type=\"radio\" name=\"color\" value=\"red\" checked>Red</label></form>",
         },
         onRespond: () => {},
       }),
     ),
   );
   assert.match(html, /data-testid="extension-inline-dialog"/);
+  assert.match(html, /<label/);
   assert.doesNotMatch(html, /alert\\(1\\)/);
   assert.doesNotMatch(html, /<script/);
 });
