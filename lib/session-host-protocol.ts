@@ -108,6 +108,19 @@ export interface HostRecapFrame {
 	sessionId: string;
 }
 
+/**
+ * Server-owned wait timing (#186 feature B): pushed by the session host on
+ * every admission/segment change, BEFORE the SDK frame that caused it, so a
+ * client handling that frame already holds the segment start. `get_state`
+ * carries the same values for reload/new-tab/reconnect snapshots. Nulls mean
+ * "no prompt admitted / no model-wait segment active".
+ */
+export interface HostWaitTimingFrame {
+	type: "host_wait_timing";
+	admittedAt: number | null;
+	waitStartedAt: number | null;
+}
+
 export function isHostJournalAnchor(value: unknown): value is HostJournalAnchor {
 	if (typeof value !== "object" || value === null) return false;
 	const anchor = value as Record<string, unknown>;

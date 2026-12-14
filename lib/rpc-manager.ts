@@ -44,6 +44,12 @@ import {
 } from "./session-host-protocol";
 import { boundActivePartial, isHostHistoryBoundary, type HostHistoryBoundary } from "./session-host-protocol";
 import type { SessionInfo, SubagentSnapshot } from "./types";
+import {
+  INITIAL_WAIT_TIMING,
+  nextWaitTiming,
+  waitTimingEventForFrameType,
+  type WaitTimingState,
+} from "./wait-timing";
 
 // ============================================================================
 // Types
@@ -146,6 +152,10 @@ export class AgentSessionWrapper {
   private activePartial: { message: unknown; messageId?: string; hostSeq: number } | undefined;
   private compacting = false;
   private bashRunning = false;
+  /** #186 feature B mirror of the host's server-owned wait timing: rebuilt
+   *  from forwarded frames and host_wait_timing syncs; only fills get_state
+   *  fields an older host does not carry (host values always win). */
+  private waitTiming: WaitTimingState = { ...INITIAL_WAIT_TIMING };
   private readonly subagentHistory = new Map<string, SubagentSnapshot>();
   private sessionInfoMirror: HostSessionInfoFrame | undefined;
   private realSessionIdValue: string;
@@ -469,6 +479,7 @@ export class AgentSessionWrapper {
     if (type === "prompt_result") {
       this.handlePromptResult(frame, frameEnd);
       // fall through: also emit to listeners
+      this.waitTiming = nextWaitTiming(this.waitTiming, { kind: "prompt_settled", hasOpenPrompts: this.promptTrackers.size > 0 }, Date.now());
     }
     // #99 active partial: keep the freshest assistant snapshot for mid-turn
     // subscribers; the message settles into the journal at message_end.
@@ -482,7 +493,20 @@ export class AgentSessionWrapper {
           ...(typeof frame.messageId === "string" ? { messageId: frame.messageId } : {}),
           hostSeq: frameEnd,
         };
+        this.waitTiming = nextWaitTiming(this.waitTiming, { kind: "assistant_message_start" }, Date.now());
       }
+    }
+    // #186 feature B: mirror the host wait-timing reducer from forwarded
+    // frame types; host_wait_timing frames (authoritative) resync it below.
+    const waitEvent = waitTimingEventForFrameType(type);
+    if (waitEvent) {
+      this.waitTiming = nextWaitTiming(this.waitTiming, waitEvent, Date.now());
+    } else if (type === "host_wait_timing") {
+      this.waitTiming = {
+        ...this.waitTiming,
+        admittedAt: typeof frame.admittedAt === "number" ? frame.admittedAt : null,
+        waitStartedAt: typeof frame.waitStartedAt === "number" ? frame.waitStartedAt : null,
+      };
     }
     if (type === "agent_start") this.streaming = true;
     if (type === "agent_end") {
@@ -537,6 +561,16 @@ export class AgentSessionWrapper {
           this.settlePromptById(id, undefined, frameEnd);
         }
       }
+      if (command === "prompt" || command === "abort_and_prompt" || command === "steer" || command === "follow_up") {
+        const localOutcome = typeof data === "object" && data !== null && "agentInvoked" in data && data.agentInvoked === false;
+        this.waitTiming = nextWaitTiming(
+          this.waitTiming,
+          localOutcome
+            ? { kind: "prompt_settled", hasOpenPrompts: this.promptTrackers.size > 0 }
+            : { kind: "prompt_admitted" },
+          Date.now(),
+        );
+      }
       pending.resolve(data, frameEnd);
     } else {
       const message = typeof frame.error === "string" ? frame.error : `Command failed: ${command}`;
@@ -568,6 +602,10 @@ export class AgentSessionWrapper {
         hostSeq: this.activePartial.hostSeq,
       };
     }
+    // #186: host wait timing is authoritative when present; the mirror only
+    // backfills hosts that predate the fields.
+    if (overlay.admittedAt === undefined) overlay.admittedAt = this.waitTiming.admittedAt;
+    if (overlay.waitStartedAt === undefined) overlay.waitStartedAt = this.waitTiming.waitStartedAt;
     return overlay;
   }
 
@@ -577,6 +615,13 @@ export class AgentSessionWrapper {
     if (typeof state.isStreaming === "boolean") this.streaming = state.isStreaming;
     if (typeof state.isCompacting === "boolean") this.compacting = state.isCompacting;
     if (typeof state.isBashRunning === "boolean") this.bashRunning = state.isBashRunning;
+    if ("admittedAt" in state || "waitStartedAt" in state) {
+      this.waitTiming = {
+        ...this.waitTiming,
+        admittedAt: typeof state.admittedAt === "number" ? state.admittedAt : null,
+        waitStartedAt: typeof state.waitStartedAt === "number" ? state.waitStartedAt : null,
+      };
+    }
   }
 
   private handlePromptResult(frame: AgentEvent, frameEnd: number): void {

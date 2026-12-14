@@ -58,7 +58,15 @@ import type {
   SessionStatus,
   SubagentSnapshot,
 } from "../../lib/types";
-import { boundActivePartial, type HostHistoryBoundary, type HostJournalAnchor, type HostRecapFrame, type HostSessionInfoFrame } from "../../lib/session-host-protocol";
+import { boundActivePartial, type HostHistoryBoundary, type HostJournalAnchor, type HostRecapFrame, type HostSessionInfoFrame, type HostWaitTimingFrame } from "../../lib/session-host-protocol";
+import {
+  INITIAL_WAIT_TIMING,
+  nextWaitTiming,
+  waitTimingChanged,
+  waitTimingEventForFrameType,
+  type WaitTimingEvent,
+  type WaitTimingState,
+} from "../../lib/wait-timing";
 import { createIdleRecap } from "./idle-recap";
 import type { SessionTransport } from "./transport";
 import type { WebUiDecoration } from "./ui-decoration";
@@ -534,6 +542,27 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   /** Latest in-flight assistant partial (#99), fed by the outbound tap. */
   let activePartial: { message: unknown; messageId?: string } | undefined;
 
+  /**
+   * #186 feature B: server-owned prompt admission + model-wait segment
+   * starts (Unix ms). Stamped here at admission responses and outbound
+   * phase transitions; pushed to attached clients as host_wait_timing
+   * frames (transport emits them before the SDK frame that caused the
+   * change) and carried in get_state for reload/new-tab snapshots.
+   */
+  let waitTiming: WaitTimingState = { ...INITIAL_WAIT_TIMING };
+  function applyWaitTimingEvent(event: WaitTimingEvent): void {
+    const next = nextWaitTiming(waitTiming, event, Date.now());
+    const changed = waitTimingChanged(waitTiming, next);
+    waitTiming = next;
+    if (!changed) return;
+    const frame: HostWaitTimingFrame = {
+      type: "host_wait_timing",
+      admittedAt: next.admittedAt,
+      waitStartedAt: next.waitStartedAt,
+    };
+    transport.emitHostFrame(frame);
+  }
+
   const { promise: extensionsReady, resolve: markExtensionsBound } = Promise.withResolvers<void>();
   let extensionsBound = false;
 
@@ -961,6 +990,8 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       isStreaming: session.isStreaming,
       isBashRunning: session.isBashRunning,
       isCompacting: session.isCompacting,
+      admittedAt: waitTiming.admittedAt,
+      waitStartedAt: waitTiming.waitStartedAt,
       autoCompactionEnabled: session.autoCompactionEnabled,
       autoRetryEnabled: session.autoRetryEnabled,
       model: model ? { id: model.id, provider: model.provider } : undefined,
@@ -1548,6 +1579,8 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
    */
   function handleOutboundType(type: string): void {
     if (disposed) return;
+    const waitEvent = waitTimingEventForFrameType(type);
+    if (waitEvent) applyWaitTimingEvent(waitEvent);
     if (type === "agent_start") {
       // A new turn (or a queued continuation draining after a non-terminal
       // agent_end) supersedes any pending recap AND its text: cancel() keeps
@@ -1589,6 +1622,8 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           message,
           ...("messageId" in frame && typeof frame.messageId === "string" ? { messageId: frame.messageId } : {}),
         };
+        // #186: assistant output streaming ends the model-wait segment.
+        applyWaitTimingEvent({ kind: "assistant_message_start" });
       }
       return;
     }
@@ -1618,6 +1653,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           ...(meta.streamingBehavior ? { streamingBehavior: meta.streamingBehavior } : {}),
         });
       }
+      applyWaitTimingEvent({ kind: "prompt_settled", hasOpenPrompts: promptMeta.size > 0 });
       emitSessionInfo();
       return;
     }
@@ -1644,10 +1680,15 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           // Local extension outcome (rpc-mode.ts:1875 agentInvoked:false) never
           // emits prompt_result — release the admission or the bash/idle guards
           // stay busy forever. Normal admissions carry no data; keep those open
-          // until prompt_result (queued turns settle later).
+          // until prompt_result (queued turns settle later). A local outcome
+          // admitted no turn: settle the wait timing instead of stamping it.
           if (response.data !== null && typeof response.data === "object"
             && "agentInvoked" in response.data && response.data.agentInvoked === false) {
+            promptMeta.delete(promptId);
+            applyWaitTimingEvent({ kind: "prompt_settled", hasOpenPrompts: promptMeta.size > 0 });
             transport.releasePrompt(promptId);
+          } else {
+            applyWaitTimingEvent({ kind: "prompt_admitted" });
           }
         } else {
           // Admission error: the SDK discards the ticket, no prompt_result follows.
