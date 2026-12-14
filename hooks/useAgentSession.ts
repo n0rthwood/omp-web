@@ -22,7 +22,8 @@ import { confirmDraft, createSubmissionTracker, rekeyDraft } from "@/lib/draft-s
 import { getToolNamesForPreset, type ToolEntry } from "@/lib/tool-presets";
 import type { ContextUsage, SessionStatsInfo, SlashCommandInfo } from "@/lib/omp-types";
 import type { ModelRoleAssignment } from "@/lib/api-types";
-import { planModeTransitionErrorMessage, planSlashCommandIntent, planSlashCommandOutcome, type WebPlanModeInfo } from "@/lib/plan-mode-web";
+import { planModeStartupInfo, planModeTransitionErrorMessage, planSlashCommandIntent, planSlashCommandOutcome, type WebPlanModeInfo } from "@/lib/plan-mode-web";
+import type { ConversationConfigSnapshot } from "@/lib/conversation-config-types";
 import { useWebUser } from "@/hooks/useWebUser";
 import type { HistoryBoundary, HistoryPage, JournalAnchor } from "@/lib/session-history";
 import { useStickToBottom } from "use-stick-to-bottom";
@@ -591,9 +592,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [modelRoles, setModelRoles] = useState<ModelRoleAssignment[]>([]);
   const [newSessionModel, setNewSessionModel] = useState<SelectedModel | null>(null);
   const [newSessionDefaultModel, setNewSessionDefaultModel] = useState<SelectedModel | null>(null);
-  const [toolPreset, setToolPreset] = useState<"none" | "default" | "full">("default");
-  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevelOption>("auto");
-  const [retryInfo, setRetryInfo] = useState<{ attempt: number; maxAttempts: number; errorMessage?: string } | null>(null);
+  // #186: null = "server state not loaded yet". The composer renders a
+  // neutral placeholder for null instead of a browser-guessed default
+  // ("auto"/"default") that could contradict the eventual session config.
+  // Existing sessions fill these from the journal/live state; new chats
+  // from the conversation-config snapshot (see the startup effect below).
+  const [thinkingLevel, setThinkingLevel] = useState(null as ThinkingLevelOption | null);
+  const [toolPreset, setToolPreset] = useState(null as "none" | "default" | "full" | null);
+  const [retryInfo, setRetryInfo] = useState(null as { attempt: number; maxAttempts: number; errorMessage?: string } | null);
   // #138: cross-model retry fallback (retry.fallbackChains) is user-visible —
   // the turn silently continued on another model before this banner existed.
   const [fallbackInfo, setFallbackInfo] = useState<FallbackBanner | null>(null);
@@ -719,6 +725,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const newSessionPromotedRef = useRef(false);
   const newSessionModelOverrideRef = useRef<SelectedModel | null>(null);
   const thinkingLevelOverrideRef = useRef<Exclude<ThinkingLevelOption, "auto"> | null>(null);
+  // #186: set once a real tool list has been loaded or the user picked a
+  // preset, so the new-chat snapshot seeding never overwrites either.
+  const toolPresetTouchedRef = useRef(false);
   const promptRunIdRef = useRef(0);
   const contextUsageRequestIdRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
@@ -1078,7 +1087,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setError(null);
         refreshErrorRef.current = null;
         setRefreshError(null);
-        if (d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
+        // Install every server-reported level including "off" (#186): the
+        // old guard skipped "off", leaving the browser seed in place, so a
+        // session running with reasoning off displayed as auto/default.
+        if (d.context.thinkingLevel) {
           setThinkingLevel(d.context.thinkingLevel as ThinkingLevelOption);
         }
       };
@@ -1642,6 +1654,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const tools = await sendAgentCommand<ToolEntry[]>(sid, { type: "get_tools" });
       if (tools) {
         const { getPresetFromTools } = await import("@/lib/tool-presets");
+        toolPresetTouchedRef.current = true;
         setToolPresetState(getPresetFromTools(tools));
       }
     } catch (e) {
@@ -1688,7 +1701,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const selectedModel = newSessionModelOverrideRef.current;
       const selectedThinkingLevel = thinkingLevelOverrideRef.current;
       if (selectedModel) setPendingModel(selectedModel);
-      const toolNames = getToolNamesForPreset(toolPreset);
+      // Null preset = snapshot not landed yet; creation must still send an
+      // explicit list, so fall back to the default preset for this send.
+      // (The snapshot effect runs on mount, before any realistic send.)
+      const toolNames = getToolNamesForPreset(toolPreset ?? "default");
       const res = await fetch(apiPath("/api/agent/new"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3421,12 +3437,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         : undefined;
       const displayModel = match ?? nextModelList[0];
       setNewSessionDefaultModel(displayModel ? { provider: displayModel.provider, modelId: displayModel.id } : null);
-      // An `enabledModels` pattern may pin a thinking level (`anthropic/*:high`).
-      // Like pi, apply it to the model a new session starts with.
-      const pinned = displayModel && d.thinkingLevelPins?.[`${displayModel.provider}/${displayModel.id}`];
-      if (thinkingLevelOverrideRef.current === null) {
-        setThinkingLevel((pinned as ThinkingLevelOption | undefined) ?? "auto");
-      }
+      // Thinking level is seeded only by the conversation-config snapshot
+      // (#186), which resolves pin-vs-defaultThinkingLevel server-side
+      // exactly like host startup; seeding "auto" here contradicted it.
     }
   }, [isNew, newSessionCwd, session?.cwd]);
 
@@ -3697,6 +3710,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleToolPresetChange = useCallback(async (preset: "none" | "default" | "full") => {
     const toolNames = getToolNamesForPreset(preset);
+    toolPresetTouchedRef.current = true;
     setToolPresetState(preset);
     const sid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
     if (!sid) return;
@@ -3834,25 +3848,48 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // A brand-new chat has no session yet, so nothing reports the mode the host
-  // will start in: `ensure_session` may enter plan mode (plan.defaultOnStartup)
-  // and the composer would otherwise show "Execute" until the first prompt.
-  // The functional update defers to a toggle or SSE mode_change that landed
-  // while this probe was in flight; a failure leaves planMode null (Execute).
+  // A brand-new chat has no session yet, so the composer seeds plan mode,
+  // thinking level and tool preset from the authoritative conversation-
+  // config snapshot (#186) — the same values host startup will apply —
+  // instead of browser defaults. Until it lands they stay null and the
+  // composer shows neutral placeholders. Guards defer to anything the user
+  // (or SSE) set while the fetch was in flight. Failures retry a bounded
+  // number of times; once a session exists the snapshot is irrelevant
+  // because ensure_session's reply and live state carry the real values.
   useEffect(() => {
-    if (!isNew || !newSessionCwd || sessionIdRef.current || planMode !== null) return;
-    const controller = new AbortController();
-    void fetch(apiPath("/api/plan-mode/startup") + "?cwd=" + encodeURIComponent(newSessionCwd), {
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .then(async (res) => (res.ok ? await res.json() as WebPlanModeInfo | null : null))
-      .then((info) => {
-        if (info) setPlanMode((prev) => prev ?? info);
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [isNew, newSessionCwd, planMode]);
+    if (!isNew || !newSessionCwd) return;
+    let cancelled = false;
+    let retry: number | undefined;
+    let attempts = 0;
+    const load = async () => {
+      try {
+        const res = await fetch(apiPath(`/api/conversation-config?cwd=${encodeURIComponent(newSessionCwd)}`), {
+          cache: "no-store",
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const snap = await res.json() as ConversationConfigSnapshot;
+        if (cancelled || sessionIdRef.current) return;
+        const startsInPlan = planModeStartupInfo(snap.effective.planDefaultOnStartup, snap.effective.planEnabled);
+        setPlanMode((prev) => prev ?? startsInPlan);
+        if (thinkingLevelOverrideRef.current === null) {
+          setThinkingLevel(snap.effective.thinkingLevel as ThinkingLevelOption);
+        }
+        if (!toolPresetTouchedRef.current) {
+          setToolPresetState(snap.effective.toolPreset);
+        }
+      } catch {
+        attempts += 1;
+        if (!cancelled && !sessionIdRef.current && attempts !== 15) {
+          retry = window.setTimeout(load, 2000);
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+      if (retry !== undefined) window.clearTimeout(retry);
+    };
+  }, [isNew, newSessionCwd, setToolPresetState]);
 
   useEffect(() => {
     onSystemPromptChange?.(systemPrompt);

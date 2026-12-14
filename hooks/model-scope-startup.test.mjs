@@ -35,16 +35,30 @@ test("new-session startup adopts server state only while explicit overrides are 
   assert.match(ensureSource, /setThinkingLevel\(result\.thinkingLevel\)/);
 });
 
-test("model-list refresh does not overwrite a live session or explicit thinking override", () => {
+test("model-list refresh never seeds thinking; the conversation snapshot owns it (#186)", () => {
   const loadModelsSource = source.slice(
     source.indexOf("const loadModels = useCallback"),
     source.indexOf("const handleBuiltinSlashCommand"),
   );
 
   assert.match(loadModelsSource, /if \(isNew && !sessionIdRef\.current\)/);
-  assert.match(
-    loadModelsSource,
-    /thinkingLevelOverrideRef\.current === null/,
+  assert.doesNotMatch(loadModelsSource, /setThinkingLevel\(/);
+});
+
+test("new-chat snapshot seeding defers to explicit overrides and live picks", () => {
+  const start = source.indexOf("/api/conversation-config?cwd=");
+  const snapshotSource = source.slice(
+    start,
+    source.indexOf("onSystemPromptChange?.(systemPrompt)", start),
   );
-  assert.match(loadModelsSource, /setThinkingLevel\(\(pinned[\s\S]*\?\? "auto"\)/);
+
+  assert.match(snapshotSource, /planModeStartupInfo\(snap\.effective\.planDefaultOnStartup, snap\.effective\.planEnabled\)/);
+  assert.match(snapshotSource, /thinkingLevelOverrideRef\.current === null/);
+  assert.match(snapshotSource, /toolPresetTouchedRef\.current/);
+  assert.match(snapshotSource, /setPlanMode\(\(prev\) => prev \?\? startsInPlan\)/);
+});
+
+test("journal metadata installs the off thinking level instead of skipping it (#186)", () => {
+  assert.match(source, /if \(d\.context\.thinkingLevel\) \{\s*setThinkingLevel\(d\.context\.thinkingLevel as ThinkingLevelOption\);/);
+  assert.doesNotMatch(source, /thinkingLevel !== "off"/);
 });

@@ -75,9 +75,11 @@ interface Props {
   isCompacting?: boolean;
   compactError?: string | null;
   compactResult?: CompactResultInfo | null;
-  toolPreset?: "none" | "default" | "full";
+  /** Null while server state is still loading (#186): render a placeholder, never a guessed preset. */
+  toolPreset?: "none" | "default" | "full" | null;
   onToolPresetChange?: (preset: "none" | "default" | "full") => void;
-  thinkingLevel?: "auto" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** Null while server state is still loading (#186), same contract as toolPreset. */
+  thinkingLevel?: "auto" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
   onThinkingLevelChange?: (level: "auto" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") => void;
   availableThinkingLevels?: string[] | null;
   thinkingLevelMap?: Record<string, string | null> | null;
@@ -100,6 +102,8 @@ interface Props {
   draftKey?: string;
   /** Session working directory — enables the @ file autocomplete menu */
   cwd?: string | null;
+  /** Live session id for the conversation-config editor (#186); null for a brand-new chat. */
+  sessionId?: string | null;
   contextUsage?: ContextUsage | null;
   /** Live generation throughput (TUI composer parity); null until measurable. */
   tokensPerSecond?: number | null;
