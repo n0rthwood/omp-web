@@ -143,19 +143,32 @@ test("a timed-out select settles its default and tells the browser to close", as
   assert.ok(cancel, "browser gets the wrapper-consumed dismissal");
   assert.equal(cancel.targetId, hostFrames[0].id);
 });
+test("formDialog emits the whole HTML form and resolves SDK-shaped data", async (t) => {
+  const { compat, sdkContext, hostFrames } = makeHost();
+  t.after(() => compat.dispose());
+  const pending = sdkContext.formDialog(
+    "<form><p>Which color?</p><label><input type=\"radio\" name=\"color\" value=\"red\" checked>Red</label><label><input type=\"radio\" name=\"color\" value=\"blue\">Blue</label></form>",
+  );
+  await until(() => hostFrames.length === 1, "form frame emission");
+  const frame = hostFrames[0];
+  assert.equal(frame.method, "form", "ask whole-form path remains available");
+  assert.match(frame.html, /Which color/);
+  compat.handleInboundFrame({ type: "extension_ui_response", id: frame.id, data: { color: "blue" } });
+  assert.deepEqual(await pending, { data: { color: "blue" } });
+});
 
-test("formDialog is hidden so the ask tool falls back to decorated field-by-field selects", async () => {
+test("decorated select still supports the field-by-field fallback channel", async (t) => {
   const frames = [];
   const sdkContext = {};
   // The SDK RPC context exposes formDialog as an always-present prototype
-  // getter; the ask tool prefers it over its field-by-field fallback.
+  // getter; decoration shadows it with the web form implementation.
   Object.defineProperty(sdkContext, "formDialog", {
     configurable: true,
     get: () => () => Promise.resolve(undefined),
   });
   assert.equal(typeof sdkContext.formDialog, "function", "getter present before decoration");
   const decoration = decorateWebUiContext(sdkContext, (frame) => frames.push(frame));
-  assert.equal(sdkContext.formDialog, undefined, "decoration shadows the getter with undefined");
+  assert.equal(typeof sdkContext.formDialog, "function", "decoration installs whole-form support");
 
   // A fallback-style radio select round-trips its presentation options.
   const pending = sdkContext.select("Context\n\nPick one?", ["Alpha", "Beta"], {
@@ -170,4 +183,17 @@ test("formDialog is hidden so the ask tool falls back to decorated field-by-fiel
   assert.equal(frames[0].initialIndex, 1);
   decoration.resolveResponse(frames[0].id, { type: "extension_ui_response", id: frames[0].id, value: "Beta" });
   assert.equal(await pending, "Beta");
+});
+
+test("form timeout returns SDK defaults and marks the result timed out", async (t) => {
+  const { compat, sdkContext, hostFrames } = makeHost();
+  t.after(() => compat.dispose());
+  const pending = sdkContext.formDialog(
+    "<form><label><input type=\"radio\" name=\"color\" value=\"red\" checked>Red</label><label><input type=\"radio\" name=\"color\" value=\"blue\">Blue</label></form>",
+    { timeout: 25 },
+  );
+  const result = await pending;
+  assert.deepEqual({ ...result.data }, { color: "red" });
+  assert.equal(result.timedOut, true);
+  assert.equal(hostFrames.find((frame) => frame.method === "cancel").targetId, hostFrames[0].id);
 });

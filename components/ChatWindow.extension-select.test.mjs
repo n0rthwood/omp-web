@@ -9,6 +9,7 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { ExtensionDialog } = await jiti.import("./ChatWindow.tsx");
+const { collectInlineFormData, InlineFormDialog } = await jiti.import("./InlineFormDialog.tsx");
 const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
 
 function renderDialog(request, onRespond = () => {}) {
@@ -106,4 +107,44 @@ test("input dialogs (ask free-text / Other answers) render inline with their pla
   });
   assert.match(html, /data-testid="extension-inline-dialog"/);
   assert.match(html, /placeholder="Type your own"/);
+});
+
+test("form dialogs render an inline safe surface without injecting raw HTML", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(InlineFormDialog, {
+        request: {
+          type: "extension_ui_request",
+          id: "form-safe",
+          method: "form",
+          html: "<form><script>alert(1)</script><input name=\"color\" /></form>",
+        },
+        onRespond: () => {},
+      }),
+    ),
+  );
+  assert.match(html, /data-testid="extension-inline-dialog"/);
+  assert.doesNotMatch(html, /alert\\(1\\)/);
+  assert.doesNotMatch(html, /<script/);
+});
+
+test("form response mapping matches SDK data shape", () => {
+  const model = {
+    nodes: [],
+    initialValues: {},
+    controls: [
+      { id: "r1", tag: "input", type: "radio", name: "color", value: "red", checked: false, disabled: false, required: true, multiple: false, options: [] },
+      { id: "r2", tag: "input", type: "radio", name: "color", value: "blue", checked: true, disabled: false, required: true, multiple: false, options: [] },
+      { id: "c1", tag: "input", type: "checkbox", name: "fruit", value: "apple", checked: true, disabled: false, required: false, multiple: false, options: [] },
+      { id: "c2", tag: "input", type: "checkbox", name: "fruit", value: "pear", checked: false, disabled: false, required: false, multiple: false, options: [] },
+      { id: "n1", tag: "input", type: "number", name: "count", value: "", checked: false, disabled: false, required: false, multiple: false, options: [] },
+    ],
+  };
+  assert.deepEqual({ ...collectInlineFormData(model, { r1: false, r2: true, c1: true, c2: false, n1: "4" }) }, {
+    color: "blue",
+    fruit: ["apple"],
+    count: 4,
+  });
 });

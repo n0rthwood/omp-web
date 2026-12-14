@@ -12,6 +12,7 @@
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
+	ExtensionFormDialogResult,
 	ExtensionTheme,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -22,6 +23,8 @@ import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { randomUUID } from "crypto";
 import { createHeadlessCustomUiTui, DEFAULT_CUSTOM_UI_COLUMNS } from "../../lib/custom-ui-terminal";
 import type { ExtensionUiResponse, ExtensionWidgetItem } from "../../lib/types";
+import { defaultFormData, type HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
+import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 
 // Extensions require a complete Theme, while the web UI applies its own styling:
 // PLAIN_THEME passes text through unstyled; the attribute helpers the old
@@ -111,6 +114,7 @@ export function decorateWebUiContext(
 		parseResponse: (response: ExtensionUiResponse) => T,
 		timeout?: number,
 		signal?: AbortSignal,
+		timeoutValue: T = defaultValue,
 	): Promise<T> {
 		if (signal?.aborted) return Promise.resolve(defaultValue);
 
@@ -138,7 +142,7 @@ export function decorateWebUiContext(
 		};
 		const onAbort = () => settle(defaultValue, true);
 
-		if (timeout) timeoutId = setTimeout(() => settle(defaultValue, true), timeout);
+		if (timeout) timeoutId = setTimeout(() => settle(timeoutValue, true), timeout);
 		signal?.addEventListener("abort", onAbort, { once: true });
 
 		pendingUiResponses.set(id, {
@@ -309,17 +313,34 @@ export function decorateWebUiContext(
 			),
 	});
 
-	// The web tier has no HTML-form surface, so hide the SDK RPC context's
-	// formDialog (a prototype getter that always returns a function). Without
-	// this, the ask tool prefers formDialog over its field-by-field fallback
-	// and emits a method:"form" frame (raw HTML) that no client union member
-	// handles — the question renders nothing and the turn hangs until the ask
-	// timeout. With formDialog undefined, ask walks its fields through the
-	// decorated select/input/editor above, answered via this same channel.
+	// The SDK RPC context exposes formDialog through a prototype getter. Shadow
+	// it with the web implementation so the ask tool can keep its whole-form
+	// path; the browser returns parsed data through the same response map.
 	Object.defineProperty(ctx, "formDialog", {
 		configurable: true,
 		writable: true,
-		value: undefined,
+		value: (html: string, opts?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined> => {
+			const form = parseHtmlForm(html);
+			const timedOutResult: ExtensionFormDialogResult = {
+				data: defaultFormData(form),
+				timedOut: true,
+			};
+			return requestExtensionUi<ExtensionFormDialogResult | undefined>(
+				{ method: "form", html, ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+				undefined,
+				(response) => {
+					if ("cancelled" in response && response.cancelled) return undefined;
+					if (!("data" in response) || typeof response.data !== "object" || response.data === null) return undefined;
+					return {
+						data: response.data as HtmlFormData,
+						...(response.timedOut ? { timedOut: true } : {}),
+					};
+				},
+				opts?.timeout,
+				opts?.signal,
+				timedOutResult,
+			);
+		},
 	});
 
 	ctx.notify = (message: string, type?: "info" | "warning" | "error") => {

@@ -21,6 +21,7 @@ import { getAssistantErrorMessage, getDisplayableAssistantBlocks } from "@/lib/m
 import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-files";
 import { localizedToolName } from "@/lib/tool-name-i18n";
 import { MessageView } from "./MessageView";
+import { InlineFormDialog } from "./InlineFormDialog";
 import { SessionOutline } from "./SessionOutline";
 import type { SidePanelDialogRequest, SidePanelDialogResponder } from "./AskDialogContent";
 import { ChatInput, resolveImageMimeType, type ChatInputHandle } from "./ChatInput";
@@ -1336,7 +1337,7 @@ function NoticeShelf({ notices, floating = false, align = "left" }: { notices: N
 
 type ExtensionDialogRequest = Extract<
   ExtensionUiRequest,
-  { method: "select" | "confirm" | "input" | "editor" }
+  { method: "select" | "confirm" | "input" | "editor" | "form" }
 >;
 
 export function ExtensionDialog({
@@ -1344,14 +1345,17 @@ export function ExtensionDialog({
   onRespond,
 }: {
   request: ExtensionDialogRequest;
-  onRespond: (request: ExtensionDialogRequest, response: { value: string } | { confirmed: boolean } | { cancelled: true }) => void;
+  onRespond: (request: ExtensionDialogRequest, response: { value: string } | { confirmed: boolean } | { data: Record<string, string | number | boolean | string[]>; timedOut?: boolean } | { cancelled: true }) => void;
 }) {
   const { t } = useI18n();
   const [value, setValue] = useState(request.method === "editor" ? request.prefill ?? "" : "");
-
   useEffect(() => {
     setValue(request.method === "editor" ? request.prefill ?? "" : "");
   }, [request]);
+
+  if (request.method === "form") {
+    return <InlineFormDialog key={request.id} request={request} onRespond={onRespond} />;
+  }
 
   const submitValue = () => {
     if (request.method === "confirm") {

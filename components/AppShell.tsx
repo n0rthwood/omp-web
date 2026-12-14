@@ -882,7 +882,7 @@ function AppShellBody({ initialTarget, initialSession, resolutionRevision }: App
     deliverSessionNotification({
       targetSession: selectedSession,
       title: translate("i18n.attentionNeeded"),
-      body: request.method === "custom"
+      body: request.method === "custom" || request.method === "form"
         ? translate("i18n.extensionInputNeeded")
         : request.title,
       tag: `pi-extension-ui:${request.id}`,
