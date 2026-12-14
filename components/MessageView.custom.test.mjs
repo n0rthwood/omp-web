@@ -111,6 +111,10 @@ test("#185 synthetic system-prompt message renders labeled complete blocks, firs
   assert.match(html, /<details[^>]*\bopen\b[^>]*>/);
   assert.match(html, /Block 1 · 28 chars/);
   assert.match(html, /Block 2 · 17 chars/);
+  // #185 follow-up: every block carries its own Edit button opening the
+  // mode-aware block editor.
+  assert.equal((html.match(/aria-haspopup="dialog"/g) ?? []).length, 2);
+  assert.ok(html.includes("Edit"));
 });
 
 test("#185 system-prompt hint variant renders not-captured guidance, no blocks", () => {

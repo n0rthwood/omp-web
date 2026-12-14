@@ -21,6 +21,7 @@ import { parseIrcEnvelope } from "@/lib/irc-message";
 import { classifyCustomType } from "@/lib/injection-sources";
 import { SYSTEM_PROMPT_MESSAGE_TYPE, buildSystemPromptMessage, parseSystemPromptDetails, type TranscriptSystemPrompt } from "@/lib/system-prompt-transcript";
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
+import { PromptBlockEditor } from "./PromptBlockEditor";
 import type { WrittenFile } from "@/lib/turn-written-files";
 import type {
   AgentMessage,
@@ -259,7 +260,9 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     }
     if ((message as CustomMessage).customType === SYSTEM_PROMPT_MESSAGE_TYPE) {
       const prompt = parseSystemPromptDetails((message as CustomMessage).details);
-      if (prompt) return <SystemPromptMessageView prompt={prompt} />;
+      if (prompt) return (
+        <SystemPromptMessageView prompt={prompt} cwd={cwd} />
+      );
     }
     return <CustomMessageView message={message as CustomMessage} cwd={cwd} onOpenFile={onOpenFile} />;
   }
@@ -2084,9 +2087,10 @@ function CompactionFileList({ title, files }: { title: string; files: string[] }
  *  Collapsed by default, but the header always carries the block count and
  *  capture source/time so collapsed never reads as "missing" (the #185
  *  inspector lesson). The first (base-template) block starts open. */
-export function SystemPromptMessageView({ prompt }: { prompt: TranscriptSystemPrompt }) {
+export function SystemPromptMessageView({ prompt, cwd }: { prompt: TranscriptSystemPrompt; cwd?: string | null }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const [editingBlock, setEditingBlock] = useState<number | null>(null);
   const hasBlocks = prompt.blocks.length > 0;
   const captured = prompt.capturedAt ? formatTime(Date.parse(prompt.capturedAt)) : "";
   const sourceLabel = t(prompt.source === "live" ? "systemPrompt.sourceLive" : prompt.source === "persisted" ? "systemPrompt.sourcePersisted" : "systemPrompt.sourceJournal");
@@ -2117,8 +2121,16 @@ export function SystemPromptMessageView({ prompt }: { prompt: TranscriptSystemPr
             <div style={{ padding: "0 10px 10px" }}>
               {prompt.blocks.map((block, index) => (
                 <details key={index} open={index === 0} style={{ marginBottom: 8, border: "1px solid var(--border)", borderRadius: 6, overflow: "hidden" }}>
-                  <summary style={{ padding: "6px 9px", cursor: "pointer", background: "var(--bg-subtle)", color: "var(--text-muted)", fontSize: 12, fontFamily: "var(--font-mono)" }}>
-                    {t("systemPrompt.block", { index: index + 1 })} · {block.length} {t("systemPrompt.chars")}
+                  <summary style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 9px", cursor: "pointer", background: "var(--bg-subtle)", color: "var(--text-muted)", fontSize: 12, fontFamily: "var(--font-mono)" }}>
+                    <span>{t("systemPrompt.block", { index: index + 1 })} · {block.length} {t("systemPrompt.chars")}</span>
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={(event) => { event.preventDefault(); event.stopPropagation(); setEditingBlock(index); }}
+                      style={{ marginLeft: "auto", padding: "2px 8px", border: "1px solid var(--border)", borderRadius: 5, background: "var(--bg-panel)", color: "var(--text-muted)", cursor: "pointer", fontSize: 11, fontFamily: "inherit" }}
+                    >
+                      {t("prompts.edit")}
+                    </button>
                   </summary>
                   <pre style={{ margin: 0, padding: "9px 10px", background: "var(--bg)", color: "var(--text)", fontSize: 12, lineHeight: 1.5, whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 520, overflow: "auto", fontFamily: "var(--font-mono)" }}>{block}</pre>
                 </details>
@@ -2135,6 +2147,9 @@ export function SystemPromptMessageView({ prompt }: { prompt: TranscriptSystemPr
             </button>
           </div>
         )}
+      {editingBlock !== null && (
+        <PromptBlockEditor blockIndex={editingBlock} cwd={cwd ?? null} onClose={() => setEditingBlock(null)} />
+      )}
       </div>
     </div>
   );

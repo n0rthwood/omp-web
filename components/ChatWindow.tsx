@@ -965,7 +965,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                   above the journal messages (eager-task fragment included). */}
               {!historyBrowsing && data?.context?.systemPrompt && messages.length > 0 && (
                 <div data-entry-id={SYSTEM_PROMPT_ENTRY_ID} className={highlightedEntryId === SYSTEM_PROMPT_ENTRY_ID ? "entry-target-flash" : undefined} style={{ minWidth: 0 }}>
-                  <SystemPromptMessageView prompt={data.context.systemPrompt} />
+                  <SystemPromptMessageView prompt={data.context.systemPrompt} cwd={messageCwd} />
                 </div>
               )}
 
