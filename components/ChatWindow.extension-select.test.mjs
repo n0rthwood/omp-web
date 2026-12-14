@@ -9,7 +9,7 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { ExtensionDialog } = await jiti.import("./ChatWindow.tsx");
-const { collectInlineFormData, InlineFormDialog } = await jiti.import("./InlineFormDialog.tsx");
+const { applyInlineFormChoice, collectInlineFormData, InlineFormDialog, parseSafeFormHtml } = await jiti.import("./InlineFormDialog.tsx");
 const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
 
 function renderDialog(request, onRespond = () => {}) {
@@ -129,6 +129,44 @@ test("form dialogs render an inline safe surface without injecting raw HTML", ()
   assert.match(html, /<label/);
   assert.doesNotMatch(html, /alert\\(1\\)/);
   assert.doesNotMatch(html, /<script/);
+});
+
+test("clicking a later radio row moves the selection and unchecks the preselected sibling", () => {
+  const model = parseSafeFormHtml(
+    "<form><fieldset><legend>Seat</legend>"
+    + "<label><input type=\"radio\" name=\"seat\" value=\"window\" checked>Window</label>"
+    + "<label><input type=\"radio\" name=\"seat\" value=\"aisle\">Aisle</label>"
+    + "</fieldset></form>",
+  );
+  const aisle = model.controls.find((control) => control.value === "aisle");
+  const windowControl = model.controls.find((control) => control.value === "window");
+  assert.equal(model.initialValues[windowControl.id], true);
+  assert.equal(model.initialValues[aisle.id], false);
+  // The state transition a real click on the aisle row produces via its change event.
+  const next = applyInlineFormChoice(model.initialValues, model.controls, aisle, true);
+  assert.equal(next[windowControl.id], false);
+  assert.equal(next[aisle.id], true);
+  assert.deepEqual({ ...collectInlineFormData(model, next) }, { seat: "aisle" });
+});
+
+test("radio inputs cover their option row instead of yielding pointer events to the dot overlay", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(InlineFormDialog, {
+        request: {
+          type: "extension_ui_request",
+          id: "form-radio-hit",
+          method: "form",
+          html: "<form><label><input type=\"radio\" name=\"seat\" value=\"window\" checked>Window</label></form>",
+        },
+        onRespond: () => {},
+      }),
+    ),
+  );
+  assert.match(html, /<input type="radio" style="[^"]*inset:0[^"]*opacity:0/);
+  assert.match(html, /<label/);
 });
 
 test("form response mapping matches SDK data shape", () => {

@@ -333,12 +333,51 @@ export function parseSafeFormHtml(html: string): SafeFormModel {
       const selected = control.options.filter((option) => option.selected && !option.disabled).map((option) => option.value);
       initialValues[control.id] = control.multiple ? selected : (selected[0] ?? "");
     } else if (control.type === "radio" || control.type === "checkbox") {
-      initialValues[control.id] = control.checked;
+      initialValues[control.id] = control.checked && !control.disabled;
     } else {
       initialValues[control.id] = control.value;
     }
   }
+  // Radio state is exclusive: keep only the first preselected option per group,
+  // mirroring choiceValue's scalar result (options.flatMap(...)[0]).
+  const radioGroups = new Map<string, SafeFormControl[]>();
+  for (const control of controls) {
+    if (control.type !== "radio" || !control.name) continue;
+    const group = radioGroups.get(control.name) ?? [];
+    group.push(control);
+    radioGroups.set(control.name, group);
+  }
+  for (const group of radioGroups.values()) {
+    let kept = false;
+    for (const control of group) {
+      if (initialValues[control.id] === true) {
+        if (kept) initialValues[control.id] = false;
+        else kept = true;
+      }
+    }
+  }
   return { nodes, controls, initialValues };
+}
+
+/**
+ * Apply a radio/checkbox change event to form state. Native radio exclusivity
+ * only updates the DOM; controlled React state must uncheck same-name siblings
+ * explicitly or collection keeps returning the first checked option.
+ */
+export function applyInlineFormChoice(
+  values: Record<string, string | boolean | string[]>,
+  controls: SafeFormControl[],
+  control: SafeFormControl,
+  checked: boolean,
+): Record<string, string | boolean | string[]> {
+  const next = { ...values };
+  if (control.type === "radio" && checked && control.name) {
+    for (const sibling of controls) {
+      if (sibling.type === "radio" && sibling.name === control.name) next[sibling.id] = false;
+    }
+  }
+  next[control.id] = checked;
+  return next;
 }
 
 function numericValue(control: SafeFormControl, value: string): string | number {
@@ -427,10 +466,12 @@ export function InlineFormDialog({ request, onRespond }: {
       if (control.type === "hidden") return null;
       if (control.type === "radio" || control.type === "checkbox") {
         const checked = value === true;
-        const option = <span key={index} style={{ display: "flex", alignItems: "flex-start", gap: 5, cursor: control.disabled ? "default" : "pointer", color: "var(--text)" }}>
-          <input type={control.type} name={control.name || undefined} value={control.value} checked={checked} disabled={control.disabled} required={control.required} onChange={(event) => update(control, event.currentTarget.checked)} style={{ position: "absolute", opacity: 0, pointerEvents: "none" }} />
-          <span aria-hidden="true" style={{ color: checked ? "var(--accent)" : "var(--text-muted)", fontFamily: "var(--font-mono)" }}>{control.type === "radio" ? (checked ? "● " : "○ ") : (checked ? "☑ " : "☐ ")}</span>
-          <span>{children}</span>
+        // The visually hidden input covers the whole option row and stays the
+        // real hit target; the custom dot is decorative only.
+        const option = <span key={index} style={{ display: "flex", alignItems: "flex-start", gap: 5, position: "relative", cursor: control.disabled ? "default" : "pointer", color: "var(--text)" }}>
+          <input type={control.type} name={control.name || undefined} value={control.value} checked={checked} disabled={control.disabled} required={control.required} onChange={(event) => setValues((current) => applyInlineFormChoice(current, model.controls, control, event.currentTarget.checked))} style={{ position: "absolute", inset: 0, opacity: 0, margin: 0, cursor: control.disabled ? "default" : "pointer" }} />
+          <span aria-hidden="true" style={{ pointerEvents: "none", color: checked ? "var(--accent)" : "var(--text-muted)", fontFamily: "var(--font-mono)" }}>{control.type === "radio" ? (checked ? "● " : "○ ") : (checked ? "☑ " : "☐ ")}</span>
+          <span style={{ pointerEvents: "none" }}>{children}</span>
         </span>;
         return insideLabel ? option : <label key={index}>{option}</label>;
       }
