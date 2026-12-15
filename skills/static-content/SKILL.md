@@ -49,6 +49,10 @@ its source directory has passed the registration check.
   `/static/...` links. Never hard-code a hostname or protocol URL. An
   origin-relative link keeps the reader on the authenticated origin; a
   hard-coded domain can force cross-domain re-authentication.
+
+- When the local CLI runs inside an omp session, an omitted `sessionId` is
+  stamped automatically from the session environment; no manual provenance
+  field is needed for normal publish commands.
 - In the final response, return only the returned `publicPath` link.
 
 ## Primary CLI path

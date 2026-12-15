@@ -1708,7 +1708,13 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     if (disposed) return false;
     const text = recap.bufferedRecap();
     if (text === undefined) return false;
-    const frame: HostRecapFrame = { type: "recap", text, sessionId: session.sessionId };
+    const reports = recap.bufferedReports();
+    const frame: HostRecapFrame = {
+      type: "recap",
+      text,
+      sessionId: session.sessionId,
+      ...(reports && reports.length > 0 ? { reports } : {}),
+    };
     transport.emitHostFrame(frame);
     return true;
   }

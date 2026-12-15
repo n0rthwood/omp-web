@@ -174,7 +174,12 @@ export async function executeStaticContentCommand(value: unknown): Promise<Recor
     const projectRoot = parsed.sourceKind === "external" || parsed.sourceRoot !== undefined
       ? undefined
       : await resolveStaticProjectRoot(parsed.projectRoot);
-    const mapping = staticMappingResponse(createStaticMapping({ ...parsed, ...(projectRoot ? { projectRoot } : {}) }));
+    const sessionId = parsed.sessionId === undefined ? process.env.PI_SESSION_ID?.trim() || undefined : parsed.sessionId;
+    const mapping = staticMappingResponse(createStaticMapping({
+      ...parsed,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(projectRoot ? { projectRoot } : {}),
+    }));
     return { mapping, writeDir: mapping.writeDir, publicPath: mapping.publicPath };
   }
 

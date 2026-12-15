@@ -11,7 +11,8 @@
 import type { AgentSession, SessionManager, Settings } from "@oh-my-pi/pi-coding-agent";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { getOmpSetting } from "../../lib/omp-setting-access";
-import type { HostRecapFrame } from "../../lib/session-host-protocol";
+import { listStaticMappings, listStaticMappingsForSession, toStaticMapping, type StaticMappingRecord } from "../../lib/static-mapping-store";
+import type { HostRecapReport, HostRecapFrame } from "../../lib/session-host-protocol";
 import type { Locale } from "../../lib/i18n/types";
 import type { SessionTransport } from "./transport";
 
@@ -40,7 +41,122 @@ Overall goal: {{goal}}
 {% if task %}
 Active task: {{task}}
 {% endif %}
+{% if reports %}
+Published reports from this session:
+{{reports}}
+{% endif %}
 </recap>`;
+
+const STATIC_PUBLIC_PATH_RE = /\/static\/([^/?#\s"'<>]+)\/([^/?#\s"'<>]+)/g;
+
+function collectPublicPathIds(value: unknown, ids: Set<string>, seen: Set<object>): void {
+  if (typeof value === "string") {
+    STATIC_PUBLIC_PATH_RE.lastIndex = 0;
+    for (let match = STATIC_PUBLIC_PATH_RE.exec(value); match !== null; match = STATIC_PUBLIC_PATH_RE.exec(value)) {
+      try {
+        ids.add(decodeURIComponent(match[2]));
+      } catch {
+        // A truncated percent escape is not a usable mapping id.
+      }
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) collectPublicPathIds(item, ids, seen);
+    return;
+  }
+  for (const item of Object.values(value)) collectPublicPathIds(item, ids, seen);
+}
+
+function isToolResultMessage(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return record.role === "toolResult"
+    || record.role === "tool_result"
+    || record.type === "toolResult"
+    || record.type === "tool_result";
+}
+
+function createToolCallIds(messages: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (message === null || typeof message !== "object" || Array.isArray(message)) continue;
+    const record = message as Record<string, unknown>;
+    if (record.role !== "assistant" || !Array.isArray(record.content)) continue;
+    for (const block of record.content) {
+      if (block === null || typeof block !== "object" || Array.isArray(block)) continue;
+      const call = block as Record<string, unknown>;
+      if (call.type !== "toolCall") continue;
+      const id = typeof call.toolCallId === "string" ? call.toolCallId : call.id;
+      if (typeof id !== "string" || id.length === 0) continue;
+      const serialized = JSON.stringify(call);
+      const normalized = serialized.replace(/\\"/g, '"');
+      if (normalized.includes("static-content/cli.ts")
+        && /"(?:command|op|action)"\s*:\s*"create"/.test(normalized)) {
+        ids.add(id);
+      }
+    }
+  }
+  return ids;
+}
+
+function recoverPublishedMappingIds(messages: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  const createIds = createToolCallIds(messages);
+  for (const message of messages) {
+    if (!isToolResultMessage(message) || message.isError === true) continue;
+    const toolCallId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
+    if (!toolCallId || !createIds.has(toolCallId)) continue;
+    collectPublicPathIds(message, ids, new Set());
+  }
+  return ids;
+}
+
+function reportFromMapping(mapping: StaticMappingRecord): HostRecapReport {
+  const response = toStaticMapping(mapping);
+  return {
+    id: response.id,
+    label: response.label,
+    publicPath: response.publicPath,
+    createdAt: response.createdAt,
+  };
+}
+
+/**
+ * Resolve reports from the session stamp first, then recover legacy mappings
+ * from tool-result output in this session's in-memory transcript. A stamped
+ * row from another session is never admitted by the journal fallback.
+ */
+export function collectRecapReports(
+  session: Pick<AgentSession, "sessionId" | "messages">,
+): HostRecapReport[] {
+  const sessionId = session.sessionId.trim();
+  const reports = new Map<string, HostRecapReport>();
+  for (const mapping of listStaticMappingsForSession(sessionId)) {
+    reports.set(mapping.id, {
+      id: mapping.id,
+      label: mapping.label,
+      publicPath: mapping.publicPath,
+      createdAt: mapping.createdAt,
+    });
+  }
+
+  const journalIds = recoverPublishedMappingIds(session.messages);
+  for (const mapping of listStaticMappings()) {
+    if (mapping.state !== "active" || !journalIds.has(mapping.id)) continue;
+    if (mapping.sessionId !== undefined && mapping.sessionId !== sessionId) continue;
+    reports.set(mapping.id, reportFromMapping(mapping));
+  }
+
+  return [...reports.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+}
+
+function reportsPromptText(reports: readonly HostRecapReport[]): string {
+  return reports.map((report) => `${report.label}: ${report.publicPath}`).join("\n");
+}
 
 /** Output language named in the recap prompt for a UI locale (#189).
  *  Missing/unknown locales default to English, matching the UI default. */
@@ -49,8 +165,13 @@ export function recapOutputLanguage(locale?: Locale): string {
 }
 
 /** Render the SDK recap template with the UI-locale output instruction. */
-export function buildRecapPrompt(goal: string, locale?: Locale): string {
-  return prompt.render(RECAP_USER_TEMPLATE, { goal, task: "", language: recapOutputLanguage(locale) });
+export function buildRecapPrompt(goal: string, locale?: Locale, reports: readonly HostRecapReport[] = []): string {
+  return prompt.render(RECAP_USER_TEMPLATE, {
+    goal,
+    task: "",
+    language: recapOutputLanguage(locale),
+    reports: reportsPromptText(reports),
+  });
 }
 
 export interface IdleRecapOptions {
@@ -79,8 +200,10 @@ export interface IdleRecap {
   /** Latest recap text for host_attach / recap_redeliver delivery; undefined
    *  until one lands. A new recap replaces the buffer; delivery never clears it. */
   bufferedRecap(): string | undefined;
-  /** Drop the buffered text: new work superseded it, so a host that stays
-   *  alive must not replay an hours-old recap on a later mount. */
+  /** Reports paired with the latest buffered recap, when any. */
+  bufferedReports(): HostRecapReport[] | undefined;
+  /** Drop the buffered text and its report metadata: new work superseded it,
+   *  so a host that stays alive must not replay an hours-old recap on a later mount. */
   clearBuffered(): void;
   /** Final teardown: cancel the timer and any in-flight turn. */
   dispose(): void;
@@ -91,6 +214,7 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
   let timer: Timer | undefined;
   let abort: AbortController | undefined;
   let buffered: string | undefined;
+  let bufferedReports: HostRecapReport[] | undefined;
   let disposed = false;
 
   /**
@@ -126,7 +250,8 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
     if (!idleConditionsHold()) return;
     if (!session.model) return;
     if (session.messages.length === 0) return;
-    const promptText = buildRecapPrompt(recapGoalText(), options.locale);
+    const reports = collectRecapReports(session);
+    const promptText = buildRecapPrompt(recapGoalText(), options.locale, reports);
     const controller = new AbortController();
     abort = controller;
     void (async () => {
@@ -139,7 +264,13 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
         if (!replyText.trim()) return;
         sessionManager.recordRecap(replyText);
         buffered = replyText;
-        const frame: HostRecapFrame = { type: "recap", text: replyText, sessionId: session.sessionId };
+        bufferedReports = reports.length > 0 ? reports : undefined;
+        const frame: HostRecapFrame = {
+          type: "recap",
+          text: replyText,
+          sessionId: session.sessionId,
+          ...(reports.length > 0 ? { reports } : {}),
+        };
         transport.emitHostFrame(frame);
       } catch (error) {
         // An abort is the supersede path, not a failure. Real errors (e.g. a
@@ -195,8 +326,10 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
     cancel,
     pending: () => timer !== undefined || abort !== undefined,
     bufferedRecap: () => buffered,
+    bufferedReports: () => bufferedReports?.map((report) => ({ ...report })),
     clearBuffered: () => {
       buffered = undefined;
+      bufferedReports = undefined;
     },
     dispose,
   };

@@ -75,6 +75,27 @@ test("local JSON CLI creates, lists, updates, and revokes without HTTP", async (
   }
 });
 
+test("create defaults omitted sessionId from PI_SESSION_ID", async () => {
+  const paths = isolatedStore();
+  const savedSessionId = process.env.PI_SESSION_ID;
+  process.env.PI_SESSION_ID = "  cli-session  ";
+  try {
+    await withStore(paths, async () => {
+      const created = await cli.executeStaticContentCommand({
+        command: "create",
+        id: "env-session-report",
+        persistent: true,
+        projectRoot: "/opt/projects/main",
+      });
+      assert.equal(created.mapping.sessionId, "cli-session");
+    });
+  } finally {
+    if (savedSessionId === undefined) delete process.env.PI_SESSION_ID;
+    else process.env.PI_SESSION_ID = savedSessionId;
+    rmSync(paths.dir, { recursive: true, force: true });
+  }
+});
+
 test("local JSON CLI rejects non-static fields", async () => {
   await assert.rejects(
     () => cli.executeStaticContentCommand({ command: "create", project: "/tmp/project", projectRoot: "/opt/projects/main" }),

@@ -675,6 +675,19 @@ export function listStaticMappings(): StaticMappingRecord[] {
   sweepExpiredStaticMappings();
   return cloneRecords(readMappingsFile());
 }
+/**
+ * Return active mappings stamped with one session id in creation order.
+ * This is a response-level helper so callers receive the public URL rather
+ * than the agent-owned persisted row.
+ */
+export function listStaticMappingsForSession(sessionId: string): StaticMapping[] {
+  const normalizedSessionId = sessionId.trim();
+  if (!normalizedSessionId) return [];
+  return listStaticMappings()
+    .filter((mapping) => mapping.state === "active" && mapping.sessionId === normalizedSessionId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    .map(toRecordResponse);
+}
 
 export function getStaticMapping(id: string): StaticMappingRecord | null {
   validateStaticMappingId(id);
