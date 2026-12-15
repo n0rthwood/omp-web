@@ -364,6 +364,7 @@ export const zhCNLocale: LocalePlugin = {
     "chat.loadingEarlier": "正在加载更早的消息…",
     "chat.recapLabel": "※ 回顾：",
     "chat.recapTooltip": "您离开时的回顾",
+    "chat.recapReports": "本会话发布的报告",
     "chat.emptyAssistant": "（无可见内容）",
     "outline.trigger": "大纲",
     "outline.title": "会话大纲",

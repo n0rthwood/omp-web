@@ -364,6 +364,7 @@ export const enLocale: LocalePlugin = {
     "chat.loadingEarlier": "Loading earlier messages...",
     "chat.recapLabel": "※ recap: ",
     "chat.recapTooltip": "Recap while you were away",
+    "chat.recapReports": "Reports published in this session",
     "chat.emptyAssistant": "(no visible content)",
     "outline.trigger": "Outline",
     "outline.title": "Session outline",

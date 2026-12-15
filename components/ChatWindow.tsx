@@ -30,7 +30,10 @@ import { ExtensionStatusBar } from "./ExtensionStatusBar";
 import { ProviderStatusStrip } from "./ProviderStatusStrip";
 import { OmpWordmark } from "./OmpWordmark";
 import { useI18n } from "@/hooks/useI18n";
-import { useAgentSession, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
+import { useAgentSession, recapReportMappingPath, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
+import { getCurrentMachineId } from "@/lib/api-path";
+import { aggregatePublicHref, publicPath as staticPublicPath } from "./static-content-helpers";
+import type { StaticMapping } from "@/lib/static-mappings";
 import { formatWaitSeconds, useWaitElapsed } from "@/hooks/useWaitElapsed";
 import { useSessionLatency } from "@/hooks/useSessionLatency";
 import { useDragDrop } from "@/hooks/useDragDrop";
@@ -1150,6 +1153,34 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               >
                 {t("chat.recapLabel")}
                 {notice.text}
+                {notice.reports && notice.reports.length > 0 && (
+                  <div data-testid="recap-reports" style={{ marginTop: 6, fontStyle: "normal" }}>
+                    <div>{t("chat.recapReports")}</div>
+                    <ul style={{ margin: "2px 0 0", paddingLeft: 18 }}>
+                      {notice.reports.map((report, index) => {
+                        const mappingPath = recapReportMappingPath(report.publicPath);
+                        // #189: the report's publicPath carries the host-local
+                        // machine id; aggregatePublicHref rebuilds remote links
+                        // from the registry machine id the browser is viewing
+                        // (getCurrentMachineId, synced by MachineProvider) and
+                        // trusts the local machine's path verbatim.
+                        const href = mappingPath
+                          ? aggregatePublicHref({
+                              machineId: getCurrentMachineId(),
+                              mapping: { id: mappingPath.mappingId, entryFile: mappingPath.entryFile, publicPath: report.publicPath } as StaticMapping,
+                            })
+                          : staticPublicPath(report.publicPath);
+                        return (
+                          <li key={`${report.id}:${index}`}>
+                            <a data-testid="recap-report-link" href={href} target="_blank" rel="noreferrer" style={{ textDecoration: "underline" }}>
+                              {report.label.trim() ? report.label : report.id}
+                            </a>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
               </div>
             ))}
             {/* #104: while browsing history, live-only streaming/pending

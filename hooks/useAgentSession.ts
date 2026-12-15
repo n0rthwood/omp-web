@@ -48,6 +48,7 @@ import {
   type RefreshCoalescer,
 } from "@/lib/history-window";
 import { SYSTEM_PROMPT_ENTRY_ID, type TranscriptSystemPrompt } from "@/lib/system-prompt-transcript";
+import type { HostRecapReport } from "@/lib/session-host-protocol";
 
 export interface SessionData {
   sessionId: string;
@@ -201,6 +202,49 @@ type NoticeAction =
 export interface RecapNotice {
   id: string;
   text: string;
+  /** Static-content reports published in this session (#189), oldest first.
+   *  Absent when the delivering host carried none (older host or no reports). */
+  reports?: HostRecapReport[];
+}
+
+/**
+ * Defensive cleanup of a recap frame's `reports` payload (#189). The wire is
+ * host-produced but the browser must never throw on a malformed entry: only
+ * entries whose `id`, `label` and `publicPath` are all non-empty strings
+ * survive (a whitespace-only `label` survives so the renderer can fall back
+ * to the id); `createdAt` degrades to "" when it is not a string. Returns
+ * `undefined` for a non-array payload or when nothing survives, so a notice
+ * without reports stays byte-identical to the pre-#189 shape.
+ */
+export function sanitizeRecapReports(value: unknown): HostRecapReport[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const reports: HostRecapReport[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const { id, label, publicPath, createdAt } = entry as Record<string, unknown>;
+    if (typeof id !== "string" || id.length === 0) continue;
+    if (typeof label !== "string" || label.length === 0) continue;
+    if (typeof publicPath !== "string" || publicPath.length === 0) continue;
+    reports.push({ id, label, publicPath, createdAt: typeof createdAt === "string" ? createdAt : "" });
+  }
+  return reports.length > 0 ? reports : undefined;
+}
+
+/**
+ * Split a report `publicPath` (`/static/<machineId>/<mappingId>/<entryFile>`)
+ * into the mapping id and entry file, percent-decoded for re-encoding by the
+ * static-content href helper. Returns `null` for anything not of that shape
+ * (the caller then links the publicPath verbatim).
+ */
+export function recapReportMappingPath(publicPath: string): { mappingId: string; entryFile: string } | null {
+  const segments = publicPath.split("/").filter((segment) => segment.length > 0);
+  if (segments.length < 4 || segments[0] !== "static") return null;
+  try {
+    const decoded = segments.map((segment) => decodeURIComponent(segment));
+    return { mappingId: decoded[2], entryFile: decoded.slice(3).join("/") };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -209,8 +253,9 @@ export interface RecapNotice {
  * buffered recap to every subscribed stream, so a tab that already rendered
  * it live must not stack a duplicate (each tab shows a recap exactly once).
  */
-export function appendRecapNotice(notices: RecapNotice[], text: string, id: string): RecapNotice[] {
-  return notices.some((notice) => notice.text === text) ? notices : [...notices, { id, text }];
+export function appendRecapNotice(notices: RecapNotice[], text: string, id: string, reports?: HostRecapReport[]): RecapNotice[] {
+  if (notices.some((notice) => notice.text === text)) return notices;
+  return [...notices, { id, text, ...(reports && reports.length > 0 ? { reports } : {}) }];
 }
 
 export type AgentPhase =
@@ -2696,7 +2741,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const text = event.text as string | undefined;
         const eventSessionId = event.sessionId as string | undefined;
         if (!text || eventSessionId !== sessionIdRef.current) break;
-        setRecapNotices((prev) => appendRecapNotice(prev, text, createClientId()));
+        const reports = sanitizeRecapReports(event.reports);
+        setRecapNotices((prev) => appendRecapNotice(prev, text, createClientId(), reports));
         break;
       }
       case "extension_ui_cancelled":

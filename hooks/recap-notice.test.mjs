@@ -12,7 +12,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { appendRecapNotice } from "./useAgentSession.ts";
+import { appendRecapNotice, sanitizeRecapReports, recapReportMappingPath } from "./useAgentSession.ts";
+import { aggregatePublicHref } from "../components/static-content-helpers.ts";
 import { enLocale } from "../lib/i18n/messages/en.ts";
 import { zhCNLocale } from "../lib/i18n/messages/zh-CN.ts";
 
@@ -41,7 +42,8 @@ test('case "recap" keeps the session-id guard and appends through the dedupe hel
   assert.ok(start >= 0, "recap case present");
   const body = source.slice(start, source.indexOf('case "extension_ui_cancelled":', start));
   assert.match(body, /eventSessionId !== sessionIdRef\.current\) break/);
-  assert.match(body, /setRecapNotices\(\(prev\) => appendRecapNotice\(prev, text, createClientId\(\)\)\)/);
+  assert.match(body, /setRecapNotices\(\(prev\) => appendRecapNotice\(prev, text, createClientId\(\), reports\)\)/);
+  assert.match(body, /const reports = sanitizeRecapReports\(event\.reports\)/);
   assert.ok(!/\[\.\.\.prev, \{ id:/.test(body), "no second, un-deduped rendering path");
 });
 
@@ -88,4 +90,89 @@ test("the recap notice label and tooltip are localized, not hardcoded English (#
   assert.match(zhCNLocale.messages["chat.recapTooltip"], /回顾/);
   assert.match(zhCNLocale.messages["chat.recapLabel"], /回顾/);
   assert.doesNotMatch(zhCNLocale.messages["chat.recapLabel"], /recap/);
+});
+
+test("reports ride along on append, are absent when none, and survive a deduped redelivery (#189)", () => {
+  const reports = [
+    { id: "r1", label: "First report", publicPath: "/static/host-a/r1/index.html", createdAt: "2026-12-15T00:00:00.000Z" },
+    { id: "r2", label: "Second report", publicPath: "/static/host-a/r2/report.html", createdAt: "2026-12-15T01:00:00.000Z" },
+  ];
+  const withReports = appendRecapNotice([], "All caught up.", "n1", reports);
+  assert.deepEqual(withReports, [{ id: "n1", text: "All caught up.", reports }]);
+  // A redelivery with the same text must return the same state — the first
+  // delivery's reports stay put, nothing stacks, nothing is replaced.
+  const redelivered = appendRecapNotice(withReports, "All caught up.", "n2", [
+    { id: "other", label: "Other", publicPath: "/static/host-a/other/index.html", createdAt: "" },
+  ]);
+  assert.equal(redelivered, withReports);
+  assert.deepEqual(redelivered[0].reports, reports);
+  // No reports (older host / none published): the notice shape is unchanged.
+  const plain = appendRecapNotice([], "Plain recap.", "n3");
+  assert.deepEqual(plain, [{ id: "n3", text: "Plain recap." }]);
+  assert.equal("reports" in plain[0], false);
+  assert.equal("reports" in appendRecapNotice([], "Empty recap.", "n4", [])[0], false);
+});
+
+test("sanitizeRecapReports drops malformed entries and never throws (#189)", () => {
+  assert.equal(sanitizeRecapReports(undefined), undefined);
+  assert.equal(sanitizeRecapReports(null), undefined);
+  assert.equal(sanitizeRecapReports("reports"), undefined);
+  assert.equal(sanitizeRecapReports({}), undefined);
+  assert.equal(sanitizeRecapReports([]), undefined);
+  const cleaned = sanitizeRecapReports([
+    null,
+    "nope",
+    42,
+    {},
+    { id: "", label: "X", publicPath: "/static/h/x/index.html" },
+    { id: "x", label: "", publicPath: "/static/h/x/index.html" },
+    { id: "x", label: "X", publicPath: "" },
+    { id: 7, label: "X", publicPath: "/static/h/x/index.html" },
+    { id: "x", label: "X", publicPath: null },
+    { id: "r1", label: "Kept", publicPath: "/static/host-a/r1/index.html", createdAt: "2026-12-15T00:00:00.000Z" },
+    // Whitespace-only label survives (non-empty string) so the renderer can
+    // fall back to the id; a non-string createdAt degrades to "".
+    { id: "r2", label: "  ", publicPath: "/static/host-a/r2/index.html", createdAt: 123 },
+  ]);
+  assert.deepEqual(cleaned, [
+    { id: "r1", label: "Kept", publicPath: "/static/host-a/r1/index.html", createdAt: "2026-12-15T00:00:00.000Z" },
+    { id: "r2", label: "  ", publicPath: "/static/host-a/r2/index.html", createdAt: "" },
+  ]);
+});
+
+test("recap report hrefs resolve locally verbatim and remotely via the gateway registry id (#189)", () => {
+  // Same composition ChatWindow performs: parse the host-local publicPath,
+  // then hand mapping id + entry file to aggregatePublicHref.
+  const hrefFor = (publicPath, machineId) => {
+    const parsed = recapReportMappingPath(publicPath);
+    assert.ok(parsed, `parseable: ${publicPath}`);
+    return aggregatePublicHref({ machineId, mapping: { id: parsed.mappingId, entryFile: parsed.entryFile, publicPath } });
+  };
+  const hostLocal = "/static/joysort187/r1/reports/index.html";
+  assert.deepEqual(recapReportMappingPath(hostLocal), { mappingId: "r1", entryFile: "reports/index.html" });
+  // Local view: the host's own path is trusted verbatim.
+  assert.equal(hrefFor(hostLocal, "local"), "/static/joysort187/r1/reports/index.html");
+  // Fleet view: the gateway resolves the first segment by registry id, so
+  // the host-local segment is rebuilt, not echoed.
+  assert.equal(hrefFor(hostLocal, "gpu-1"), "/static/gpu-1/r1/reports/index.html");
+  assert.equal(hrefFor(hostLocal, "remote #1"), "/static/remote%20%231/r1/reports/index.html");
+  // Percent-encoded entry segments round-trip through decode + re-encode.
+  assert.equal(hrefFor("/static/h/r1/my%20report.html", "gpu-1"), "/static/gpu-1/r1/my%20report.html");
+  // Malformed paths are rejected for the caller to link verbatim.
+  assert.equal(recapReportMappingPath(""), null);
+  assert.equal(recapReportMappingPath("/static/only-host"), null);
+  assert.equal(recapReportMappingPath("/other/host-a/r1/index.html"), null);
+  assert.equal(recapReportMappingPath("/static/h/r1/%E0%A4%A"), null);
+});
+
+test("ChatWindow renders the localized reports heading and one new-tab link per report (#189)", async () => {
+  const chatWindow = await readFile(new URL("../components/ChatWindow.tsx", import.meta.url), "utf8");
+  assert.match(chatWindow, /data-testid="recap-reports"/);
+  assert.match(chatWindow, /data-testid="recap-report-link"/);
+  assert.match(chatWindow, /\{t\("chat\.recapReports"\)\}/);
+  assert.match(chatWindow, /aggregatePublicHref\(\{/);
+  assert.match(chatWindow, /target="_blank"/);
+  assert.match(chatWindow, /report\.label\.trim\(\) \? report\.label : report\.id/);
+  assert.equal(enLocale.messages["chat.recapReports"], "Reports published in this session");
+  assert.equal(zhCNLocale.messages["chat.recapReports"], "本会话发布的报告");
 });
