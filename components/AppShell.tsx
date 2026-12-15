@@ -909,6 +909,8 @@ function AppShellBody({ initialTarget, initialSession, resolutionRevision }: App
     try {
       const response = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sessionId)}/auto-name`), {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ locale }),
       });
       const body = (await response.json().catch(() => ({}))) as { title?: string; error?: string };
       if (!response.ok || !body.title) {
@@ -928,7 +930,7 @@ function AppShellBody({ initialTarget, initialSession, resolutionRevision }: App
       setAutoNameStatus({ kind: "error", message });
       autoNameTimerRef.current = setTimeout(() => setAutoNameStatus({ kind: "idle" }), 5000);
     }
-  }, [autoNameStatus.kind, selectedSession?.id]);
+  }, [autoNameStatus.kind, selectedSession?.id, locale]);
 
   useEffect(() => {
     if (autoNameTimerRef.current) clearTimeout(autoNameTimerRef.current);

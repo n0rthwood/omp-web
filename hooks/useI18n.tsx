@@ -34,14 +34,39 @@ function getMessages(): Record<string, Record<string, string>> {
   }));
 }
 
-function readInitialLocale(): Locale {
+/** The UI locale explicitly persisted by the user, if any. */
+function readStoredUiLocale(): Locale | undefined {
   try {
     const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
     if (stored === "en" || stored === "zh-CN") return stored;
   } catch {
     // 隐私模式或存储不可用时继续使用浏览器语言。
   }
-  return resolveBrowserLocale(window.navigator.languages.length ? window.navigator.languages : [window.navigator.language]);
+  return undefined;
+}
+
+let currentUiLocale: Locale | undefined;
+
+/** Record the locale the UI is showing right now. Called by
+ *  {@link I18nProvider} on mount and on every change. */
+function setCurrentUiLocale(locale: Locale): void {
+  currentUiLocale = locale;
+}
+
+/**
+ * The UI locale currently in effect, once {@link I18nProvider} has mounted.
+ * This is the EFFECTIVE locale — an explicit choice or one resolved from the
+ * browser language — so consumers outside React (prompt frames carrying the
+ * locale for title generation, #81) follow the language the user actually
+ * sees, not only a stored preference. Undefined before the provider mounts.
+ */
+export function readUiLocale(): Locale | undefined {
+  return currentUiLocale;
+}
+
+function readInitialLocale(): Locale {
+  return readStoredUiLocale()
+    ?? resolveBrowserLocale(window.navigator.languages.length ? window.navigator.languages : [window.navigator.language]);
 }
 
 /**
@@ -63,6 +88,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     setLocaleState(next);
     document.documentElement.lang = next;
     writeLocaleCookie(next);
+    setCurrentUiLocale(next);
     setHydrated(true);
   }, []);
 
@@ -70,6 +96,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     if (!getLocalePlugin(next)) return;
     setLocaleState(next);
     document.documentElement.lang = next;
+    setCurrentUiLocale(next);
     try {
       writeLocaleCookie(next);
       window.localStorage.setItem(LOCALE_STORAGE_KEY, next);

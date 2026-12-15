@@ -12,6 +12,11 @@ export async function POST(
   const { id } = await params;
   const blocked = await requireVisibleSession(req, id);
   if (blocked) return blocked;
+  // Optional UI locale from the caller (#81): forwarded to the host so the
+  // manual title is generated with the shared locale-aware prompt. Old
+  // clients send no body; the host defaults to English.
+  const body = await req.json().catch(() => null) as { locale?: unknown } | null;
+  const locale = typeof body?.locale === "string" && body.locale.trim() ? body.locale : undefined;
 
   try {
     const filePath = await resolveSessionPath(id);
@@ -31,7 +36,7 @@ export async function POST(
     // button is an explicit user action, so it force-overwrites (the SDK
     // no-ops "auto" over "user") and protects the name from auto re-titling.
     // A refused write surfaces as the host's exact 409 message.
-    const result = await session.send({ type: "auto_name" }) as { title: string | null; skipped?: boolean };
+    const result = await session.send({ type: "auto_name", ...(locale ? { locale } : {}) }) as { title: string | null; skipped?: boolean };
 
     if (!session.isAlive()) {
       return NextResponse.json({ error: SESSION_CLOSED_TITLE_ERROR }, { status: 409 });

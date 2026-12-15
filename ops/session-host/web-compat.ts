@@ -43,10 +43,12 @@ import {
 } from "../../lib/plan-mode-web";
 import { PRESET_FULL } from "../../lib/tool-presets";
 import {
+  applyTitleLocale,
+  buildManualTitleSource,
   fallbackTitle,
-  findFirstTitleSource,
-  findFirstUserMessage,
   generateSessionTitle,
+  mergeTitleMessages,
+  normalizeTitleLocale,
   shouldAutoGenerateTitle,
 } from "../../lib/session-title";
 import { sessionPathKey } from "../../lib/session-path";
@@ -326,6 +328,8 @@ interface SubagentProgressPayload {
 
 interface PromptMeta {
   message: string;
+  /** UI locale learned from the prompt frame (#81); drives auto-title prompt. */
+  locale?: Locale;
   streamingBehavior?: string;
   /** Client draft identity (#88); rides prompt_result via a host-only frame. */
   promptId?: string;
@@ -840,7 +844,17 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // web-side, so only the rename event + mirror are emitted here).
   // -------------------------------------------------------------------------
 
-  async function maybeAutoGenerateTitle(message: string): Promise<void> {
+  /** Learn the UI locale from a wire frame (#81): when the client sends a
+   *  locale, normalize it and install the shared title prompt on the session
+   *  so SDK-internal retitling follows it. Old clients send none. */
+  function learnedTitleLocale(command: WireCommand): Locale | undefined {
+    if (typeof command.locale !== "string" || !command.locale.trim()) return undefined;
+    const locale = normalizeTitleLocale(command.locale);
+    applyTitleLocale(webSession, locale);
+    return locale;
+  }
+
+  async function maybeAutoGenerateTitle(message: string, locale?: Locale) {
     const commandNames = new Set(
       (session.extensionRunner?.getRegisteredCommands() ?? []).map((command) => command.name),
     );
@@ -857,7 +871,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     try {
       let title: string | undefined;
       try {
-        title = (await generateSessionTitle(webSession, message))?.title;
+        title = (await generateSessionTitle(webSession, message, locale))?.title;
       } catch (error) {
         console.error("[pi-web] auto title generation failed:", errorMessage(error));
       }
@@ -1204,13 +1218,20 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
   }
 
-  async function executeAutoName(): Promise<object> {
-    const source = findFirstTitleSource(sessionManager.buildSessionContext().messages)
-      ?? findFirstUserMessage(session.agent.state.messages);
+  async function executeAutoName(command: WireCommand) {
+    const locale = learnedTitleLocale(command);
+    // Manual title context (#81): last 3 user prompts + last 3 assistant
+    // feedback messages over durable journal messages merged with live
+    // agent state, so a just-finished exchange whose journal append is
+    // still queued is not omitted from the selection.
+    const source = buildManualTitleSource(mergeTitleMessages(
+      sessionManager.buildSessionContext().messages,
+      session.agent.state.messages,
+    ));
     if (!source) return { title: null, skipped: true };
     let title: string | undefined;
     try {
-      title = (await generateSessionTitle(webSession, source))?.title;
+      title = (await generateSessionTitle(webSession, source, locale))?.title;
     } catch (error) {
       console.error("[pi-web] manual title generation failed:", errorMessage(error));
     }
@@ -1323,9 +1344,11 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             if (session.isBashRunning) {
               throw new Error("Cannot send a prompt while a shell command is running");
             }
+            const locale = learnedTitleLocale(command);
             if (typeof id === "string") {
               promptMeta.set(id, {
                 message: String(command.message ?? ""),
+                ...(locale ? { locale } : {}),
                 ...(typeof command.streamingBehavior === "string" ? { streamingBehavior: command.streamingBehavior } : {}),
                 ...(typeof command.promptId === "string" && command.promptId ? { promptId: command.promptId } : {}),
               });
@@ -1335,9 +1358,11 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           }
           case "abort_and_prompt": {
             recap.cancel();
+            const locale = learnedTitleLocale(command);
             if (typeof id === "string") {
               promptMeta.set(id, {
                 message: String(command.message ?? ""),
+                ...(locale ? { locale } : {}),
                 ...(typeof command.promptId === "string" && command.promptId ? { promptId: command.promptId } : {}),
               });
             }
@@ -1539,7 +1564,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             runHostCommand(id, type, () => executeBashCommand(command));
             return;
           case "auto_name":
-            runHostCommand(id, type, executeAutoName);
+            runHostCommand(id, type, () => executeAutoName(command));
             return;
           case "delete_session":
             // Backgrounded like other long host commands so shutdown/abort/
@@ -1679,7 +1704,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           emitSessionInfo();
           const meta = promptMeta.get(promptId);
           if (meta && !meta.streamingBehavior) {
-            void maybeAutoGenerateTitle(meta.message);
+            void maybeAutoGenerateTitle(meta.message, meta.locale);
           }
           // Local extension outcome (rpc-mode.ts:1875 agentInvoked:false) never
           // emits prompt_result — release the admission or the bash/idle guards

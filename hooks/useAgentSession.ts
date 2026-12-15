@@ -25,6 +25,7 @@ import type { ModelRoleAssignment } from "@/lib/api-types";
 import { planModeStartupInfo, planModeTransitionErrorMessage, planSlashCommandIntent, planSlashCommandOutcome, type WebPlanModeInfo } from "@/lib/plan-mode-web";
 import type { ConversationConfigSnapshot } from "@/lib/conversation-config-types";
 import { useWebUser } from "@/hooks/useWebUser";
+import { readUiLocale } from "@/hooks/useI18n";
 import type { HistoryBoundary, HistoryPage, JournalAnchor } from "@/lib/session-history";
 import { useStickToBottom } from "use-stick-to-bottom";
 import { useReducedMotion } from "@/hooks/useReducedMotion";
@@ -3122,6 +3123,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     clearHistoricView();
 
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+    const titleLocale = readUiLocale();
     let sentSessionId: string | null = null;
     let promptRequestStarted = false;
 
@@ -3145,6 +3147,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             type: "prompt",
             promptId,
             message,
+            ...(titleLocale ? { locale: titleLocale } : {}),
             ...(piImages?.length ? { images: piImages } : {}),
           });
           promoteNewSession(1, message);
@@ -3157,6 +3160,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           type: "prompt",
           promptId,
           message,
+          ...(titleLocale ? { locale: titleLocale } : {}),
           ...(piImages?.length ? { images: piImages } : {}),
         });
       }
@@ -3677,11 +3681,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const promptId = createClientId();
     const submission = submissions.track(draftKey, message, promptId);
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+    const titleLocale = readUiLocale();
     try {
       await sendAgentCommand(sid, {
         type: "prompt",
         promptId,
         message,
+        ...(titleLocale ? { locale: titleLocale } : {}),
         streamingBehavior: behavior,
         ...(piImages?.length ? { images: piImages } : {}),
       });

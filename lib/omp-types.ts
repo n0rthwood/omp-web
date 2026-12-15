@@ -215,6 +215,7 @@ export interface AgentSessionLike {
     details?: { planFilePath?: string; title?: string; planExists?: boolean };
   }>;
   setPlanReferencePath?(path: string): void;
+  setTitleSystemPrompt?(prompt: string | undefined): void;
   getContextUsage(): { tokens: number; contextWindow: number; percent: number } | undefined;
   dispose?(options?: { keepAlive?: boolean }): Promise<void>;
 }

@@ -2303,14 +2303,18 @@ function SessionItem({
     if (session.transient || resummarizing) return;
     setResummarizing(true);
     try {
-      const res = await fetch(apiPath(`/api/sessions/${encodeURIComponent(session.id)}/auto-name`), { method: "POST" });
+      const res = await fetch(apiPath(`/api/sessions/${encodeURIComponent(session.id)}/auto-name`), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ locale }),
+      });
       if (res.ok) onRenamed?.();
     } catch {
       // ignore — the row simply keeps its previous title.
     } finally {
       setResummarizing(false);
     }
-  }, [session.id, session.transient, resummarizing, onRenamed]);
+  }, [session.id, session.transient, resummarizing, onRenamed, locale]);
 
   const busy = confirmDelete || renaming;
 
