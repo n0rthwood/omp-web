@@ -857,6 +857,10 @@ export class AgentSessionWrapper {
       // Draft identity rides the wire so a reattached wrapper can settle the
       // prompt after a web restart (the SDK ignores unknown command fields).
       if (promptId) frame.promptId = promptId;
+      // UI locale (#81): the session host learns it from the prompt frame and
+      // generates the automatic title in that language. This frame is rebuilt
+      // field by field, so a field not copied here never reaches the host.
+      if (typeof command.locale === "string" && command.locale) frame.locale = command.locale;
       this.writeFrame(frame);
       // Fire-and-forget ack: failures are surfaced through settlePromptById
       // (prompt_error); swallowing here keeps the rejection from escaping.
