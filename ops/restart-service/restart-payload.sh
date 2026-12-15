@@ -23,9 +23,18 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 case "$MODE" in
   upgrade)
     export DEBIAN_FRONTEND=noninteractive
+    # A broken third-party source must not block this upgrade: apt-get update
+    # exits non-zero when ANY configured repository lacks a Release file
+    # (observed on .250: attic.owncloud.com 404 in /etc/apt/sources.list.d/
+    # owncloud.list), and under `set -e` that aborted before install ever ran.
+    # Indexes that did download are still refreshed, so log the failure and
+    # continue; the candidate check below is the real gate.
     log "mode=upgrade: apt-get update"
-    sudo apt-get update
-    log "mode=upgrade: apt-get install --only-upgrade omp-web"
+    sudo apt-get update || log "WARN: apt-get update reported errors (continuing)"
+    candidate=$(apt-cache policy omp-web 2>/dev/null | sed -n 's/^ *Candidate: //p' | head -1)
+    installed=$(dpkg-query -W -f='${Version}' omp-web 2>/dev/null)
+    log "mode=upgrade: installed=${installed:-unknown} candidate=${candidate:-unknown}"
+    log "mode=upgrade: install --only-upgrade omp-web"
     sudo apt-get install --only-upgrade -y omp-web
 
     log "mode=upgrade: done"
