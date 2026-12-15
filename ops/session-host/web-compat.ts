@@ -31,6 +31,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { getOmpSetting } from "../../lib/omp-setting-access";
+import type { Locale } from "../../lib/i18n/types";
 import {
   applyWebPlanModeTransition,
   readPersistedPlanModeState,
@@ -347,6 +348,8 @@ export interface WebCompatOptions {
   /** Startup persisted an explicit model default (old wrapper invalidated the
    *  web models cache); carried on the next session_info mirror. */
   modelDefaultChanged?: boolean;
+  /** UI locale at host spawn (#189): the idle recap is written in it. */
+  locale?: Locale;
 }
 
 /** Wire command shape: the transport parses NDJSON; commands carry a string
@@ -537,6 +540,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     settings,
     transport,
     isDisposed: () => disposed,
+    ...(options.locale ? { locale: options.locale } : {}),
   });
 
   /** Latest in-flight assistant partial (#99), fed by the outbound tap. */

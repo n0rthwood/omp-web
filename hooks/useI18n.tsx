@@ -3,11 +3,21 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { getLocalePlugin, getSupportedLocales, resolveBrowserLocale } from "@/lib/i18n/registry";
 import { translateMessage } from "@/lib/i18n/format";
-import type { Locale, LocalePlugin, TranslationParams } from "@/lib/i18n/types";
+import { UI_LOCALE_COOKIE, type Locale, type LocalePlugin, type TranslationParams } from "@/lib/i18n/types";
 
 const LOCALE_STORAGE_KEY = "pi-locale";
 const defaultLocale: Locale = "en";
 
+/** Mirror the UI locale into a cookie (#189) so server routes spawning a
+ *  session host can pass it on (exit: the idle recap's language). The value
+ *  is a UI preference, not a credential; localStorage stays the source. */
+function writeLocaleCookie(locale: Locale): void {
+  try {
+    document.cookie = `${UI_LOCALE_COOKIE}=${locale}; path=/; max-age=${60 * 60 * 24 * 365}; samesite=lax`;
+  } catch {
+    // Cookie unavailable (blocked): server-side spawns default to English.
+  }
+}
 interface I18nContextValue {
   locale: Locale;
   setLocale: (locale: Locale) => void;
@@ -52,6 +62,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     const next = readInitialLocale();
     setLocaleState(next);
     document.documentElement.lang = next;
+    writeLocaleCookie(next);
     setHydrated(true);
   }, []);
 
@@ -60,6 +71,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     setLocaleState(next);
     document.documentElement.lang = next;
     try {
+      writeLocaleCookie(next);
       window.localStorage.setItem(LOCALE_STORAGE_KEY, next);
     } catch {
       // 存储失败不影响当前页面内的语言切换。

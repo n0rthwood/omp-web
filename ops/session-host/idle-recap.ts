@@ -12,6 +12,7 @@ import type { AgentSession, SessionManager, Settings } from "@oh-my-pi/pi-coding
 import { prompt } from "@oh-my-pi/pi-utils";
 import { getOmpSetting } from "../../lib/omp-setting-access";
 import type { HostRecapFrame } from "../../lib/session-host-protocol";
+import type { Locale } from "../../lib/i18n/types";
 import type { SessionTransport } from "./transport";
 
 /** SDK clamp bounds for recap.idleSeconds (event-controller.ts:100-101). */
@@ -25,9 +26,14 @@ const RECAP_IDLE_DEFAULT_SECONDS = 240;
  * node_modules/@oh-my-pi/pi-coding-agent/src/prompts/system/recap-user.md
  * (SDK 19.4.11). Rendered with the same pi-utils `prompt.render` the TUI uses,
  * so the wire prompt matches the terminal byte-for-byte.
+ * One deliberate deviation (#189): a `language` line naming the UI locale,
+ * so the recap follows the UI language instead of drifting with the chat.
  */
 const RECAP_USER_TEMPLATE = `<recap>
 User stepped away; returning. Recap: <40 words, 1–2 plain sentences, no markdown. Lead: overall goal, current task; then one next action. Skip: root-cause narrative, fix internals, secondary to-dos, em-dash tangents.
+{% if language %}
+Write the recap in {{language}}.
+{% endif %}
 {% if goal %}
 Overall goal: {{goal}}
 {% endif %}
@@ -35,6 +41,17 @@ Overall goal: {{goal}}
 Active task: {{task}}
 {% endif %}
 </recap>`;
+
+/** Output language named in the recap prompt for a UI locale (#189).
+ *  Missing/unknown locales default to English, matching the UI default. */
+export function recapOutputLanguage(locale?: Locale): string {
+  return locale === "zh-CN" ? "Chinese (简体中文)" : "English";
+}
+
+/** Render the SDK recap template with the UI-locale output instruction. */
+export function buildRecapPrompt(goal: string, locale?: Locale): string {
+  return prompt.render(RECAP_USER_TEMPLATE, { goal, task: "", language: recapOutputLanguage(locale) });
+}
 
 export interface IdleRecapOptions {
   session: AgentSession;
@@ -44,6 +61,9 @@ export interface IdleRecapOptions {
   /** Host teardown gate (web-compat's `disposed` flag): a recap that lands
    *  after dispose emits nothing. */
   isDisposed: () => boolean;
+  /** UI locale at host spawn (#189): the recap is written in this language
+   *  regardless of the conversation language. Defaults to English. */
+  locale?: Locale;
 }
 
 export interface IdleRecap {
@@ -106,7 +126,7 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
     if (!idleConditionsHold()) return;
     if (!session.model) return;
     if (session.messages.length === 0) return;
-    const promptText = prompt.render(RECAP_USER_TEMPLATE, { goal: recapGoalText(), task: "" });
+    const promptText = buildRecapPrompt(recapGoalText(), options.locale);
     const controller = new AbortController();
     abort = controller;
     void (async () => {

@@ -1136,7 +1136,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               <div
                 key={notice.id}
                 data-testid="recap-notice"
-                title="Recap while you were away"
+                title={t("chat.recapTooltip")}
                 style={{
                   fontSize: 13,
                   fontStyle: "italic",
@@ -1148,7 +1148,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                   overflowY: "auto",
                 }}
               >
-                {"※ recap: "}
+                {t("chat.recapLabel")}
                 {notice.text}
               </div>
             ))}

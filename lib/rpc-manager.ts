@@ -15,6 +15,7 @@
  */
 
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { Locale } from "./i18n/types";
 import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcFrameDecoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
@@ -129,6 +130,8 @@ export interface RpcSessionStartOptions {
   toolNames?: string[];
   initialModel?: { provider: string; modelId: string };
   thinkingLevel?: ThinkingLevel;
+  /** UI locale for a fresh host (#189): its idle recap answers in it. */
+  locale?: Locale;
   /** Read-only reattach: never spawn when no live host answers (defect 2). */
   attachOnly?: boolean;
 }
@@ -1250,7 +1253,7 @@ const HOST_REPO_ROOT = import.meta.dir ? resolve(import.meta.dir, "..") : proces
  * argv for a fresh host, pinned with the host slice: flag encoding matching
  * ops/session-host/main.ts parseArgs (NOT a single JSON argument).
  */
-function hostSpawnArgs(start: HostStartOptions): string[] {
+export function hostSpawnArgs(start: HostStartOptions): string[] {
   const args = [
     join(HOST_REPO_ROOT, "ops", "session-host", "main.ts"),
     "--session-id", start.sessionId,
@@ -1261,6 +1264,7 @@ function hostSpawnArgs(start: HostStartOptions): string[] {
   if (start.toolNames !== undefined) args.push("--tools", JSON.stringify(start.toolNames));
   if (start.initialModel) args.push("--model", `${start.initialModel.provider}/${start.initialModel.modelId}`);
   if (start.thinkingLevel) args.push("--thinking-level", start.thinkingLevel);
+  if (start.locale) args.push("--locale", start.locale);
   return args;
 }
 
@@ -1449,6 +1453,7 @@ export async function startRpcSession(
             ...(options.toolNames !== undefined ? { toolNames: options.toolNames } : {}),
             ...(options.initialModel ? { initialModel: options.initialModel } : {}),
             ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+            ...(options.locale ? { locale: options.locale } : {}),
           });
           connection = await connectToHostWithRetry(connectionOptions);
         }

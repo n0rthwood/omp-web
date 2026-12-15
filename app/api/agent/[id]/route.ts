@@ -3,6 +3,8 @@ import { resolveSessionPath } from "@/lib/session-reader";
 import { startRpcSession, getRpcSession, attachLiveHostIfExists } from "@/lib/rpc-manager";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { requireVisibleSession } from "@/lib/web-session-guard";
+import { parseCookieValue } from "@/lib/web-auth-context";
+import { parseUiLocale, UI_LOCALE_COOKIE } from "@/lib/i18n/types";
 
 // POST /api/agent/[id] - Send a command to an existing session
 export async function POST(
@@ -44,7 +46,8 @@ export async function POST(
       }, { status: 404 });
     }
 
-    const { session } = await startRpcSession(id, filePath, undefined);
+    const uiLocale = parseUiLocale(parseCookieValue(req.headers.get("cookie"), UI_LOCALE_COOKIE));
+    const { session } = await startRpcSession(id, filePath, undefined, uiLocale ? { locale: uiLocale } : {});
     const result = await session.send(body);
     promptAccepted = body.type === "prompt";
 

@@ -26,7 +26,7 @@ export async function until(pred, what, timeoutMs = 8000) {
  * promise); `calls` records every runEphemeralTurn invocation, `recorded`
  * every SessionManager.recordRecap (history.db) write.
  */
-export async function makeRecapHost(t, { reply }) {
+export async function makeRecapHost(t, { reply, locale }) {
   const runDir = mkdtempSync(join(tmpdir(), "omp-recap-"));
   process.env.OMP_WEB_HOST_RUN_DIR = runDir;
   process.env.PI_NO_TITLE = "1";
@@ -89,6 +89,7 @@ export async function makeRecapHost(t, { reply }) {
     eventBus: { on: () => () => {} },
     getDecoration: () => undefined,
     onShutdown: () => {},
+    ...(locale ? { locale } : {}),
   });
   t.after(async () => {
     compat.dispose();

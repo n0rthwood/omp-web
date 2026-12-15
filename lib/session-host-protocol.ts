@@ -7,6 +7,7 @@
  * subagents) is SDK wire shape passed through untouched. Shared by
  * `lib/rpc-manager.ts` (web proxy) and `ops/session-host/*` (host shell).
  */
+import type { Locale } from "./i18n/types";
 
 /** First frame a host emits on every attach, before the SDK `ready` frame. */
 export interface HostHelloFrame {
@@ -197,6 +198,9 @@ export interface HostStartOptions {
 	toolNames?: string[];
 	initialModel?: { provider: string; modelId: string };
 	thinkingLevel?: string;
+	/** UI locale at spawn (#189): the idle recap answers in this language.
+	 *  Attached-to-live-host restarts ignore it like the other start options. */
+	locale?: Locale;
 }
 
 /** Per-session socket directory shared by session hosts and the terminal daemon. */

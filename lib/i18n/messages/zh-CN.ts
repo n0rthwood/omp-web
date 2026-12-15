@@ -362,6 +362,8 @@ export const zhCNLocale: LocalePlugin = {
     "chat.openWrittenFile": "打开 {name}",
     "chat.loadEarlier": "加载更早",
     "chat.loadingEarlier": "正在加载更早的消息…",
+    "chat.recapLabel": "※ 回顾：",
+    "chat.recapTooltip": "您离开时的回顾",
     "chat.emptyAssistant": "（无可见内容）",
     "outline.trigger": "大纲",
     "outline.title": "会话大纲",

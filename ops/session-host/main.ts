@@ -48,6 +48,7 @@ import { startIdleReaper } from "./idle";
 import { beginCrashMarker, restoreInterruptedWork } from "./restore";
 import { bindPromptProfile } from "../../lib/prompt-store";
 import { promptSessionOptions } from "../../lib/prompt-runtime";
+import { parseUiLocale, type Locale } from "../../lib/i18n/types";
 
 // Grace for the SDK's stdin-EOF teardown (rpc-mode.ts:2682-2697) after the host
 // closes its input controller. Bun can leave the SDK's stream reader parked after
@@ -62,6 +63,7 @@ interface HostArgs {
   toolNames?: string[];
   initialModel?: { provider: string; modelId: string };
   thinkingLevel?: ThinkingLevelValue;
+  locale?: Locale;
 }
 
 /** Startup flags carry agent thinking levels (no wire-only "auto"). */
@@ -109,6 +111,13 @@ function parseArgs(argv: string[]): HostArgs {
         args.thinkingLevel = value;
         i++;
         break;
+      case "--locale": {
+        const locale = parseUiLocale(value);
+        if (!locale) throw new Error(`Unknown UI locale: ${value ?? "(missing)"}`);
+        args.locale = locale;
+        i++;
+        break;
+      }
       default:
         throw new Error(`Unknown host argument: ${flag}`);
     }
@@ -416,6 +425,7 @@ async function main(): Promise<void> {
       eventBus,
       ...(subagentEventBus ? { subagentEventBus } : {}),
       ...(persistedPreferences.modelDefaultChanged ? { modelDefaultChanged: true } : {}),
+      ...(args.locale ? { locale: args.locale } : {}),
       onShutdown: () => {
         reaper.stop();
         closeInputAndArmExit();

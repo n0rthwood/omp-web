@@ -2,6 +2,8 @@ import { resolveSessionPath } from "@/lib/session-reader";
 import { attachLiveHostIfExists, getRpcSession, startRpcSession, type AgentEvent } from "@/lib/rpc-manager";
 import { isApiRequestAllowed } from "@/lib/request-security";
 import { requireVisibleSession } from "@/lib/web-session-guard";
+import { parseCookieValue } from "@/lib/web-auth-context";
+import { parseUiLocale, UI_LOCALE_COOKIE } from "@/lib/i18n/types";
 
 const OMITTED_EVENT_TYPES: Record<string, true> = { turn_start: true, turn_end: true, tool_execution_update: true };
 
@@ -83,7 +85,8 @@ export async function GET(
       return new Response("Session not found", { status: 404 });
     }
     try {
-      ({ session } = await startRpcSession(id, filePath, undefined));
+      const uiLocale = parseUiLocale(parseCookieValue(req.headers.get("cookie"), UI_LOCALE_COOKIE));
+      ({ session } = await startRpcSession(id, filePath, undefined, uiLocale ? { locale: uiLocale } : {}));
     } catch (error) {
       // Surface the real cause (e.g. the foreign-lease refusal) instead of a
       // bare failure string; the client shows this text on reconnect errors.

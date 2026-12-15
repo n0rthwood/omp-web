@@ -7,9 +7,10 @@ import { allowFileRoot, getAllowedFileRoots, isExistingFilePathAllowed } from "@
 import { invalidateSessionListCache } from "@/lib/session-reader";
 import { startRpcSession } from "@/lib/rpc-manager";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
-import { getWebUserOrSynthetic } from "@/lib/web-auth-context";
+import { getWebUserOrSynthetic, parseCookieValue } from "@/lib/web-auth-context";
 import type { WebPlanModeInfo } from "@/lib/plan-mode-web";
 import { isAdmin, isPathVisible } from "@/lib/web-visibility";
+import { parseUiLocale, UI_LOCALE_COOKIE } from "@/lib/i18n/types";
 // omp owns the selector grammar (including abbreviations like "med"); reuse its
 // parser so the browser and the CLI accept exactly the same values.
 function parseThinkingLevel(value: unknown): ThinkingLevel | undefined {
@@ -89,10 +90,13 @@ export async function POST(req: Request) {
     // that share a key onto one session. Date.now() (ms resolution) collides for
     // requests in the same millisecond, merging two new sessions into one.
     const tempKey = `__new__${randomUUID()}`;
+    // UI locale cookie (#189): a fresh host's idle recap answers in it.
+    const uiLocale = parseUiLocale(parseCookieValue(req.headers.get("cookie"), UI_LOCALE_COOKIE));
     const { session, realSessionId } = await startRpcSession(tempKey, "", cwd, {
       ...(toolNames ? { toolNames } : {}),
       ...(provider && modelId ? { initialModel: { provider, modelId } } : {}),
       ...(explicitThinkingLevel ? { thinkingLevel: explicitThinkingLevel } : {}),
+      ...(uiLocale ? { locale: uiLocale } : {}),
     });
 
     // Keep the files-route allowed-roots cache (see app/api/files/[...path]/route.ts)

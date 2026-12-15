@@ -13,6 +13,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { appendRecapNotice } from "./useAgentSession.ts";
+import { enLocale } from "../lib/i18n/messages/en.ts";
+import { zhCNLocale } from "../lib/i18n/messages/zh-CN.ts";
 
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 
@@ -72,4 +74,18 @@ test("recap redelivery waits for a successful durable resync, never for a new se
   // created (isNew) conversation has `session === null` and returns early.
   const effectStart = source.lastIndexOf("useEffect(() => {", bootstrapStart);
   assert.match(source.slice(effectStart, bootstrapStart), /if \(!session\) \{\s*return \(\) => \{/);
+});
+
+test("the recap notice label and tooltip are localized, not hardcoded English (#189)", async () => {
+  const chatWindow = await readFile(new URL("../components/ChatWindow.tsx", import.meta.url), "utf8");
+  assert.match(chatWindow, /title=\{t\("chat\.recapTooltip"\)\}/);
+  assert.match(chatWindow, /\{t\("chat\.recapLabel"\)\}/);
+  assert.doesNotMatch(chatWindow, /Recap while you were away/, "no hardcoded English tooltip");
+  assert.doesNotMatch(chatWindow, /※ recap:/, "no hardcoded English label");
+
+  assert.equal(enLocale.messages["chat.recapTooltip"], "Recap while you were away");
+  assert.equal(enLocale.messages["chat.recapLabel"], "※ recap: ");
+  assert.match(zhCNLocale.messages["chat.recapTooltip"], /回顾/);
+  assert.match(zhCNLocale.messages["chat.recapLabel"], /回顾/);
+  assert.doesNotMatch(zhCNLocale.messages["chat.recapLabel"], /recap/);
 });
