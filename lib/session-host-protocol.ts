@@ -93,6 +93,19 @@ export interface HostAttachAckFrame {
 }
 
 /**
+ * One static-content report produced by this session, attached to a recap
+ * (#189). Metadata only; the bytes stay behind the static-content mapping.
+ */
+export interface HostRecapReport {
+	id: string;
+	label: string;
+	/** Origin-relative authenticated path of the entry file,
+	 *  `/static/<machineId>/<mappingId>/<entryFile>` (host-local identity). */
+	publicPath: string;
+	createdAt: string;
+}
+
+/**
  * Idle recap delivered to the web tier (#175). The session host ran an
  * ephemeral side-channel turn (`recap.*`, same pipeline as `/btw`) after the
  * session sat idle past `recap.idleSeconds`, and journaled the full text via
@@ -107,6 +120,14 @@ export interface HostRecapFrame {
 	type: "recap";
 	text: string;
 	sessionId: string;
+	/**
+	 * Static-content reports published in this session (#189), oldest first.
+	 * Computed by the host from the mapping store plus the session's own
+	 * transcript — never by the model — and carried with the buffered text on
+	 * every (re)delivery. Omitted by older hosts and when the session
+	 * produced none.
+	 */
+	reports?: HostRecapReport[];
 }
 
 /**
