@@ -8,6 +8,10 @@
 #   ops/restart-service/deploy-fleet.sh --all        # gateway + remotes
 #   HOSTS="172.30.3.24 172.30.3.39" deploy-fleet.sh  # override host list
 #
+# The default list includes `joysort64` (the ssh alias for 172.30.3.64 — that
+# host refuses a plain joysort@IP login), so a default or --all run covers the
+# whole fleet.
+#
 # Per remote host (user joysort everywhere; the unit hardcodes
 # /home/joysort paths, so the same unit works fleet-wide):
 #   1. mkdir -p ~/omp/ops/env ~/omp/ops/logs/restart-service
@@ -37,7 +41,11 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
 GW_ENV_FILE="$HOME/omp/ops/env/restart-service.env"
 GW_UNIT_DIR="$HOME/.config/systemd/user"
-DEFAULT_HOSTS="172.30.3.250 172.30.3.24 172.30.3.109 172.30.3.202 172.30.3.39 172.30.3.110 172.30.3.187 172.30.3.164"
+DEFAULT_HOSTS="172.30.3.250 172.30.3.24 172.30.3.109 172.30.3.202 172.30.3.39 172.30.3.110 172.30.3.187 172.30.3.164 joysort64"
+# .64 is the PrintLab LXD node: its gateway key only matches the `joysort64`
+# ssh alias (~/.ssh/id_ed25519_gw64), and a bare joysort@172.30.3.64 login is
+# refused. Leaving it out silently skipped that host on every default/--all
+# run, so it had no daemon at all until 2026-12-15.
 HOSTS="${HOSTS:-$DEFAULT_HOSTS}"
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
