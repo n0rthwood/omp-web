@@ -1,3 +1,20 @@
+omp-web (0.5.81) jammy; urgency=medium
+
+  * Idle recap follows the UI language (#189): the UI locale is mirrored into
+    a cookie and passed to the session host (--locale), the recap prompt names
+    that language, and the recap label/tooltip are localized — recaps no
+    longer drift between Chinese and English or answer in the UI's language
+    one time and the conversation's the next.
+  * Idle recap lists the session's static-content reports (#189): the local
+    static-content CLI stamps each published mapping with the session id
+    (SDK-provided PI_SESSION_ID); at recap time the host computes the
+    session's active reports — plus legacy recovery from the create command's
+    output, paired by tool call id so `list` output never admits another
+    session's reports — and delivers them on the recap frame; the notice
+    renders them as links under a localized heading.
+
+ -- JoySort Release Bot <release@joysort.cc>  Tue, 15 Dec 2026 04:52:10 +0000
+
 omp-web (0.5.80) jammy; urgency=medium
 
   * Prompt inspector and editing (#185): the rendered system prompt persists
