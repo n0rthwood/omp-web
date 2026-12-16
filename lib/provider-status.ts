@@ -26,13 +26,14 @@
  * The poller never journals and never starts session hosts.
  */
 
-import type { UsageLimit, UsageReport, UsageStatus, UsageUnit } from "@oh-my-pi/pi-ai";
+import type { UsageFetchParams, UsageLimit, UsageReport, UsageStatus, UsageUnit } from "@oh-my-pi/pi-ai";
 import { resolveUsedFraction } from "@oh-my-pi/pi-ai";
 import { usageStatus } from "@oh-my-pi/pi-ai/usage/shared";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { getOmpRuntime } from "./omp-runtime";
 import type { LocalUsageSummary } from "./local-usage";
+import { CREDENTIAL_INDEPENDENT_USAGE_PROVIDERS } from "./usage-providers";
 
 // ── Snapshot wire types (secret-free; shared with the strip component) ──────
 
@@ -558,9 +559,38 @@ async function runtimeDeps(): Promise<ProviderStatusDeps> {
       // row edited or re-logged-in elsewhere never reaches the probe. Re-list
       // stored rows once per cycle (a few ms on this fleet's credential count).
       await authStorage.credentials.reload();
-      return authStorage.usage.reports({
+      const reports = await authStorage.usage.reports({
         baseUrlResolver: (provider) => modelRegistry.getProviderBaseUrl(provider),
       });
+      if (reports === null) return null;
+      // Credential-independent probes (e.g. Bailian via the `bl` CLI, which
+      // owns its own auth) never need a stored key, but the SDK's
+      // #collectUsageRequests silently skips providers with no resolvable
+      // key — so on hosts without one it returns no report for them. Call
+      // those probes directly when the SDK produced nothing. The minimal
+      // credential below is deliberate: the Bailian probe reads only
+      // `params.provider` (its SDK fallback returns null without an apiKey,
+      // which the try/catch also covers), and no key material is invented.
+      const collected = [...reports];
+      for (const provider of CREDENTIAL_INDEPENDENT_USAGE_PROVIDERS) {
+        if (collected.some((report) => report.provider === provider)) continue;
+        const usageProvider = authStorage.usage.providerFor(provider);
+        if (!usageProvider) continue;
+        try {
+          const report = await usageProvider.fetchUsage(
+            {
+              provider: provider as UsageFetchParams["provider"],
+              credential: { type: "api_key" },
+              baseUrl: modelRegistry.getProviderBaseUrl(provider),
+            },
+            { fetch: globalThis.fetch },
+          );
+          if (report) collected.push(report);
+        } catch {
+          // A failed direct probe must never take the whole cycle down.
+        }
+      }
+      return collected;
     },
     listCredentials: (provider) =>
       authStorage.credentials.list(provider).map((row) => ({

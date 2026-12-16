@@ -123,6 +123,20 @@ export function followsInferenceCredential(probe: UsageProvider, keys: Inference
 /** Provider id the catalog, the strip and the fleet's env key use for Bailian Token Plan. */
 export const BAILIAN_TOKEN_PLAN_PROVIDER = "alibaba-token-plan";
 
+/**
+ * Providers whose usage probe must run even when the SDK's credential pool
+ * holds no resolvable key for them. The `bl` CLI owns its own auth (console
+ * token / OpenAPI AK-SK), and the Bailian probe only reads `params.provider`
+ * before delegating — so it needs no credential at all. But the SDK's
+ * `#collectUsageRequests` (node_modules/@oh-my-pi/pi-ai/src/auth/usage.ts
+ * ~line 793) skips any provider whose pool has no entries and no resolvable
+ * runtime/config/env key (`if (!apiKey) continue;`), which silently
+ * suppresses this probe on hosts that carry the key only in
+ * `~/.omp/agent/.env` (or nowhere the SDK resolves). `provider-status.ts`
+ * calls these probes directly when the SDK returned no report for them.
+ */
+export const CREDENTIAL_INDEPENDENT_USAGE_PROVIDERS = new Set([BAILIAN_TOKEN_PLAN_PROVIDER]);
+
 const BL_TIMEOUT_MS = 15_000;
 /** Bounded stdout: the payload is a handful of numbers, never a stream. */
 const BL_STDOUT_LIMIT = 64 * 1024;

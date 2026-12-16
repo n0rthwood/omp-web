@@ -93,6 +93,7 @@ const ALLOWED_ROUTES: readonly RouteRule[] = [
   { template: "/api/terminals/:id", methods: ["DELETE"] },
   { template: "/api/terminals", methods: ["GET", "POST"] },
   { template: "/api/theme", methods: ["GET"] },
+  { template: "/api/usage-display", methods: ["GET", "PUT"] },
   { template: "/api/updates", methods: ["GET"] },
   { template: "/api/worktrees", methods: ["GET", "POST", "DELETE"] },
 ];
