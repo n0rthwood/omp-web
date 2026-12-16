@@ -3,14 +3,14 @@ import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security"
 import {
   mergeUsageDisplayPrefs,
   readUsageDisplayPrefs,
-  type UsageDisplayPrefs,
-} from "@/lib/usage-display";
+} from "@/lib/usage-display-store";
+import type { UsageDisplayPrefs } from "@/lib/usage-display";
 
 export const dynamic = "force-dynamic";
 
 /**
  * Per-provider strip display preferences (issue #190), stored per host in
- * `~/.omp/agent/omp-web-usage-display.json` via lib/usage-display.ts.
+ * `~/.omp/agent/omp-web-usage-display.json` via lib/usage-display-store.ts.
  * GET returns the full prefs map; PUT merges a patch map
  * (`id -> { show?: boolean, label?: string } | null`, null deletes) and
  * returns the new full prefs. Junk field values are ignored by the merge.

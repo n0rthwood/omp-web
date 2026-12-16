@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { apiPath } from "@/lib/api-path";
 import type { ProviderStatusEntry, ProviderStatusSnapshot } from "@/lib/provider-status";
-import type { UsageDisplayPreference, UsageDisplayPrefs } from "@/lib/usage-display";
+import { hasQuotaData, type UsageDisplayPreference, type UsageDisplayPrefs } from "@/lib/usage-display";
 
 /** Window event the strip listens for to refetch preferences (issue #190). */
 export const USAGE_DISPLAY_CHANGED_EVENT = "omp-usage-display-changed";
@@ -16,19 +16,6 @@ export interface UsageDisplayRow {
   displayName: string;
   show: boolean;
   label: string;
-}
-
-/**
- * Mirror of `hasQuotaData` in lib/usage-display. That module also carries the
- * node:fs prefs store, so a client component cannot import it at runtime —
- * only its types. Keep this in step with the server-side rule.
- */
-export function entryHasQuotaData(entry: ProviderStatusEntry): boolean {
-  for (const window of entry.windows) {
-    if (window.usedPercent !== undefined) return true;
-    if (window.used !== undefined && window.limit !== undefined) return true;
-  }
-  return (entry.usage?.total.totalTokens ?? 0) > 0;
 }
 
 /**
@@ -49,7 +36,7 @@ export function buildUsageDisplayRows(
     return {
       id,
       displayName: entry?.displayName ?? id,
-      show: pref?.show ?? (entry ? entryHasQuotaData(entry) : false),
+      show: pref?.show ?? (entry ? hasQuotaData(entry) : false),
       label: pref?.label ?? "",
     };
   });
