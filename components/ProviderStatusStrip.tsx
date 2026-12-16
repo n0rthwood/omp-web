@@ -172,7 +172,7 @@ function tooltipText(
       }));
     }
     if (usage.sampledAt) {
-      lines.push(t("providerStatus.localUsageMeasured", { time: formatResetTime(usage.sampledAt) }));
+      lines.push(t(usage.source === "litellm" ? "providerStatus.litellmUsageMeasured" : "providerStatus.localUsageMeasured", { time: formatResetTime(usage.sampledAt) }));
     }
   }
   if (entry.error) lines.push(t("providerStatus.errorLine", { error: entry.error }));

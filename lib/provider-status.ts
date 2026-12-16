@@ -31,9 +31,14 @@ import { resolveUsedFraction } from "@oh-my-pi/pi-ai";
 import { usageStatus } from "@oh-my-pi/pi-ai/usage/shared";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
+import { getAgentDir } from "@oh-my-pi/pi-coding-agent";
+import { existsSync, readFileSync } from "fs";
+import { join } from "path";
+import { parse as parseYaml } from "yaml";
 import { getOmpRuntime } from "./omp-runtime";
 import type { LocalUsageSummary } from "./local-usage";
 import { CREDENTIAL_INDEPENDENT_USAGE_PROVIDERS } from "./usage-providers";
+import { readLitellmModelUsage } from "./litellm-usage";
 
 // ── Snapshot wire types (secret-free; shared with the strip component) ──────
 
@@ -123,6 +128,12 @@ export interface ProviderStatusDeps {
   configuredProviders: () => string[];
   /** Usage-capable check (SDK registry); presence-only otherwise. */
   hasUsageProvider: (provider: string) => boolean;
+  /** LiteLLM proxy base URLs discovered from models.yml. */
+  litellmBaseUrls?: ReadonlySet<string>;
+  /** Resolve a provider's configured base URL for LiteLLM matching. */
+  getProviderBaseUrl?: (provider: string) => string | undefined;
+  /** LiteLLM metering probe; null means fall back to local usage. */
+  readLitellmUsage?: (baseUrl: string, adminKey: string) => Promise<LocalUsageSummary | null>;
   displayName: (provider: string) => string;
   /** Measured local usage per provider (issue #178); sync, cheap, cached. */
   readLocalUsage?: (provider: string) => LocalUsageSummary | null;
@@ -475,14 +486,26 @@ export async function collectProviderStatus(deps: ProviderStatusDeps) {
   // Measured local usage (issue #178): window-less rows (e.g. joyai) can show
   // their real measured usage. Purely additive — kind, status, windows, and
   // ordering stay untouched; openrouter has its own block.
-  if (deps.readLocalUsage) {
+  if (deps.readLocalUsage || deps.readLitellmUsage) {
     for (const entry of entries.values()) {
       if (entry.windows.length > 0 || entry.id === "openrouter") continue;
       try {
-        const usage = deps.readLocalUsage(entry.id);
-        if (usage && usage.total.requests > 0) entry.usage = usage;
+        const baseUrl = deps.getProviderBaseUrl?.(entry.id);
+        const adminKey = process.env.LITELLM_ADMIN_KEY;
+        const isLitellm = Boolean(baseUrl && adminKey && deps.litellmBaseUrls?.has(baseUrl));
+        const usage = isLitellm && deps.readLitellmUsage
+          ? await deps.readLitellmUsage(baseUrl!, adminKey!)
+          : null;
+        const fallback = usage ?? deps.readLocalUsage?.(entry.id);
+        if (fallback && fallback.total.requests > 0) entry.usage = fallback;
       } catch {
         // A failing lookup must never break the poll cycle.
+        try {
+          const fallback = deps.readLocalUsage?.(entry.id);
+          if (fallback && fallback.total.requests > 0) entry.usage = fallback;
+        } catch {
+          // Local fallback is best effort too.
+        }
       }
     }
   }
@@ -541,6 +564,33 @@ function pollerState(): PollerState {
   return globalThis.__ompProviderStatusPoller;
 }
 
+function litellmBaseUrlsFromModelsConfig(): Set<string> {
+  const agentDir = getAgentDir();
+  const configured = process.env.OMP_WEB_MODELS_FILE;
+  const candidates = configured
+    ? [configured]
+    : [join(agentDir, "models.yml"), join(agentDir, "models.yaml"), join(agentDir, "models.json")];
+  for (const path of candidates) {
+    if (!existsSync(path)) continue;
+    try {
+      const parsed = parseYaml(readFileSync(path, "utf8")) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return new Set();
+      const providers = (parsed as Record<string, unknown>).providers;
+      if (typeof providers !== "object" || providers === null || Array.isArray(providers)) return new Set();
+      const urls = new Set<string>();
+      for (const value of Object.values(providers as Record<string, unknown>)) {
+        if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+        const baseUrl = (value as Record<string, unknown>).baseUrl;
+        if (typeof baseUrl === "string" && baseUrl.trim()) urls.add(baseUrl.trim().replace(/\/$/, ""));
+      }
+      return urls;
+    } catch {
+      return new Set();
+    }
+  }
+  return new Set();
+}
+
 /** The runtime-backed dependency set, exported so tests can assert the real
  * candidate list (issue #178) instead of a hand-built stub. */
 export const runtimeDepsForTests: () => Promise<ProviderStatusDeps> = () => runtimeDeps();
@@ -550,6 +600,8 @@ async function runtimeDeps(): Promise<ProviderStatusDeps> {
   // Lazy import (issue #178): see the readLocalUsage wiring below for why
   // this cannot be a static import.
   const localUsageModule = await import("./local-usage").catch(() => null);
+  const litellmBaseUrls = litellmBaseUrlsFromModelsConfig();
+  const normalizeBaseUrl = (value: string | undefined) => value?.replace(/\/$/, "");
   return {
     fetchReports: async () => {
       // The usage path reads the in-process pool without adopting external
@@ -616,6 +668,10 @@ async function runtimeDeps(): Promise<ProviderStatusDeps> {
     },
     hasUsageProvider: (provider) => authStorage.usage.providerFor(provider) !== undefined,
     displayName: providerDisplayName,
+    litellmBaseUrls,
+    getProviderBaseUrl: (provider) => normalizeBaseUrl(modelRegistry.getProviderBaseUrl(provider)),
+    readLitellmUsage: (baseUrl, adminKey) =>
+      readLitellmModelUsage({ baseUrl, adminKey, fetchImpl: globalThis.fetch }),
     // Lazy import per the #178 frozen contract: provider-status.ts is loaded
     // by tests that must not require the local-usage module, and a failed
     // import must never take the poll cycle down. Static import cannot work

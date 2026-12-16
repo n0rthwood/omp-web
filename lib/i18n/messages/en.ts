@@ -1172,6 +1172,7 @@ export const enLocale: LocalePlugin = {
     "providerStatus.localUsage": "Today {today} · 7d {total}",
     "providerStatus.localUsageModel": "{model} {amount} · {requests} requests",
     "providerStatus.localUsageMeasured": "Measured locally · data as of {time}",
+    "providerStatus.litellmUsageMeasured": "litellm metered · {time}",
     "providerStatus.latencyTitle": "Turn latency — journal-derived, click for detail",
     "providerStatus.latencySummary": "{turns} turns · avg {avg}",
     "providerStatus.latencyTtftSuffix": " · TTFT {value}",

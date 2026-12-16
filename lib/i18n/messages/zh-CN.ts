@@ -1172,6 +1172,7 @@ export const zhCNLocale: LocalePlugin = {
     "providerStatus.localUsage": "今日 {today} · 7 天 {total}",
     "providerStatus.localUsageModel": "{model} {amount} · {requests} 次",
     "providerStatus.localUsageMeasured": "本地计量 · 数据时点 {time}",
+    "providerStatus.litellmUsageMeasured": "litellm 计量 · {time}",
     "providerStatus.latencyTitle": "单轮耗时（源自会话日志）— 点击查看详情",
     "providerStatus.latencySummary": "{turns} 轮 · 均 {avg}",
     "providerStatus.latencyTtftSuffix": " · 首字 {value}",

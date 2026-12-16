@@ -49,6 +49,8 @@ export interface LocalUsageSummary {
 	lastAt: number | null;
 	/** Epoch ms the numbers were read from the index. */
 	sampledAt: number;
+	/** Provenance of the measurement. */
+	source?: "local" | "litellm";
 }
 
 export interface LocalUsageOptions {
