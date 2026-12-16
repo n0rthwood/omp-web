@@ -185,10 +185,14 @@ function tooltipText(
   return lines.join("\n");
 }
 
-export function ProviderStatusStrip({ snapshot, onOpenModels, latency, display }: {
+export function ProviderStatusStrip({ snapshot, onOpenModels, onRefreshProviderStatus, providerStatusRefreshing, latency, display }: {
   /** Latest poll snapshot; `null` or an empty provider list renders nothing. */
   snapshot: ProviderStatusSnapshot | null;
   onOpenModels: () => void;
+  /** Manual force-refresh (#191); absent = no refresh button. */
+  onRefreshProviderStatus?: () => void;
+  /** True while a manual refresh is in flight; disables the button. */
+  providerStatusRefreshing?: boolean;
   /** Journal-derived turn latency for the current session (#186); the summary chip renders beside the providers. */
   latency?: SessionLatencyResponse | null;
   /** Per-provider show/label preferences (#190); absent = defaults. */
@@ -327,6 +331,38 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, latency, display }
             {t("providerStatus.dataTime", { time: dataTimeLabel })}
           </span>
         )}
+          {onRefreshProviderStatus ? (
+            <button
+              type="button"
+              data-testid="provider-status-refresh"
+              aria-label={t("providerStatus.refresh")}
+              title={t("providerStatus.refresh")}
+              disabled={providerStatusRefreshing}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRefreshProviderStatus();
+              }}
+              onKeyDown={(e) => e.stopPropagation()}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+                marginLeft: dataTimeLabel === null ? "auto" : undefined,
+                padding: 2,
+                color: "var(--text-muted)",
+                background: "none",
+                border: "none",
+                cursor: providerStatusRefreshing ? "default" : "pointer",
+                opacity: providerStatusRefreshing ? 0.5 : 1,
+              }}
+            >
+              <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          ) : null}
       </div>
       {/* Turn latency (#186): compact summary beside the providers; its popover carries the detail. */}
       {createElement(TurnLatencySummary, { latency })}

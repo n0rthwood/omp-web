@@ -177,7 +177,11 @@ test("the shell owns the poll and the strip sits above the composer in both layo
   // The sidebar mount is gone; the shell polls once and hands the result down.
   assert.doesNotMatch(shell, /<ProviderStatusStrip/);
   assert.doesNotMatch(shell, /from "\.\/ProviderStatusStrip"/);
-  assert.match(shell, /const providerStatus = useProviderStatus\(\);/);
+  assert.match(shell, /const \{ snapshot: providerStatus, refresh: refreshProviderStatus, refreshing: providerStatusRefreshing \} = useProviderStatus\(\);/);
+  assert.match(shell, /onRefreshProviderStatus=\{refreshProviderStatus\}/);
+  assert.match(shell, /providerStatusRefreshing=\{providerStatusRefreshing\}/);
+  assert.match(chatWindow, /onRefreshProviderStatus=\{onRefreshProviderStatus\}/);
+  assert.match(chatWindow, /providerStatusRefreshing=\{providerStatusRefreshing\}/);
   assert.match(shell, /providerStatus=\{providerStatus\}/);
   assert.match(shell, /onOpenModels=\{openModelsSettings\}/);
   assert.match(shell, /const usageDisplay = useUsageDisplay\(\);/);
@@ -306,4 +310,47 @@ test("a brand-icon entry renders extra label text only for a non-empty label pre
 test("no warning triangle in rendered output even with hidden-model props (#190)", () => {
   const html = withCodex({ hiddenModelCount: 696, modelScopeWarnings: ['No models match pattern "ghost/*"'] });
   assert.doesNotMatch(html, /Models hidden/);
+});
+
+// ── T9 manual force-refresh button (issue #191) ──────────────────────────────
+
+test("the refresh button renders with its i18n aria-label when a handler is passed (#191)", () => {
+  const html = withCodex({ onRefreshProviderStatus: () => {}, providerStatusRefreshing: false });
+  assert.match(html, /data-testid="provider-status-refresh"/);
+  assert.match(html, /aria-label="Refresh provider status now"/);
+  assert.match(html, /title="Refresh provider status now"/);
+  assert.doesNotMatch(html, /data-testid="provider-status-refresh"[^>]*disabled/);
+});
+
+test("no refresh button without a handler (pre-#191 markup unchanged)", () => {
+  assert.doesNotMatch(withCodex({}), /provider-status-refresh/);
+});
+
+test("the refresh button is disabled at half opacity while refreshing (#191)", () => {
+  const html = withCodex({ onRefreshProviderStatus: () => {}, providerStatusRefreshing: true });
+  assert.match(html, /data-testid="provider-status-refresh"/);
+  assert.match(html, /disabled=""/);
+  assert.match(html, /opacity:0\.5/);
+});
+
+test("clicking refresh fires the handler once and never opens Models (#191)", async () => {
+  // No DOM harness in this suite (renderToStaticMarkup only): the click
+  // contract is pinned at the handler source — stopPropagation runs before
+  // the single onRefreshProviderStatus() call, on both click and keydown,
+  // and the button sits inside the clickable strip div after the data-time.
+  const source = await readFile(new URL("./ProviderStatusStrip.tsx", import.meta.url), "utf8");
+  const buttonAt = source.indexOf('data-testid="provider-status-refresh"');
+  assert.ok(buttonAt > 0);
+  const clickAt = source.indexOf("onClick={(e) =>", buttonAt);
+  const stopAt = source.indexOf("e.stopPropagation();", clickAt);
+  const callAt = source.indexOf("onRefreshProviderStatus();", clickAt);
+  assert.ok(clickAt > 0 && stopAt > clickAt && callAt > stopAt, "click stops propagation before refreshing exactly once");
+  assert.equal(source.indexOf("onRefreshProviderStatus();", callAt + 1), -1, "exactly one refresh call site");
+  const keyAt = source.indexOf("onKeyDown={(e) => e.stopPropagation()}", buttonAt);
+  assert.ok(keyAt > clickAt && keyAt < callAt + 200, "keydown also stops propagation (never reaches the strip's Models handler)");
+  const dataTimeAt = source.indexOf('data-testid="provider-status-data-time"');
+  const stripOpenAt = source.indexOf('aria-label={t("providerStatus.title")}');
+  const latencyAt = source.indexOf("createElement(TurnLatencySummary", buttonAt);
+  assert.ok(dataTimeAt < buttonAt, "button renders right after the data-time span");
+  assert.ok(stripOpenAt < buttonAt && buttonAt < latencyAt, "button is inside the clickable strip, before the latency summary");
 });

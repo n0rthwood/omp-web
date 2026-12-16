@@ -149,7 +149,7 @@ function AppShellBody({ initialTarget, initialSession, resolutionRevision }: App
   const [settingsModelsTab, setSettingsModelsTab] = useState<"roles" | "allowList">("roles");
   // The provider-status poll is owned here, not by the strip: ChatWindow is
   // re-keyed per session, and the strip above its composer must not reset.
-  const providerStatus = useProviderStatus();
+  const { snapshot: providerStatus, refresh: refreshProviderStatus, refreshing: providerStatusRefreshing } = useProviderStatus();
   const usageDisplay = useUsageDisplay();
   const openModelsSettings = useCallback(() => { setSettingsInitialSection("models"); setSettingsModelsTab("roles"); setSettingsConfigOpen(true); }, []);
   const [projectTrust, setProjectTrust] = useState<ProjectTrustStatus | null>(null);
@@ -2188,6 +2188,8 @@ function AppShellBody({ initialTarget, initialSession, resolutionRevision }: App
               onContextUsageChange={handleContextUsageChange}
               onSubagentsChange={setSubagents}
               providerStatus={providerStatus}
+              onRefreshProviderStatus={refreshProviderStatus}
+              providerStatusRefreshing={providerStatusRefreshing}
               usageDisplay={usageDisplay}
               onOpenModels={openModelsSettings}
               onOpenFile={handleOpenLinkedFile}

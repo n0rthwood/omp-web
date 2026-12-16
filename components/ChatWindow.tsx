@@ -65,6 +65,8 @@ interface Props {
    *  poll, so a session switch never resets it. */
   providerStatus?: ProviderStatusSnapshot | null;
   onOpenModels?: () => void;
+  onRefreshProviderStatus?: () => void;
+  providerStatusRefreshing?: boolean;
   /** Per-provider strip display prefs (#190), owned by the shell hook. */
   usageDisplay?: UsageDisplayPrefs;
   /** Completion sound state + controls, owned by AppShell so tasks finishing in
@@ -135,7 +137,7 @@ function isGroupAnchor(message: AgentMessage): boolean {
   return message.role === "custom" && (message as CustomMessage).customType === "compaction";
 }
 
-export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSessionRenamed, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSessionStatsChange, onSessionStatsPanelOpen, onContextUsageChange, onSubagentsChange, providerStatus, onOpenModels, usageDisplay, onOpenFile, onSideDialogChange, onRespondSideDialog, onRevealSideDialog, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
+export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSessionRenamed, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSessionStatsChange, onSessionStatsPanelOpen, onContextUsageChange, onSubagentsChange, providerStatus, onRefreshProviderStatus, providerStatusRefreshing, onOpenModels, usageDisplay, onOpenFile, onSideDialogChange, onRespondSideDialog, onRevealSideDialog, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
   const { t } = useI18n();
 
   // Wrap onAgentEnd to play the completion sound. This is more reliable than
@@ -643,6 +645,8 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     <ProviderStatusStrip
       snapshot={providerStatus}
       onOpenModels={onOpenModels}
+      onRefreshProviderStatus={onRefreshProviderStatus}
+      providerStatusRefreshing={providerStatusRefreshing}
       display={usageDisplay}
       latency={turnLatency}
     />

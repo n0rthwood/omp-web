@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { ensureProviderStatusPoller } from "@/lib/provider-status";
+import { ensureProviderStatusPoller, refreshProviderStatusNow } from "@/lib/provider-status";
 import { isApiRequestAllowed } from "@/lib/request-security";
 
 export const dynamic = "force-dynamic";
@@ -13,5 +13,17 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: "Untrusted API request" }, { status: 403, headers: { "Cache-Control": "no-store" } });
   }
   const snapshot = ensureProviderStatusPoller();
+  return NextResponse.json(snapshot, { headers: { "Cache-Control": "no-store" } });
+}
+
+// POST /api/provider-status — force one refresh cycle now (issue #191).
+// Same request guard as GET; no body required. The scheduled poll is
+// untouched — refreshProviderStatusNow runs a single out-of-band cycle and
+// returns the fresh snapshot (the previous one if that cycle failed).
+export async function POST(req: Request) {
+  if (!isApiRequestAllowed(req)) {
+    return NextResponse.json({ error: "Untrusted API request" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
+  const snapshot = await refreshProviderStatusNow();
   return NextResponse.json(snapshot, { headers: { "Cache-Control": "no-store" } });
 }

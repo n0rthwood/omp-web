@@ -59,7 +59,7 @@ const ALLOWED_ROUTES: readonly RouteRule[] = [
   { template: "/api/plan-mode/startup", methods: ["GET"] },
   { template: "/api/plugins", methods: ["GET", "POST"] },
   { template: "/api/project-trust", methods: ["GET", "POST"] },
-  { template: "/api/provider-status", methods: ["GET"] },
+  { template: "/api/provider-status", methods: ["GET", "POST"] },
   { template: "/api/prompts", methods: ["GET", "PUT"] },
   { template: "/api/prompts/preview", methods: ["POST"] },
   { template: "/api/prompts/session", methods: ["GET"] },

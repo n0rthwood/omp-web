@@ -1149,6 +1149,7 @@ export const zhCNLocale: LocalePlugin = {
     "sidebar.issueTitleResolving": "解析中…",
     "sidebar.resummarizeTitle": "重新生成该会话的标题",
     "providerStatus.title": "供应商状态 — 点击打开模型设置",
+    "providerStatus.refresh": "立即刷新额度状态",
     "providerStatus.openrouterHeadline": "{keys} 个密钥 {used}/{limit}",
     "providerStatus.modelWindow": "{model} {percent}%",
     "providerStatus.resetsAt": "{time} 重置",

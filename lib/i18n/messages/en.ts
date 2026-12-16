@@ -1149,6 +1149,7 @@ export const enLocale: LocalePlugin = {
     "sidebar.issueTitleResolving": "Resolving…",
     "sidebar.resummarizeTitle": "Regenerate this session's title",
     "providerStatus.title": "Provider status — click to open model settings",
+    "providerStatus.refresh": "Refresh provider status now",
     "providerStatus.openrouterHeadline": "{keys} keys {used}/{limit}",
     "providerStatus.modelWindow": "{percent}% {model}",
     "providerStatus.resetsAt": "resets {time}",

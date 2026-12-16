@@ -674,6 +674,49 @@ export function ensureProviderStatusPoller(): ProviderStatusSnapshot {
   return state.snapshot;
 }
 
+/**
+ * Force one refresh cycle now (issue #191): invalidate the SDK's cached
+ * usage reports for every provider in the current snapshot, then run a
+ * single collection cycle and replace the snapshot. The scheduled poll
+ * (state.timer / nextPollAt) is untouched — this is an out-of-band cycle,
+ * not a reschedule. Best-effort throughout: a throwing invalidate or a
+ * failing cycle keeps the previous snapshot instead of blanking the strip.
+ */
+export async function refreshProviderStatusNow(overrides?: {
+  invalidate?: (provider: string) => Promise<void>;
+  deps?: ProviderStatusDeps;
+}): Promise<ProviderStatusSnapshot> {
+  const state = pollerState();
+  const providerIds = state.snapshot.providers.map((entry) => entry.id);
+  let invalidate = overrides?.invalidate;
+  if (!invalidate && providerIds.length > 0) {
+    try {
+      const { authStorage } = await getOmpRuntime();
+      invalidate = (provider: string) => authStorage.usage.invalidate(provider);
+    } catch {
+      invalidate = undefined;
+    }
+  }
+  if (invalidate) {
+    for (const provider of providerIds) {
+      try {
+        await invalidate(provider);
+      } catch {
+        // Best-effort: one provider's failed invalidation must not stop the rest.
+      }
+    }
+  }
+  try {
+    const deps = overrides?.deps ?? (await runtimeDeps());
+    const providers = await collectProviderStatus(deps);
+    state.snapshot = { fetchedAt: Date.now(), nextPollAt: state.snapshot?.nextPollAt ?? null, providers };
+  } catch (error) {
+    // Keep the previous snapshot; a failed manual refresh must not blank the strip.
+    console.warn(`[provider-status] refresh failed: ${clampErrorText(error)}`);
+  }
+  return state.snapshot;
+}
+
 /** Current snapshot without starting anything (tests / introspection). */
 export function getProviderStatusSnapshot() {
   return pollerState().snapshot;
