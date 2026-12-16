@@ -57,7 +57,7 @@ function render(snapshot, extra = {}) {
     React.createElement(
       I18nProvider,
       null,
-      React.createElement(ProviderStatusStrip, { snapshot, onOpenModels: () => {}, onOpenAllowList: () => {}, ...extra }),
+      React.createElement(ProviderStatusStrip, { snapshot, onOpenModels: () => {}, ...extra }),
     ),
   );
 }
@@ -98,7 +98,7 @@ test("the trailing time is the oldest measurement on the line, not the poll cycl
       codex({ recordedAt: measured }),
       { id: "zhipu-coding-plan", displayName: "Zhipu", kind: "presence", status: "ok", windows: [] },
     ],
-  });
+  }, { display: { "zhipu-coding-plan": { show: true } } });
   assert.ok(html.includes(`as of ${clock(measured)}`), "label names the stalest report");
   assert.ok(!html.includes(`as of ${clock(cycle)}`), "the fresher cycle time must not be claimed");
   assert.match(html, new RegExp(`Data as of ${new Date(measured).toLocaleString(undefined, LONG_TIME)}`));
@@ -151,52 +151,22 @@ test("every strip string is translated in both locales", () => {
 
 const withCodex = (extra) => render({ fetchedAt: Date.now(), nextPollAt: null, providers: [codex()] }, extra);
 
-test("no warning icon without hidden models and without scope warnings", () => {
-  assert.doesNotMatch(withCodex({}), /providerStatus\.hiddenIcon|hiddenIcon/);
-  assert.doesNotMatch(withCodex({ hiddenModelCount: 0 }), /aria-label="Models hidden/);
-  assert.doesNotMatch(withCodex({ modelScopeWarnings: [] }), /aria-label="Models hidden/);
+test("no warning triangle without hidden models and without scope warnings", () => {
+  assert.doesNotMatch(withCodex({}), /Models hidden/);
 });
 
-test("the warning icon appears when models are hidden", () => {
-  const html = withCodex({ hiddenModelCount: 696 });
-  assert.match(html, /<button[^>]*aria-label="Models hidden by the enabledModels allow-list"/);
-  assert.match(html, /aria-expanded="false"/);
+test("the warning triangle is gone even when models are hidden or a scope warning exists (#190)", () => {
+  const hidden = withCodex({ hiddenModelCount: 696 });
+  assert.doesNotMatch(hidden, /Models hidden/);
+  assert.match(hidden, /provider-status-headline/);
+  const warned = withCodex({ modelScopeWarnings: ['No models match pattern "ghost/*"'] });
+  assert.doesNotMatch(warned, /Models hidden/);
 });
 
-test("the warning icon appears when only a scope warning exists", () => {
-  const html = withCodex({ modelScopeWarnings: ['No models match pattern "ghost/*"'] });
-  assert.match(html, /aria-label="Models hidden by the enabledModels allow-list"/);
+test("renders nothing when no provider row shows, even with hidden models (#190)", () => {
+  assert.equal(render({ fetchedAt: Date.now(), nextPollAt: null, providers: [] }, { hiddenModelCount: 12 }), "");
 });
 
-test("the icon is a real button outside the row's own button region", () => {
-  const html = withCodex({ hiddenModelCount: 5 });
-  // The row is a plain container; only the provider region carries the row's
-  // open action, so a click on the icon can never reach it.
-  const rowOpen = html.indexOf('role="button"');
-  const icon = html.indexOf('aria-label="Models hidden by the enabledModels allow-list"');
-  assert.ok(rowOpen > 0 && icon > rowOpen, "the icon follows the provider region");
-  assert.match(html, /data-testid="provider-status-strip"[^>]*style="[^"]*white-space:nowrap/);
-  // The icon is a sibling of the provider region, not nested inside it.
-  const regionEnd = html.indexOf('data-testid="provider-status-data-time"');
-  assert.ok(regionEnd > rowOpen && regionEnd < icon, "the icon sits after the provider region closes");
-  assert.match(html, /<button[^>]*type="button"[^>]*aria-expanded="false"/);
-});
-
-test("the icon never shrinks and the provider region absorbs the squeeze", () => {
-  const html = withCodex({ hiddenModelCount: 5 });
-  const iconAt = html.indexOf('aria-label="Models hidden by the enabledModels allow-list"');
-  // The icon's wrapper is the last child of the row and is pinned at its size,
-  // so the provider region (flex:1 1 auto, min-width:0) is what gives way.
-  assert.match(html.slice(iconAt - 200, iconAt), /flex-shrink:0;display:inline-flex;align-items:center/);
-  const rowEnd = html.indexOf("</div>", iconAt);
-  assert.ok(rowEnd > iconAt, "the icon closes the row");
-});
-
-test("the icon still renders when no provider row exists", () => {
-  const html = render({ fetchedAt: Date.now(), nextPollAt: null, providers: [] }, { hiddenModelCount: 12 });
-  assert.match(html, /aria-label="Models hidden by the enabledModels allow-list"/);
-  assert.doesNotMatch(html, /provider-status-headline/);
-});
 
 // ── T5 mount points ─────────────────────────────────────────────────────────
 
@@ -210,6 +180,9 @@ test("the shell owns the poll and the strip sits above the composer in both layo
   assert.match(shell, /const providerStatus = useProviderStatus\(\);/);
   assert.match(shell, /providerStatus=\{providerStatus\}/);
   assert.match(shell, /onOpenModels=\{openModelsSettings\}/);
+  assert.match(shell, /const usageDisplay = useUsageDisplay\(\);/);
+  assert.match(shell, /usageDisplay=\{usageDisplay\}/);
+  assert.match(chatWindow, /display=\{usageDisplay\}/);
 
   // Empty-session layout and conversation layout each render the strip
   // immediately before the composer.
@@ -270,8 +243,8 @@ test("a presence entry with measured usage renders the compact token headline an
   assert.ok(html.includes(`Measured locally · data as of ${new Date(CONTROL_AT).toLocaleString(undefined, LONG_TIME)}`));
 });
 
-test("an entry without usage renders byte-identical markup to the pre-change component", () => {
-  const html = render({ fetchedAt: CONTROL_AT, nextPollAt: null, providers: [joyai()] });
+test("an entry without usage, shown explicitly, renders byte-identical markup to the pre-change component", () => {
+  const html = render({ fetchedAt: CONTROL_AT, nextPollAt: null, providers: [joyai()] }, { display: { joyai: { show: true } } });
   assert.equal(html, PRE_CHANGE_JOYAI_MARKUP);
 });
 
@@ -289,4 +262,48 @@ test("an entry with windows keeps its window headline even if usage is present",
   assert.equal(shown, "41%");
   assert.ok(!html.includes("Measured locally"));
   assert.ok(!html.includes("7d 286M"));
+});
+
+
+// ── T8 display prefs: filtering + labels (#190) ─────────────────────────────
+
+test("a data-less presence entry is hidden by default", () => {
+  assert.equal(render({ fetchedAt: Date.now(), nextPollAt: null, providers: [joyai()] }), "");
+});
+
+test("a data-less entry shows when its display pref is show=true", () => {
+  const html = render({ fetchedAt: Date.now(), nextPollAt: null, providers: [joyai()] }, { display: { joyai: { show: true } } });
+  assert.match(html, /max-width:72px[^>]*>千问/);
+});
+
+test("a custom label replaces the display name", () => {
+  const html = render({ fetchedAt: Date.now(), nextPollAt: null, providers: [joyai({ usage: JOYAI_USAGE })] }, { display: { joyai: { label: "Qwen" } } });
+  assert.match(html, />Qwen/);
+  assert.doesNotMatch(html, />千问/);
+  assert.match(html, /provider-status-headline[^>]*>286M/);
+});
+
+test("an empty label renders no label text, only dot and headline", () => {
+  const html = render({ fetchedAt: Date.now(), nextPollAt: null, providers: [joyai({ usage: JOYAI_USAGE })] }, { display: { joyai: { label: "" } } });
+  assert.doesNotMatch(html, />千问/);
+  assert.match(html, /provider-status-headline[^>]*>286M/);
+});
+
+test("a brand-icon entry is unchanged when no label pref is set", () => {
+  const html = withCodex({});
+  assert.doesNotMatch(html, /max-width:72px[^>]*>OpenAI/);
+  assert.match(html, /provider-status-headline/);
+});
+
+test("a brand-icon entry renders extra label text only for a non-empty label pref", () => {
+  const labelled = withCodex({ display: { "openai-codex": { label: "GPT" } } });
+  assert.match(labelled, /max-width:72px[^>]*>GPT/);
+  const blank = withCodex({ display: { "openai-codex": { label: "" } } });
+  assert.doesNotMatch(blank, /max-width:72px[^>]*(OpenAI|GPT)/);
+  assert.match(blank, /provider-status-headline/);
+});
+
+test("no warning triangle in rendered output even with hidden-model props (#190)", () => {
+  const html = withCodex({ hiddenModelCount: 696, modelScopeWarnings: ['No models match pattern "ghost/*"'] });
+  assert.doesNotMatch(html, /Models hidden/);
 });

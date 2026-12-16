@@ -23,6 +23,7 @@ import { useTheme } from "@/hooks/useTheme";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useProviderStatus } from "@/hooks/useProviderStatus";
+import { useUsageDisplay } from "@/hooks/useUsageDisplay";
 import { useViewportHeight } from "@/hooks/useViewportHeight";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useAudio } from "@/hooks/useAudio";
@@ -149,9 +150,8 @@ function AppShellBody({ initialTarget, initialSession, resolutionRevision }: App
   // The provider-status poll is owned here, not by the strip: ChatWindow is
   // re-keyed per session, and the strip above its composer must not reset.
   const providerStatus = useProviderStatus();
+  const usageDisplay = useUsageDisplay();
   const openModelsSettings = useCallback(() => { setSettingsInitialSection("models"); setSettingsModelsTab("roles"); setSettingsConfigOpen(true); }, []);
-  /** Opens Settings straight on Models → allow-list, the warning icon's action (#147). */
-  const openModelsAllowList = useCallback(() => { setSettingsInitialSection("models"); setSettingsModelsTab("allowList"); setSettingsConfigOpen(true); }, []);
   const [projectTrust, setProjectTrust] = useState<ProjectTrustStatus | null>(null);
   const [projectTrustDialogOpen, setProjectTrustDialogOpen] = useState(false);
   const [projectTrustBusy, setProjectTrustBusy] = useState(false);
@@ -2188,8 +2188,8 @@ function AppShellBody({ initialTarget, initialSession, resolutionRevision }: App
               onContextUsageChange={handleContextUsageChange}
               onSubagentsChange={setSubagents}
               providerStatus={providerStatus}
+              usageDisplay={usageDisplay}
               onOpenModels={openModelsSettings}
-              onOpenAllowList={openModelsAllowList}
               onOpenFile={handleOpenLinkedFile}
               onSideDialogChange={handleSideDialogChange}
               onRespondSideDialog={handleRespondSideDialog}

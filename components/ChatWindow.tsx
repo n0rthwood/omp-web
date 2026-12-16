@@ -39,6 +39,7 @@ import { useSessionLatency } from "@/hooks/useSessionLatency";
 import { useDragDrop } from "@/hooks/useDragDrop";
 import type { SessionStatsInfo } from "@/lib/omp-types";
 import type { ProviderStatusSnapshot } from "@/lib/provider-status";
+import type { UsageDisplayPrefs } from "@/lib/usage-display";
 
 interface Props {
   session: SessionInfo | null;
@@ -64,8 +65,8 @@ interface Props {
    *  poll, so a session switch never resets it. */
   providerStatus?: ProviderStatusSnapshot | null;
   onOpenModels?: () => void;
-  /** Opens Settings on Models → allow-list (#147); the strip warning icon's action. */
-  onOpenAllowList?: () => void;
+  /** Per-provider strip display prefs (#190), owned by the shell hook. */
+  usageDisplay?: UsageDisplayPrefs;
   /** Completion sound state + controls, owned by AppShell so tasks finishing in
    *  a non-active workspace can still ring. */
   soundEnabled?: boolean;
@@ -134,7 +135,7 @@ function isGroupAnchor(message: AgentMessage): boolean {
   return message.role === "custom" && (message as CustomMessage).customType === "compaction";
 }
 
-export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSessionRenamed, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSessionStatsChange, onSessionStatsPanelOpen, onContextUsageChange, onSubagentsChange, providerStatus, onOpenModels, onOpenAllowList, onOpenFile, onSideDialogChange, onRespondSideDialog, onRevealSideDialog, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
+export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSessionRenamed, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSessionStatsChange, onSessionStatsPanelOpen, onContextUsageChange, onSubagentsChange, providerStatus, onOpenModels, usageDisplay, onOpenFile, onSideDialogChange, onRespondSideDialog, onRevealSideDialog, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio }: Props) {
   const { t } = useI18n();
 
   // Wrap onAgentEnd to play the completion sound. This is more reliable than
@@ -160,7 +161,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
 
   const {
     loading, error, refreshError, data, messages, entryIds, streamState,
-    agentRunning, bashRunning, pendingBash, modelNames, modelList, modelError, modelScopeWarnings, hiddenModelCount, hiddenByProvider, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, toolPreset, thinkingLevel,
+    agentRunning, bashRunning, pendingBash, modelNames, modelList, modelError, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, toolPreset, thinkingLevel,
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode,
@@ -642,11 +643,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     <ProviderStatusStrip
       snapshot={providerStatus}
       onOpenModels={onOpenModels}
-      onOpenAllowList={onOpenAllowList ?? onOpenModels}
-      hiddenModelCount={hiddenModelCount}
-      hiddenByProvider={hiddenByProvider}
-      modelScopeWarnings={modelScopeWarnings}
-      cwd={session?.cwd ?? newSessionCwd}
+      display={usageDisplay}
       latency={turnLatency}
     />
   ) : null;

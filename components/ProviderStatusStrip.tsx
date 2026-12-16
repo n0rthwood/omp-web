@@ -5,9 +5,8 @@
  * compact line with each configured provider's brand icon, quota status dot
  * and headline numbers, ending in the time those numbers were measured. Hover
  * a provider for every window, reset time, data time and error; click opens
- * the Models settings modal. The trailing warning icon (#147) carries the
- * `enabledModels` hidden-model counts and scope warnings that used to occupy a
- * banner row of their own.
+ * the Models settings modal. Per-provider display prefs (#190) decide which
+ * rows appear and how they are labelled.
  *
  * Presentational only: the shell owns the poll (hooks/useProviderStatus)
  * because ChatWindow is re-keyed per session, which would restart an in-strip
@@ -29,9 +28,9 @@ import OpenRouterIcon from "@lobehub/icons/es/OpenRouter/components/Mono";
 import ZhipuColorIcon from "@lobehub/icons/es/Zhipu/components/Color";
 import QwenColorIcon from "@lobehub/icons/es/Qwen/components/Color";
 import ZAIIcon from "@lobehub/icons/es/ZAI/components/Mono";
-import { HiddenModelsNotice, hiddenNoticeVisible } from "./HiddenModelsNotice";
 import { TurnLatencySummary } from "./TurnLatencySummary";
 import type { SessionLatencyResponse } from "@/lib/session-latency";
+import { usageVisible, type UsageDisplayPrefs } from "@/lib/usage-display";
 
 type IconComponent = React.ComponentType<{ size?: number | string; style?: React.CSSProperties }>;
 
@@ -186,25 +185,18 @@ function tooltipText(
   return lines.join("\n");
 }
 
-export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, hiddenModelCount, hiddenByProvider, modelScopeWarnings, cwd, latency }: {
+export function ProviderStatusStrip({ snapshot, onOpenModels, latency, display }: {
   /** Latest poll snapshot; `null` or an empty provider list renders nothing. */
   snapshot: ProviderStatusSnapshot | null;
   onOpenModels: () => void;
-  /** Opens Settings on Models → allow-list (#147); the warning icon's action. */
-  onOpenAllowList: () => void;
-  /** Models the `enabledModels` allow-list hides; `undefined` when no scope is in effect. */
-  hiddenModelCount?: number;
-  /** Per-provider split of `hiddenModelCount`, most hidden first. */
-  hiddenByProvider?: { provider: string; hidden: number; visible: number }[];
-  /** `enabledModels` patterns that matched nothing. */
-  modelScopeWarnings?: string[];
-  /** Session cwd; the icon's lazy id fetch is scoped to it. */
-  cwd?: string | null;
   /** Journal-derived turn latency for the current session (#186); the summary chip renders beside the providers. */
   latency?: SessionLatencyResponse | null;
+  /** Per-provider show/label preferences (#190); absent = defaults. */
+  display?: UsageDisplayPrefs;
 }) {
   const { t } = useI18n();
-  const providers = snapshot?.providers ?? [];
+  const prefs = display ?? {};
+  const providers = (snapshot?.providers ?? []).filter((entry) => usageVisible(entry, prefs));
   // "Now" lives in state: reading the clock during render is impure, and the
   // 30s tick keeps the tooltip's relative age honest between two polls.
   const [now, setNow] = useState(() => Date.now());
@@ -212,10 +204,8 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, h
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, []);
-  // A scope can hide models on a provider that has no credential row yet, so the
-  // warning icon outlives an empty provider list.
-  // Turn latency likewise outlives an empty provider list.
-  if (providers.length === 0 && !hiddenNoticeVisible(hiddenModelCount, modelScopeWarnings) && !(latency && latency.summary.turnCount > 0)) return null;
+  // Turn latency outlives an empty provider list.
+  if (providers.length === 0 && !(latency && latency.summary.turnCount > 0)) return null;
 
   const fetchedAt = snapshot?.fetchedAt ?? null;
   // A report-backed entry carries its own measurement time; everything else
@@ -290,6 +280,13 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, h
           const brand = BRAND_ICONS[entry.id];
           const text = headline(entry, t);
           const color = statusColor(entry.status);
+          const prefLabel = prefs[entry.id]?.label;
+          // Brand icons carry the identity by default: extra label text only
+          // when explicitly set non-empty (#190). Without a brand icon the
+          // label is the pref, else the display name; "" renders no text.
+          const label = brand
+            ? (prefLabel ? prefLabel : null)
+            : (prefLabel ?? entry.displayName);
           return (
             <span
               key={entry.id}
@@ -298,8 +295,9 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, h
             >
               {brand ? (
                 <brand.Icon size={12} style={brand.hasColor ? undefined : { color: "var(--text-muted)", flexShrink: 0 }} />
-              ) : (
-                <span style={{ flexShrink: 0, maxWidth: 72, overflow: "hidden", textOverflow: "ellipsis" }}>{entry.displayName}</span>
+              ) : null}
+              {label !== null && label !== "" && (
+                <span style={{ flexShrink: 0, maxWidth: 72, overflow: "hidden", textOverflow: "ellipsis" }}>{label}</span>
               )}
               <span
                 aria-hidden="true"
@@ -332,16 +330,6 @@ export function ProviderStatusStrip({ snapshot, onOpenModels, onOpenAllowList, h
       </div>
       {/* Turn latency (#186): compact summary beside the providers; its popover carries the detail. */}
       {createElement(TurnLatencySummary, { latency })}
-      {/* The notice never shrinks and sits last, so the provider region above
-          absorbs the squeeze and the icon stays visible at 390px. */}
-      <HiddenModelsNotice
-        hiddenModelCount={hiddenModelCount}
-        hiddenByProvider={hiddenByProvider}
-        warnings={modelScopeWarnings}
-        cwd={cwd}
-        names={Object.fromEntries(providers.map((entry) => [entry.id, entry.displayName]))}
-        onOpenAllowList={onOpenAllowList}
-      />
     </div>
   );
 }
