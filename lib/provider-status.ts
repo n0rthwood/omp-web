@@ -564,7 +564,10 @@ function pollerState(): PollerState {
   return globalThis.__ompProviderStatusPoller;
 }
 
-function litellmBaseUrlsFromModelsConfig(): Set<string> {
+/** Base URLs of LiteLLM proxy configurations in models.yml — the `litellm`
+ *  provider block only (providers sharing its baseUrl, e.g. `joyai`, are
+ *  litellm-backed). Export for tests. */
+export function litellmBaseUrlsFromModelsConfig(): Set<string> {
   const agentDir = getAgentDir();
   const configured = process.env.OMP_WEB_MODELS_FILE;
   const candidates = configured
@@ -578,7 +581,8 @@ function litellmBaseUrlsFromModelsConfig(): Set<string> {
       const providers = (parsed as Record<string, unknown>).providers;
       if (typeof providers !== "object" || providers === null || Array.isArray(providers)) return new Set();
       const urls = new Set<string>();
-      for (const value of Object.values(providers as Record<string, unknown>)) {
+      for (const [id, value] of Object.entries(providers as Record<string, unknown>)) {
+        if (id !== "litellm") continue;
         if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
         const baseUrl = (value as Record<string, unknown>).baseUrl;
         if (typeof baseUrl === "string" && baseUrl.trim()) urls.add(baseUrl.trim().replace(/\/$/, ""));

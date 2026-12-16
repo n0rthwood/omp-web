@@ -50,7 +50,8 @@ export async function readLitellmModelUsage(opts: {
   const today = dateAt(now);
   const start = dateAt(now, -6);
   const url = (from: string) => {
-    const base = opts.baseUrl.replace(/\/$/, "");
+    // Admin routes live at the proxy root, not under the OpenAI-compatible /v1 prefix.
+    const base = opts.baseUrl.replace(/\/$/, "").replace(/\/v1$/, "");
     return `${base}/global/activity/model?start_date=${encodeURIComponent(from)}&end_date=${encodeURIComponent(today)}`;
   };
   try {
