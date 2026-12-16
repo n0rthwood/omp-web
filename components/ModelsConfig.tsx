@@ -14,6 +14,7 @@ import { AllowListTab } from "./models-config/AllowListTab";
 import { HealthStrip } from "./models-config/HealthStrip";
 import { withModelOverride } from "./models-config/model-override";
 import { ProvidersTab } from "./models-config/ProvidersTab";
+import { UsageDisplaySettings } from "./UsageDisplaySettings";
 import { RolesTab } from "./models-config/RolesTab";
 import { SyncWizard } from "./models-config/SyncWizard";
 import type {
@@ -381,6 +382,8 @@ export function ModelsConfig({ cwd, onClose, embedded = false, onModelsChanged, 
             ) : tab === "allowList" ? (
               <AllowListTab cwd={cwd ?? null} models={allModelList} names={providerNames} health={modelHealth} onSaved={() => { loadModels(); onModelsChanged?.(); }} onSync={() => setSyncSections(["enabledModels"])} />
             ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 16, height: "100%" }}>
+              <div style={{ flex: "1 1 auto", minHeight: 0 }}>
               <ProvidersTab
                 config={config}
                 savedProviderNames={savedProviderNames}
@@ -408,6 +411,9 @@ export function ModelsConfig({ cwd, onClose, embedded = false, onModelsChanged, 
                 onAddProvider={() => setPickerOpen(true)}
                 onSync={() => setSyncSections(["providers", "roles", "enabledModels"])}
               />
+              </div>
+              <UsageDisplaySettings />
+              </div>
             )}
           </div>
 
