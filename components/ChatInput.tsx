@@ -178,16 +178,17 @@ function formatUploadSize(bytes: number): string {
 }
 
 /**
- * Reads the persisted voice-mode preference (#193). Defaults to — and only
- * accepts — "standard": an unknown or unreadable value (SSR, private mode)
- * must never break the composer.
+ * Reads the persisted voice-mode preference (#193/#194). Realtime is the
+ * default; only an explicit stored "standard" switches the preference back.
+ * Unknown/unreadable values (SSR, private mode) fall back to realtime and
+ * never break the composer.
  */
 function readVoiceModePreference(): "standard" | "realtime" {
-  if (typeof window === "undefined") return "standard";
+  if (typeof window === "undefined") return "realtime";
   try {
-    return window.localStorage.getItem(VOICE_MODE_STORAGE_KEY) === "realtime" ? "realtime" : "standard";
+    return window.localStorage.getItem(VOICE_MODE_STORAGE_KEY) === "standard" ? "standard" : "realtime";
   } catch {
-    return "standard";
+    return "realtime";
   }
 }
 
@@ -834,9 +835,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   // (omp-voice-mode); realtime stays disabled until this server's local
   // status endpoint confirms the backend is configured. Plain same-origin
   // fetch — voice endpoints are never proxied to a fleet machine.
-  const [voiceMode, setVoiceMode] = useState<"standard" | "realtime">(readVoiceModePreference);
+  const [voiceMode, setVoiceMode] = useState<"standard" | "realtime">("realtime");
   const [realtimeConfigured, setRealtimeConfigured] = useState<boolean | null>(null);
   const liveVoiceAnchorRef = useRef<VoiceAnchor | null>(null);
+
+  // Hydrate the stored preference after mount (SSR renders the realtime default).
+  useEffect(() => {
+    setVoiceMode(readVoiceModePreference());
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -915,7 +921,10 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     onTranscript: finishRealtimeTranscript,
   });
   const realtimeVoiceAvailable = realtimeConfigured === true && realtimeVoice.supported;
-  const useRealtimeVoice = voiceMode === "realtime" && realtimeVoiceAvailable;
+  // Default is realtime; hosts without a configured Voice Studio fall back to
+  // standard for the actual control while the stored preference stays.
+  const effectiveVoiceMode = voiceMode === "realtime" && realtimeVoiceAvailable ? "realtime" : "standard";
+  const useRealtimeVoice = effectiveVoiceMode === "realtime";
   const voiceSupported = useRealtimeVoice ? realtimeVoice.supported : voice.supported;
   const activeVoicePhase = useRealtimeVoice ? realtimeVoice.phase : voice.phase;
   const isVoiceBusy = activeVoicePhase === "transcribing"
@@ -1039,24 +1048,24 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       <button
         type="button"
         data-voice-mode="standard"
-        data-active={voiceMode === "standard"}
-        aria-pressed={voiceMode === "standard"}
+        data-active={effectiveVoiceMode === "standard"}
+        aria-pressed={effectiveVoiceMode === "standard"}
         disabled={isVoiceBusy || isVoiceRecording}
         onClick={() => switchVoiceMode("standard")}
         title={t("chat.voiceModeStandardTitle")}
-        style={voiceModeButtonStyle(voiceMode === "standard", isVoiceBusy || isVoiceRecording)}
+        style={voiceModeButtonStyle(effectiveVoiceMode === "standard", isVoiceBusy || isVoiceRecording)}
       >
         {t("chat.voiceModeStandard")}
       </button>
       <button
         type="button"
         data-voice-mode="realtime"
-        data-active={useRealtimeVoice}
-        aria-pressed={useRealtimeVoice}
+        data-active={effectiveVoiceMode === "realtime"}
+        aria-pressed={effectiveVoiceMode === "realtime"}
         disabled={!realtimeVoiceAvailable || isVoiceBusy || isVoiceRecording}
         onClick={() => switchVoiceMode("realtime")}
         title={realtimeVoiceAvailable ? t("chat.voiceModeRealtimeTitle") : t("chat.voiceModeRealtimeDisabled")}
-        style={voiceModeButtonStyle(useRealtimeVoice, !realtimeVoiceAvailable || isVoiceBusy || isVoiceRecording)}
+        style={voiceModeButtonStyle(effectiveVoiceMode === "realtime", !realtimeVoiceAvailable || isVoiceBusy || isVoiceRecording)}
       >
         {t("chat.voiceModeRealtime")}
       </button>

@@ -90,6 +90,10 @@ override_dh_auto_install:
 	# it (idempotent) the same way it ships omp-web.service. Session hosts need
 	# no seed — they are launched as transient `systemd-run --user` units.
 	install -m 0644 release/systemd/omp-terminal-host.service debian/omp-web/opt/omp-web/systemd/omp-terminal-host.service
+	# omp-voice-proxy.service seed (#193/#194): the realtime voice WebSocket
+	# relay daemon runs as its own systemd --user unit so the edge can route
+	# /api/voice/realtime-ws to it without touching Next's HTTP server.
+	install -m 0644 release/systemd/omp-voice-proxy.service debian/omp-web/opt/omp-web/systemd/omp-voice-proxy.service
 
 override_dh_auto_test:
 	true

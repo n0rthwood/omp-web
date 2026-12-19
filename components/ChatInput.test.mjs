@@ -597,10 +597,10 @@ test("the microphone control renders in the idle, streaming, and busy-welcome co
   }
 });
 
-// #193: the compact standard/realtime mode switch sits next to the mic in
-// both composer branches, standard is the default, and realtime stays
-// disabled until the local status endpoint reports a configured backend
-// (SSR never runs that fetch, so the safe default applies).
+// #193/#194: the compact standard/realtime mode switch sits next to the mic
+// in both composer branches. Realtime is the default preference (#194), but
+// until the local status endpoint reports a configured backend (SSR never
+// runs that fetch) the effective control falls back to standard.
 test("the voice mode switch renders next to the microphone in both composer branches (#193)", () => {
   const render = (props) => renderToStaticMarkup(
     React.createElement(
@@ -615,10 +615,10 @@ test("the voice mode switch renders next to the microphone in both composer bran
   try {
     const idle = render({ isStreaming: false, draftKey: "voice-mode:idle" });
     assert.ok(idle.includes('aria-label="Voice input mode"'), "mode switch group is present");
-    assert.ok(modeButton(idle, "standard").includes('data-active="true"'), "standard is the default mode");
+    assert.ok(modeButton(idle, "standard").includes('data-active="true"'), "unconfigured SSR falls back to standard");
     assert.ok(modeButton(idle, "standard").includes('title="Standard mode: record, then transcribe after you stop"'));
     const realtimeIdle = modeButton(idle, "realtime");
-    assert.ok(realtimeIdle.includes('data-active="false"'), "realtime inactive by default");
+    assert.ok(realtimeIdle.includes('data-active="false"'), "realtime inactive until status confirms it");
     assert.ok(realtimeIdle.includes("disabled"), "realtime disabled while unconfigured");
     assert.ok(realtimeIdle.includes('title="Realtime voice is not configured on this server — set it up in Settings → Voice"'));
 

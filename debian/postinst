@@ -32,6 +32,7 @@ CONFIG_DIR="${ROOT_PREFIX}/opt/omp-web/config"
 SECRETS_DIR="${ROOT_PREFIX}/opt/omp-web/secrets"
 SYSTEMD_SEED="${ROOT_PREFIX}/opt/omp-web/systemd/omp-web.service"
 TERMINAL_SYSTEMD_SEED="${ROOT_PREFIX}/opt/omp-web/systemd/omp-terminal-host.service"
+VOICE_PROXY_SYSTEMD_SEED="${ROOT_PREFIX}/opt/omp-web/systemd/omp-voice-proxy.service"
 
 resolve_target_user() {
   if [ -n "${OMP_WEB_TARGET_USER:-}" ]; then
@@ -75,6 +76,7 @@ case "$1" in
     DROPIN_DIR="$TARGET_HOME/.config/systemd/user/omp-web.service.d"
     DROPIN="$DROPIN_DIR/10-omp-path.conf"
     TH_UNIT_PATH="$TARGET_HOME/.config/systemd/user/omp-terminal-host.service"
+    VP_UNIT_PATH="$TARGET_HOME/.config/systemd/user/omp-voice-proxy.service"
     HOST_RUN_DIR="$TARGET_HOME/.omp/run/omp-web-hosts"
 
     sync_bun() {
@@ -333,6 +335,35 @@ case "$1" in
       fi
     }
 
+    # #193/#194: install/enable the realtime voice WebSocket proxy daemon.
+    # Same leave-running policy as the terminal host: the daemon lives outside
+    # omp-web.service's cgroup and is NEVER restarted while active on upgrade
+    # (an active relay would drop live realtime voice sessions); an inactive
+    # daemon is started. The unit is rendered from the shipped seed with
+    # __HOME__/PATH substituted atomically, like ensure_terminal_host.
+    ensure_voice_proxy() {
+      local omp_dir="$1"
+      [ -f "$VOICE_PROXY_SYSTEMD_SEED" ] || return 0
+      local unit_dir="$TARGET_HOME/.config/systemd/user"
+      mkdir -p "$unit_dir"
+      chown -R "$TARGET_USER:$TARGET_USER" "$TARGET_HOME/.config"
+
+      local tmp_unit
+      tmp_unit="$(mktemp "$unit_dir/.omp-voice-proxy.service.XXXXXX")"
+      sed \
+        -e "s|__HOME__|$TARGET_HOME|g" \
+        -e "s|^Environment=PATH=.*|Environment=PATH=$TARGET_HOME/.bun/bin:$omp_dir:/usr/local/bin:/usr/bin:/bin|" \
+        "$VOICE_PROXY_SYSTEMD_SEED" > "$tmp_unit"
+      chmod 0644 "$tmp_unit"
+      mv "$tmp_unit" "$VP_UNIT_PATH"
+      chown "$TARGET_USER:$TARGET_USER" "$VP_UNIT_PATH"
+
+      run_as_target 'systemctl --user daemon-reload && systemctl --user enable omp-voice-proxy.service'
+      if ! run_as_target 'systemctl --user is-active --quiet omp-voice-proxy.service' 2>/dev/null; then
+        run_as_target 'systemctl --user start omp-voice-proxy.service'
+      fi
+    }
+
     seed_env_file() {
       local env_dir="$TARGET_HOME/omp/ops/env"
       mkdir -p "$env_dir"
@@ -422,6 +453,7 @@ case "$1" in
       run_as_target 'systemctl --user daemon-reload && systemctl --user enable --now omp-web.service'
       ensure_host_run_dir
       ensure_terminal_host "$OMP_DIR"
+      ensure_voice_proxy "$OMP_DIR"
       write_marker
     else
       echo "omp-web: completion marker present — upgrade path (unit/env/agent dir untouched)" >&2
@@ -431,6 +463,7 @@ case "$1" in
       ensure_unit_path_covers_omp "$OMP_DIR"
       ensure_host_run_dir
       ensure_terminal_host "$OMP_DIR"
+      ensure_voice_proxy "$OMP_DIR"
     fi
 
     sleep 1

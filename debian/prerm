@@ -30,6 +30,8 @@ case "$1" in
     # (Never stopped on upgrade: postinst leaves an active daemon running —
     # even across unit/payload changes — keeping live PTYs alive.)
     runuser -l "$TARGET_USER" -c "export XDG_RUNTIME_DIR=/run/user/$TARGET_UID; systemctl --user stop omp-terminal-host.service" 2>/dev/null || true
+    # #193/#194: the realtime voice WebSocket proxy daemon is package-managed too.
+    runuser -l "$TARGET_USER" -c "export XDG_RUNTIME_DIR=/run/user/$TARGET_UID; systemctl --user stop omp-voice-proxy.service" 2>/dev/null || true
     ;;
   upgrade|deconfigure|failed-upgrade)
     :
