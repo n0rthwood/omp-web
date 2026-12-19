@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
 import { isApiRequestAllowed } from "@/lib/request-security";
 import { getWebUserOrSynthetic } from "@/lib/web-auth-context";
+import { getVoiceStandardConfig } from "@/lib/voice-config-store";
 import {
-  DEFAULT_TRANSCRIBE_URL,
-  DEFAULT_VOICE_MODEL,
   NO_STORE,
   UPSTREAM_TIMEOUT_MS,
   extractTranscriptText,
@@ -15,11 +14,16 @@ import {
 export const dynamic = "force-dynamic";
 
 /**
- * POST /api/voice/transcribe — voice input for the chat composer (#174).
- * Accepts multipart/form-data with an `audio` file (webm/opus blob from
- * MediaRecorder) and an optional `language` text field, forwards them to the
- * LiteLLM dictate endpoint with model (+ language) and a Bearer key, and
- * returns only the `text` field of the OpenAI transcription response.
+ * POST /api/voice/transcribe — standard voice input for the chat composer
+ * (#174). Accepts multipart/form-data with an `audio` file (webm/opus blob
+ * from MediaRecorder) and an optional `language` text field, forwards them to
+ * the runtime-configured OpenAI-compatible transcription endpoint with model
+ * (+ language) and a Bearer key, and returns only the `text` field of the
+ * upstream response.
+ *
+ * The endpoint/model/key come exclusively from the runtime Voice config
+ * (lib/voice-config-store.ts, issue #193 — Settings → Voice): no env vars,
+ * no hardcoded defaults. Unconfigured means a clear 503.
  *
  * Error shape is frozen for the client: {"error":{"message":"..."}} with
  * 503 when unconfigured, 502 when the upstream fails, 413 when the upload
@@ -37,9 +41,10 @@ export async function POST(req: Request) {
   const user = await getWebUserOrSynthetic(req);
   if (!user) return voiceError(401, "Authentication required");
 
-  const apiKey = process.env.OMP_WEB_VOICE_API_KEY;
-  if (!apiKey) {
-    return voiceError(503, "Voice transcription is not configured (OMP_WEB_VOICE_API_KEY is missing).");
+  // Runtime-configured backend only (issue #193): hot read, no restart.
+  const standard = getVoiceStandardConfig();
+  if (!standard) {
+    return voiceError(503, "Voice transcription is not configured (set the Voice backend in Settings → Voice).");
   }
 
   // Cheap reject before buffering an oversized declared body.
@@ -66,22 +71,19 @@ export async function POST(req: Request) {
   const languageRaw = form.get("language");
   const language = typeof languageRaw === "string" && languageRaw.trim() !== "" ? languageRaw.trim() : undefined;
 
-  const url = process.env.OMP_WEB_VOICE_TRANSCRIBE_URL || DEFAULT_TRANSCRIBE_URL;
-  const model = process.env.OMP_WEB_VOICE_MODEL || DEFAULT_VOICE_MODEL;
-
   const upstreamForm = new FormData();
   const name = audio instanceof File && audio.name ? audio.name : "audio.webm";
   // OpenAI-compatible transcription endpoints expect the file field named
   // `file`; the client-facing field stays `audio` per the frozen contract.
   upstreamForm.append("file", audio, name);
-  upstreamForm.append("model", model);
+  upstreamForm.append("model", standard.model);
   if (language) upstreamForm.append("language", language);
 
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetch(standard.url, {
       method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: { Authorization: `Bearer ${standard.key}` },
       body: upstreamForm,
       // #61 trap: Bun's fetch reads HTTP_PROXY/HTTPS_PROXY once at process
       // start and ignores NO_PROXY, which would hijack this LAN call. The

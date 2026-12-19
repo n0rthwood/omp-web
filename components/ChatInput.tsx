@@ -33,6 +33,8 @@ import { apiPath } from "@/lib/api-path";
 import { FolderIcon, getFileIcon } from "./FileIcons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { formatRemainingSeconds, useVoiceInput } from "@/hooks/useVoiceInput";
+import { useRealtimeVoiceInput } from "@/hooks/useRealtimeVoiceInput";
+import { applyVoiceAnchorFinal, applyVoiceAnchorUpdate, createVoiceAnchor, type VoiceAnchor } from "@/lib/voice-anchor";
 import { useI18n } from "@/hooks/useI18n";
 import { PRESET_DEFAULT, PRESET_FULL } from "@/lib/tool-presets";
 
@@ -133,6 +135,8 @@ const MODEL_OPTION_COLLATOR = new Intl.Collator(undefined, { numeric: true, sens
 const UPLOAD_CONFIRM_BYTES = 1024 * 1024;
 const UPLOAD_NO_AUTOREAD_BYTES = 5 * 1024 * 1024;
 const UPLOAD_ERROR_BANNER_MS = 6000;
+/** #193: composer voice-mode preference (standard | realtime), per browser. */
+const VOICE_MODE_STORAGE_KEY = "omp-voice-mode";
 const TEXT_UPLOAD_ACCEPT = [
   ".txt", ".md", ".json", ".jsonc", ".json5", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env",
   ".log", ".csv", ".tsv", ".xml", ".html", ".htm", ".css", ".scss", ".less", ".js", ".jsx", ".mjs", ".cjs",
@@ -171,6 +175,38 @@ function formatUploadSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${bytes} B`;
+}
+
+/**
+ * Reads the persisted voice-mode preference (#193). Defaults to — and only
+ * accepts — "standard": an unknown or unreadable value (SSR, private mode)
+ * must never break the composer.
+ */
+function readVoiceModePreference(): "standard" | "realtime" {
+  if (typeof window === "undefined") return "standard";
+  try {
+    return window.localStorage.getItem(VOICE_MODE_STORAGE_KEY) === "realtime" ? "realtime" : "standard";
+  } catch {
+    return "standard";
+  }
+}
+
+/** Compact segmented-control button style for the voice mode switch (#193). */
+function voiceModeButtonStyle(active: boolean, disabled: boolean): React.CSSProperties {
+  return {
+    display: "flex",
+    alignItems: "center",
+    padding: "0 8px",
+    border: "none",
+    background: active ? "var(--bg-selected)" : "transparent",
+    color: active ? "var(--text)" : "var(--text-dim)",
+    fontSize: 11,
+    fontWeight: 600,
+    letterSpacing: "-0.01em",
+    cursor: disabled ? "not-allowed" : "pointer",
+    opacity: disabled && !active ? 0.55 : 1,
+    transition: "background 0.12s, color 0.12s",
+  };
 }
 
 function compareModelOptions(a: ModelOption, b: ModelOption): number {
@@ -793,49 +829,179 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   // #174 voice input: transcript lands in the composer via insertTextAtCursor;
   // the user reviews and sends manually — never auto-send.
   const voice = useVoiceInput({ onTranscript: insertTextAtCursor });
-  const voiceTitle = !voice.supported
-    ? t("chat.voiceInsecure")
-    : voice.phase === "recording"
-      ? t("chat.voiceRecording", { seconds: voice.elapsedSeconds })
-      : voice.phase === "transcribing"
-        ? t("chat.voiceTranscribingBusy", { seconds: formatRemainingSeconds(voice.remainingSeconds) })
-        : t("chat.voiceStart");
-  const voiceErrorKey = voice.errorKey;
-  const clearVoiceError = voice.clearError;
+
+  // #193 realtime voice mode: the mode preference persists per browser
+  // (omp-voice-mode); realtime stays disabled until this server's local
+  // status endpoint confirms the backend is configured. Plain same-origin
+  // fetch — voice endpoints are never proxied to a fleet machine.
+  const [voiceMode, setVoiceMode] = useState<"standard" | "realtime">(readVoiceModePreference);
+  const [realtimeConfigured, setRealtimeConfigured] = useState<boolean | null>(null);
+  const liveVoiceAnchorRef = useRef<VoiceAnchor | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/voice/status", { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!cancelled) setRealtimeConfigured(Boolean((data as { realtime?: unknown } | null)?.realtime));
+      })
+      .catch(() => {
+        if (!cancelled) setRealtimeConfigured(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /** Commits a new composer value; optionally moves the caret after re-render. */
+  const setComposerValue = useCallback((next: string, caret?: number) => {
+    valueRef.current = next;
+    setValue(next);
+    setAtQuery(null);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      const pos = typeof caret === "number" ? caret : ta.value.length;
+      ta.setSelectionRange(pos, pos);
+      ta.focus();
+    });
+  }, []);
+
+  /**
+   * #193: live realtime transcripts write into an anchor region at the caret
+   * (lib/voice-anchor). Deltas replace the anchor text in place; any user edit
+   * inside the region detaches it so their keystrokes are never overwritten.
+   */
+  const updateRealtimeVoiceText = useCallback((rawText: string) => {
+    if (!rawText) return;
+    const current = valueRef.current;
+    const existing = liveVoiceAnchorRef.current;
+    if (!existing) {
+      const ta = textareaRef.current;
+      const selectionStart = ta ? ta.selectionStart ?? current.length : current.length;
+      const selectionEnd = ta ? ta.selectionEnd ?? current.length : current.length;
+      const created = createVoiceAnchor(current, selectionStart, selectionEnd, rawText);
+      if (!created) return;
+      liveVoiceAnchorRef.current = created.anchor;
+      setComposerValue(created.value, created.caret);
+      return;
+    }
+    const updated = applyVoiceAnchorUpdate(existing, current, rawText);
+    if (!updated) {
+      // The user edited inside the live region: keep their text, stop rewriting.
+      liveVoiceAnchorRef.current = null;
+      return;
+    }
+    liveVoiceAnchorRef.current = updated.anchor;
+    setComposerValue(updated.value, updated.caret);
+  }, [setComposerValue]);
+
+  /** #193: the finished transcript replaces the live anchor when it is still attached. */
+  const finishRealtimeTranscript = useCallback((finalText: string) => {
+    const anchor = liveVoiceAnchorRef.current;
+    liveVoiceAnchorRef.current = null;
+    if (anchor) {
+      const replaced = applyVoiceAnchorFinal(anchor, valueRef.current, finalText);
+      if (replaced) setComposerValue(replaced.value, replaced.caret);
+      // A detached anchor means the user already made the text theirs.
+      return;
+    }
+    // No live text ever landed: plain insert at the caret, like standard mode.
+    insertTextAtCursor(finalText);
+  }, [insertTextAtCursor, setComposerValue]);
+
+  const realtimeVoice = useRealtimeVoiceInput({
+    onLiveUpdate: updateRealtimeVoiceText,
+    onTranscript: finishRealtimeTranscript,
+  });
+  const realtimeVoiceAvailable = realtimeConfigured === true && realtimeVoice.supported;
+  const useRealtimeVoice = voiceMode === "realtime" && realtimeVoiceAvailable;
+  const voiceSupported = useRealtimeVoice ? realtimeVoice.supported : voice.supported;
+  const activeVoicePhase = useRealtimeVoice ? realtimeVoice.phase : voice.phase;
+  const isVoiceBusy = activeVoicePhase === "transcribing"
+    || activeVoicePhase === "connecting"
+    || activeVoicePhase === "finishing"
+    || activeVoicePhase === "polishing";
+  const isVoiceRecording = activeVoicePhase === "recording";
+  const activeVoiceElapsed = useRealtimeVoice ? realtimeVoice.elapsedSeconds : voice.elapsedSeconds;
+
+  // One error channel for both modes; whichever hook raised it gets cleared.
+  const voiceErrorKey = realtimeVoice.errorKey ?? voice.errorKey;
+  const clearVoiceError = useCallback(() => {
+    realtimeVoice.clearError();
+    voice.clearError();
+  }, [realtimeVoice.clearError, voice.clearError]);
   useEffect(() => {
     if (!voiceErrorKey) return;
     const timer = window.setTimeout(() => clearVoiceError(), UPLOAD_ERROR_BANNER_MS);
     return () => window.clearTimeout(timer);
   }, [voiceErrorKey, clearVoiceError]);
 
+  const realtimeVoiceWarningKey = realtimeVoice.warningKey;
+  useEffect(() => {
+    if (!realtimeVoiceWarningKey) return;
+    const timer = window.setTimeout(() => realtimeVoice.clearWarning(), UPLOAD_ERROR_BANNER_MS);
+    return () => window.clearTimeout(timer);
+  }, [realtimeVoiceWarningKey, realtimeVoice.clearWarning]);
+
+  // A failed session leaves whatever live text the user already sees: release
+  // the anchor so that text becomes plain composer content, never clobbered.
+  useEffect(() => {
+    if (realtimeVoice.errorKey) liveVoiceAnchorRef.current = null;
+  }, [realtimeVoice.errorKey]);
+
+  const voiceTitle = !voiceSupported
+    ? t("chat.voiceInsecure")
+    : useRealtimeVoice
+      ? realtimeVoice.phase === "connecting" ? t("chat.voiceRealtimeConnecting")
+        : realtimeVoice.phase === "recording" ? t("chat.voiceRecording", { seconds: realtimeVoice.elapsedSeconds })
+        : realtimeVoice.phase === "finishing" ? t("chat.voiceRealtimeFinishing")
+        : realtimeVoice.phase === "polishing" ? t("chat.voiceRealtimePolishing")
+        : t("chat.voiceStart")
+      : voice.phase === "recording" ? t("chat.voiceRecording", { seconds: voice.elapsedSeconds })
+        : voice.phase === "transcribing" ? t("chat.voiceTranscribingBusy", { seconds: formatRemainingSeconds(voice.remainingSeconds) })
+        : t("chat.voiceStart");
+
+  const switchVoiceMode = useCallback((mode: "standard" | "realtime") => {
+    if (isVoiceBusy || isVoiceRecording) return; // never mid-session
+    setVoiceMode(mode);
+    try {
+      window.localStorage.setItem(VOICE_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Private-browsing etc.: the in-memory preference still applies.
+    }
+  }, [isVoiceBusy, isVoiceRecording]);
+
   // #174: the mic control is rendered from one shared JSX value so both the
-  // idle composer and the streaming steer/follow-up branch expose it.
+  // idle composer and the streaming steer/follow-up branch expose it. #193:
+  // the same control serves both modes — only the phase source changes.
   const voiceMicButton = (
     <button
       type="button"
-      onClick={voice.toggle}
-      disabled={!voice.supported || voice.phase === "transcribing"}
+      data-voice-mic={activeVoicePhase}
+      onClick={useRealtimeVoice ? realtimeVoice.toggle : voice.toggle}
+      disabled={!voiceSupported || isVoiceBusy}
       title={voiceTitle}
       aria-label={voiceTitle}
       style={{
         flexShrink: 0, alignSelf: "flex-end",
         display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
         height: 32, minWidth: 32,
-        padding: voice.phase === "recording" || voice.phase === "transcribing" ? "0 8px" : 0,
-        background: voice.phase === "recording" ? "rgba(239,68,68,0.1)" : voice.phase === "transcribing" ? "rgba(59,130,246,0.10)" : "none",
-        border: voice.phase === "recording" ? "1px solid rgba(239,68,68,0.35)" : voice.phase === "transcribing" ? "1px solid rgba(59,130,246,0.35)" : "none",
+        padding: isVoiceRecording || isVoiceBusy ? "0 8px" : 0,
+        background: isVoiceRecording ? "rgba(239,68,68,0.1)" : isVoiceBusy ? "rgba(59,130,246,0.10)" : "none",
+        border: isVoiceRecording ? "1px solid rgba(239,68,68,0.35)" : isVoiceBusy ? "1px solid rgba(59,130,246,0.35)" : "none",
         borderRadius: 9,
-        color: voice.phase === "recording" ? "#ef4444" : voice.phase === "transcribing" ? "var(--accent)" : voice.supported ? "var(--text-muted)" : "var(--text-dim)",
-        cursor: (!voice.supported || voice.phase === "transcribing") ? "not-allowed" : "pointer",
-        opacity: voice.supported ? 1 : 0.5,
+        color: isVoiceRecording ? "#ef4444" : isVoiceBusy ? "var(--accent)" : voiceSupported ? "var(--text-muted)" : "var(--text-dim)",
+        cursor: (!voiceSupported || isVoiceBusy) ? "not-allowed" : "pointer",
+        opacity: voiceSupported ? 1 : 0.5,
         transition: "background 0.12s, color 0.12s",
       }}
     >
-      {voice.phase === "transcribing" ? (
+      {isVoiceBusy ? (
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" style={{ animation: "spin 0.8s linear infinite" }}>
           <circle cx="12" cy="12" r="9" strokeDasharray="14 42" />
         </svg>
-      ) : voice.phase === "recording" ? (
+      ) : isVoiceRecording ? (
         <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><rect x="2" y="2" width="8" height="8" rx="1.5" /></svg>
       ) : (
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -845,13 +1011,56 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
           <line x1="8" y1="23" x2="16" y2="23" />
         </svg>
       )}
-      {voice.phase === "recording" && (
-        <span style={{ fontSize: 12, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{voice.elapsedSeconds}s</span>
+      {isVoiceRecording && (
+        <span style={{ fontSize: 12, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{activeVoiceElapsed}s</span>
       )}
       {voice.phase === "transcribing" && (
         <span style={{ fontSize: 12, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{formatRemainingSeconds(voice.remainingSeconds)}s</span>
       )}
     </button>
+  );
+
+  // #193: compact standard/realtime mode switch next to the mic. Standard is
+  // the default; realtime needs the local backend configured to be clickable.
+  const voiceModeSwitch = (
+    <div
+      role="group"
+      aria-label={t("chat.voiceModeTitle")}
+      title={t("chat.voiceModeTitle")}
+      style={{
+        flexShrink: 0, alignSelf: "flex-end",
+        display: "flex", alignItems: "stretch",
+        height: 32, borderRadius: 9,
+        border: "1px solid var(--border)",
+        background: "var(--bg-panel)",
+        overflow: "hidden",
+      }}
+    >
+      <button
+        type="button"
+        data-voice-mode="standard"
+        data-active={voiceMode === "standard"}
+        aria-pressed={voiceMode === "standard"}
+        disabled={isVoiceBusy || isVoiceRecording}
+        onClick={() => switchVoiceMode("standard")}
+        title={t("chat.voiceModeStandardTitle")}
+        style={voiceModeButtonStyle(voiceMode === "standard", isVoiceBusy || isVoiceRecording)}
+      >
+        {t("chat.voiceModeStandard")}
+      </button>
+      <button
+        type="button"
+        data-voice-mode="realtime"
+        data-active={useRealtimeVoice}
+        aria-pressed={useRealtimeVoice}
+        disabled={!realtimeVoiceAvailable || isVoiceBusy || isVoiceRecording}
+        onClick={() => switchVoiceMode("realtime")}
+        title={realtimeVoiceAvailable ? t("chat.voiceModeRealtimeTitle") : t("chat.voiceModeRealtimeDisabled")}
+        style={voiceModeButtonStyle(useRealtimeVoice, !realtimeVoiceAvailable || isVoiceBusy || isVoiceRecording)}
+      >
+        {t("chat.voiceModeRealtime")}
+      </button>
+    </div>
   );
 
   const showUploadError = useCallback((text: string) => {
@@ -1913,7 +2122,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             {uploadErrorBanner.text}
           </div>
         )}
-        {voice.errorKey && (
+        {voiceErrorKey && (
           <div
             role="alert"
             style={{
@@ -1928,7 +2137,25 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               <line x1="12" y1="8" x2="12" y2="12" />
               <line x1="12" y1="16" x2="12.01" y2="16" />
             </svg>
-            {t(voice.errorKey)}
+            {t(voiceErrorKey)}
+          </div>
+        )}
+        {realtimeVoiceWarningKey && (
+          <div
+            role="status"
+            style={{
+              marginBottom: 8, padding: "5px 10px", whiteSpace: "pre-line",
+              background: "rgba(234,179,8,0.08)", border: "1px solid rgba(234,179,8,0.25)",
+              borderRadius: 6, fontSize: 12, color: "rgba(180,130,0,0.9)",
+              display: "flex", alignItems: "center", gap: 6,
+            }}
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+              <path d="M10.3 2.9 1.8 17a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 2.9a2 2 0 0 0-3.4 0Z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            {t(realtimeVoiceWarningKey)}
           </div>
         )}
         {imageAttachError && (
@@ -2449,10 +2676,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
                   {t("chat.followUp")}
                 </button>
               )}
+              {voiceModeSwitch}
               {voiceMicButton}
             </div>
           ) : (
             <>
+            {voiceModeSwitch}
             {voiceMicButton}
             <button
               onClick={handleSend}

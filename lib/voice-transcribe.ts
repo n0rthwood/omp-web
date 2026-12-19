@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 
 /**
- * Shared pieces of POST /api/voice/transcribe (#174), split out of the route
- * module because Next.js route files may only export HTTP-method handlers and
+ * Shared pieces of the voice HTTP APIs (#174/#193), split out of the route
+ * modules because Next.js route files may only export HTTP-method handlers and
  * route config — the helpers live here so tests (and any future reuse) can
  * import them without tripping the route-type check.
  */
@@ -12,10 +12,7 @@ export const NO_STORE = { "Cache-Control": "no-store" };
 /** Hard cap on the uploaded recording (the multipart frame the client sends). */
 export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
 
-export const DEFAULT_TRANSCRIBE_URL = "http://172.30.3.109:4010/v1/audio/transcriptions";
-export const DEFAULT_VOICE_MODEL = "dictate-polish";
-
-/** Upstream LiteLLM can take a while on long recordings; bound the whole call. */
+/** Upstream (LiteLLM transcription / Voice Studio polish) whole-call bound. */
 export const UPSTREAM_TIMEOUT_MS = 90_000;
 
 /** Contract-shaped error response. */
@@ -29,15 +26,21 @@ export function uploadSizeGuard(size: number): NextResponse | null {
   return voiceError(413, `Audio upload exceeds the ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB limit.`);
 }
 
-/** Maps an upstream fetch failure (timeout, network, DNS) onto the 502 shape. */
-export function upstreamErrorBody(error: unknown): { error: { message: string } } {
+/**
+ * Maps an upstream fetch failure (timeout, network, DNS) onto the 502 shape.
+ * `label` names the upstream in the returned message (default: transcription).
+ */
+export function upstreamErrorBody(
+  error: unknown,
+  label = "Transcription upstream",
+): { error: { message: string } } {
   if (error instanceof Error) {
     if (error.name === "TimeoutError" || error.name === "AbortError") {
-      return { error: { message: "Transcription upstream timed out." } };
+      return { error: { message: `${label} timed out.` } };
     }
-    return { error: { message: `Transcription upstream request failed: ${error.message}` } };
+    return { error: { message: `${label} request failed: ${error.message}` } };
   }
-  return { error: { message: "Transcription upstream request failed." } };
+  return { error: { message: `${label} request failed.` } };
 }
 
 /**
@@ -51,3 +54,4 @@ export function extractTranscriptText(payload: unknown): string {
   }
   return "";
 }
+

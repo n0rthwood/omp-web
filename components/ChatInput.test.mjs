@@ -596,3 +596,47 @@ test("the microphone control renders in the idle, streaming, and busy-welcome co
     uninstallLocalStorage();
   }
 });
+
+// #193: the compact standard/realtime mode switch sits next to the mic in
+// both composer branches, standard is the default, and realtime stays
+// disabled until the local status endpoint reports a configured backend
+// (SSR never runs that fetch, so the safe default applies).
+test("the voice mode switch renders next to the microphone in both composer branches (#193)", () => {
+  const render = (props) => renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ChatInput, { onSend() {}, onAbort() {}, ...props }),
+    ),
+  );
+  const modeButton = (html, mode) => html.match(new RegExp(`<button[^>]*data-voice-mode="${mode}"[^>]*>`))?.[0] ?? "";
+
+  installLocalStorage();
+  try {
+    const idle = render({ isStreaming: false, draftKey: "voice-mode:idle" });
+    assert.ok(idle.includes('aria-label="Voice input mode"'), "mode switch group is present");
+    assert.ok(modeButton(idle, "standard").includes('data-active="true"'), "standard is the default mode");
+    assert.ok(modeButton(idle, "standard").includes('title="Standard mode: record, then transcribe after you stop"'));
+    const realtimeIdle = modeButton(idle, "realtime");
+    assert.ok(realtimeIdle.includes('data-active="false"'), "realtime inactive by default");
+    assert.ok(realtimeIdle.includes("disabled"), "realtime disabled while unconfigured");
+    assert.ok(realtimeIdle.includes('title="Realtime voice is not configured on this server — set it up in Settings → Voice"'));
+
+    const streaming = render({ isStreaming: true, onSteer() {}, onFollowUp() {}, draftKey: "voice-mode:streaming" });
+    assert.ok(modeButton(streaming, "standard"), "mode switch reaches the streaming branch");
+    assert.ok(modeButton(streaming, "realtime"), "mode switch reaches the streaming branch");
+    // Exactly one switch per composer — the shared JSX is rendered, not duplicated.
+    assert.equal(streaming.split('data-voice-mode="standard"').length - 1, 1);
+    assert.equal(streaming.split('data-voice-mode="realtime"').length - 1, 1);
+  } finally {
+    uninstallLocalStorage();
+  }
+});
+
+// #193: the composer may only ever talk to its own origin — no remote voice
+// hosts, no env-var feature config.
+test("voice input in the composer stays same-origin and env-free (#193)", () => {
+  assert.doesNotMatch(chatInputSource, /joysort\.cn/);
+  assert.doesNotMatch(chatInputSource, /OMP_WEB_VOICE/);
+  assert.match(chatInputSource, /fetch\("\/api\/voice\/status"/);
+});

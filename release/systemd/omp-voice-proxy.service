@@ -1,0 +1,17 @@
+[Unit]
+Description=omp-web realtime voice proxy daemon (auth-gated WebSocket relay to Voice Studio)
+Documentation=https://github.com/n0rthwood/omp-web
+
+[Service]
+Type=simple
+WorkingDirectory=__HOME__/omp/ompweb
+Environment=PATH=__HOME__/.bun/bin:__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SHELL=/bin/bash
+
+ExecStart=__HOME__/.bun/bin/bun __HOME__/omp/ompweb/ops/voice-proxy/main.ts
+
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

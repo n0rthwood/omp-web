@@ -36,6 +36,10 @@ export const ADMIN_ONLY_API_PREFIXES = [
   "/api/skills/install",
   "/api/skills/update",
   "/api/web-users",
+  // Voice runtime config reads/writes the backend service keys
+  // (lib/voice-config-store.ts, #193). The other voice routes (status,
+  // polish, transcribe) stay open to every authenticated user.
+  "/api/voice/config",
 ];
 
 function matchesAdminOnlyPrefix(pathname: string): boolean {
