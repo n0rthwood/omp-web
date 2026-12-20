@@ -2,6 +2,16 @@
 export BUN := $(HOME)/.bun/bin/bun
 export OMP := $(HOME)/.local/bin/omp
 
+# Hermetic bun install cache (issue #197): a shared ~/.bun/install/cache that
+# was partially/interrupted-written can hold a poisoned package entry whose
+# SDK patch re-applies to already-patched files, failing EVERY later
+# `bun install --frozen-lockfile` forever. Point both `bun install` calls in
+# override_dh_auto_build at one private per-build cache under debian/ so the
+# build never reads or writes the runner's shared cache. The export does NOT
+# reach the `env -i` build block below (env -i clears everything and
+# re-supplies only the listed vars, and `next build` installs no deps).
+export BUN_INSTALL_CACHE_DIR := $(CURDIR)/debian/.bun-cache
+
 # next build ("collecting page data") reads the runner's real $HOME, including
 # ~/.omp/agent (fleet machine registry + provider config), and then makes live
 # network calls that intermittently hang the build. Isolate the build into an
@@ -18,6 +28,13 @@ override_dh_auto_build:
 	# directories the SDK patch adds files into must exist here or
 	# `bun install` dies with EACCES (mkdir) before the build starts.
 	mkdir -p dist/types/session src/session
+	# INVARIANT: a build must never reuse a .bun-cache left by a previous
+	# (possibly interrupted) build. Removing the private cache BEFORE the
+	# first install guarantees a fresh extraction every build. The
+	# end-of-recipe rm below is tidiness only — it never runs if the first
+	# install dies, but the next build's rm-before-install already covers
+	# that; override_dh_auto_clean removes it on the clean path too.
+	rm -rf $(BUN_INSTALL_CACHE_DIR)
 	$(BUN) install --frozen-lockfile
 	$(BUN) debian/set-package-version.mjs "$$(dpkg-parsechangelog -S Version)"
 	mkdir -p $(BUILD_HOME)
@@ -52,6 +69,9 @@ override_dh_auto_build:
 	# Drop the empty directories the patch pre-creation above needed; they
 	# are not part of the app.
 	rmdir dist/types/session dist/types dist src/session src 2>/dev/null || true
+	# bun hardlinks installed files into node_modules, so dropping the cache
+	# after a successful install does not affect packaging (tidiness only).
+	rm -rf $(BUN_INSTALL_CACHE_DIR)
 
 override_dh_auto_install:
 	mkdir -p debian/omp-web/opt/omp-web/current
@@ -100,6 +120,7 @@ override_dh_auto_test:
 
 override_dh_auto_clean:
 	rm -rf .next
+	rm -rf $(CURDIR)/debian/.bun-cache
 
 override_dh_strip:
 	true
