@@ -239,7 +239,13 @@ export async function getAvailableSlashCommands(session: AgentSession): Promise<
     });
   }
 
-  const discovered = await buildAvailableSlashCommands(session);
+  // The SDK asks the session whether Spotlight may serve it; the web host has
+  // no Spotlight access, so answer false and let /compact advertise only its
+  // non-spotlight modes. Build a null-prototype view so a missing method on
+  // the SDK session (or a test stub) cannot throw.
+  const discoverySession = Object.create(session) as AgentSession & { isSpotlightCompactionAvailable(): boolean };
+  discoverySession.isSpotlightCompactionAvailable = () => false;
+  const discovered = await buildAvailableSlashCommands(discoverySession);
   for (const command of discovered) {
     // Builtins were taken from the complete registry above, including
     // commands without an ACP/text-mode handler such as /plan and /handoff.

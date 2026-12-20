@@ -368,6 +368,7 @@ export const zhCNLocale: LocalePlugin = {
     "toolName.reflect": "记忆反思",
     "toolName.learn": "记忆",
     "toolName.manage_skill": "技能管理",
+    "toolName.video_read": "视频读取",
     "toolName.yield": "交还控制",
     "toolName.goal": "目标",
     "toolName.think": "思考",

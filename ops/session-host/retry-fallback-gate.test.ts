@@ -151,7 +151,7 @@ async function createHarness(
 		configWarnings: [],
 		model: () => current,
 		contextFitsModel: () => true,
-		textOutputCommitted: () => false,
+		textOutput: () => "committed",
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => "auto",
 		setThinkingLevel: () => {},
@@ -176,12 +176,13 @@ async function createHarness(
 			current = model;
 		},
 		resolveActiveEditMode: () => "replace",
-		syncAfterModelChange: async () => {},
+		reconcileHead: async () => {},
+		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }),
 		shakeForRequestBodyReadTimeout: async () => false,
-		withBashBranchTransition: <T>(operation: () => T) => operation(),
+		withBranchTransition: <T>(operation: () => T) => operation(),
 	} satisfies TurnRecoveryHost;
 
 	if (options.credentialFor) {

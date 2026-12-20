@@ -368,6 +368,7 @@ export const enLocale: LocalePlugin = {
     "toolName.reflect": "reflect",
     "toolName.learn": "learn",
     "toolName.manage_skill": "manage_skill",
+    "toolName.video_read": "video_read",
     "toolName.yield": "yield",
     "toolName.goal": "goal",
     "toolName.think": "think",

@@ -51,6 +51,7 @@ export const LOCALIZED_TOOL_NAMES = [
   "reflect",
   "learn",
   "manage_skill",
+  "video_read",
   "yield",
   "goal",
   "think",
