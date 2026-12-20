@@ -176,14 +176,22 @@ case "$1" in
         # paths the SDK patch adds.
         mkdir -p "$env_dir/dist/types/session" "$env_dir/src/session"
         chown -R "$TARGET_USER:$TARGET_USER" "$env_dir/dist" "$env_dir/src"
-        if ! run_as_target "cd '$env_dir' && '$TARGET_HOME/.bun/bin/bun' install --frozen-lockfile --production"; then
+        # Install into a PRIVATE per-install bun cache instead of the target
+        # user's default ~/.bun/install/cache: a partially/interrupted-written
+        # shared cache can poison a patched package entry and fail `bun
+        # install` forever (same failure class as omp-web#197, which broke CI
+        # this way). The private dir is removed after use, on both the success
+        # and failure paths.
+        local cache_dir="$env_dir/.bun-cache"
+        if ! run_as_target "cd '$env_dir' && BUN_INSTALL_CACHE_DIR='$cache_dir' '$TARGET_HOME/.bun/bin/bun' install --frozen-lockfile --production"; then
           # A half-written node_modules is worse than none: the next run would
           # see the directory, skip the install, and symlink an incomplete tree
           # into the app. Remove it so the retry materializes from scratch.
           echo "omp-web: dependency install failed; removing the partial env dir" >&2
-          rm -rf "$env_dir/node_modules"
+          rm -rf "$env_dir/node_modules" "$cache_dir"
           return 1
         fi
+        rm -rf "$cache_dir"
       else
         echo "omp-web: reusing existing dependencies for lock+patches $env_hash at $env_dir" >&2
       fi
