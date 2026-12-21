@@ -993,7 +993,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       title={voiceTitle}
       aria-label={voiceTitle}
       style={{
-        flexShrink: 0, alignSelf: "flex-end",
+        flexShrink: 0,
         display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
         height: 32, minWidth: 32,
         padding: isVoiceRecording || isVoiceBusy ? "0 8px" : 0,
@@ -1037,7 +1037,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
       aria-label={t("chat.voiceModeTitle")}
       title={t("chat.voiceModeTitle")}
       style={{
-        flexShrink: 0, alignSelf: "flex-end",
+        flexShrink: 0,
         display: "flex", alignItems: "stretch",
         height: 32, borderRadius: 9,
         border: "1px solid var(--border)",
@@ -2575,13 +2575,13 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               minWidth: 0,
               display: "flex",
               gap: 8,
-              alignItems: "center",
+              flexDirection: "column",
               background: "var(--bg)",
               border: `1px solid ${bashMode ? "var(--tool-bg)" : isStreaming && (onSteer || onFollowUp)
                 ? "rgba(234,179,8,0.4)"
                 : "color-mix(in srgb, var(--border) 70%, transparent)"}`,
               borderRadius: 14,
-              padding: "10px 10px 10px 14px",
+              padding: "10px 14px 10px 14px",
               boxShadow: "0 1px 2px rgba(15,23,42,0.04), 0 8px 24px -12px rgba(15,23,42,0.10)",
               transition: "border-color 0.15s, background 0.15s, box-shadow 0.15s",
             } as React.CSSProperties}
@@ -2619,7 +2619,6 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             }
             rows={1}
             style={{
-              flex: 1,
               minWidth: 0,
               width: "100%",
               background: "none",
@@ -2636,8 +2635,10 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             }}
           />
 
+          {/* #199: controls row — the textarea owns row 1, every composer control lives here. */}
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 6, width: "100%", minWidth: 0 }}>
           {isStreaming ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, alignSelf: "flex-end" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, minWidth: 0 }}>
               {onSteer && (
                 <button
                   onClick={() => sendQueued("steer")}
@@ -2697,7 +2698,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               disabled={(!value.trim() && !attachedImages.length) || isUploadingFiles}
               style={{
                 flexShrink: 0,
-                alignSelf: "flex-end",
+                marginLeft: "auto",
                 display: "flex", alignItems: "center", gap: 6,
                 padding: "7px 14px",
                 background: (value.trim() || attachedImages.length) ? "var(--accent)" : "var(--bg-panel)",
@@ -2720,6 +2721,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             </button>
             </>
           )}
+          </div>
           </div>
         </div>
 
