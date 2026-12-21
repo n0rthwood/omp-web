@@ -858,6 +858,53 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (historyBrowsing && stickState.isAtBottom) stopScroll();
   }, [historyBrowsing, stickState.isAtBottom, stopScroll]);
 
+  // #201: app-side scroll-to-bottom resume. The library's own re-lock
+  // (<=70 px) runs behind a resizeDifference guard that streaming growth
+  // keeps tripping, so scrolling back to the bottom while tokens stream
+  // looks broken. This listener bypasses that guard: a downward scroll
+  // that enters the bottom zone resumes follow through resumeAutoFollow
+  // (the library stays the only scroll animator). The direction gate
+  // (scrollTop must increase) prevents false triggers from pausing while
+  // parked at the bottom or from streaming growth moving the bottom away
+  // under a stationary viewport; upward wheel escape is the hysteresis.
+  // Historic browsing never resumes live follow.
+  const lastFollowScrollTopRef = useRef<number | null>(null);
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      // The container mounts only after the initial load (ChatWindow returns
+      // early while loading), so the first effect pass may see no node.
+      // The effect re-runs when `loading` clears (dep below); if it still
+      // somehow has no node, a later render will re-run it again.
+      return;
+    }
+    return attach(container);
+    function attach(el: HTMLElement) {
+      let raf = 0;
+      const onScroll = () => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          const cur = scrollContainerRef.current;
+          if (!cur) return;
+          const top = cur.scrollTop;
+          const prev = lastFollowScrollTopRef.current;
+          lastFollowScrollTopRef.current = top;
+          if (prev === null || top <= prev) return;
+          if (autoFollowRef.current || historyBrowsingRef.current) return;
+          if (cur.scrollHeight - top - cur.clientHeight <= 80) {
+            resumeAutoFollow();
+          }
+        });
+      };
+      el.addEventListener("scroll", onScroll, { passive: true });
+      return () => {
+        cancelAnimationFrame(raf);
+        el.removeEventListener("scroll", onScroll);
+      };
+    }
+  }, [scrollContainerRef, resumeAutoFollow, loading]);
+
   const setToolPresetState = opts.setToolPreset ?? setToolPreset;
 
   const currentModel = currentModelOverride ?? data?.context.model ?? pendingModel ?? null;
@@ -3116,11 +3163,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     syncWaitTiming(null, null);
     setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : waitingModelPhase());
     dispatch({ type: "start" });
-    // Sending leaves any historic browsing view (the user engages the live tail
-    // again). Follow is NOT force-resumed: if the user had scrolled up to read,
-    // that intent is preserved — the library re-locks only when they return to
-    // the bottom or toggle follow on.
+    // Sending leaves any historic browsing view and resumes follow (#201):
+    // the user is engaging the live tail again, so new output should stay
+    // in view even if they had scrolled up to read.
     clearHistoricView();
+    resumeAutoFollow();
 
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     const titleLocale = readUiLocale();
@@ -3214,7 +3261,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       syncWaitTiming(null, null);
       dispatch({ type: "end" });
     }
-  }, [isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, restoreFailedSubmission, cancelEventStreamGrace, closeEvents, submissions, clearHistoricView]);
+  }, [isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, restoreFailedSubmission, cancelEventStreamGrace, closeEvents, submissions, clearHistoricView, resumeAutoFollow]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (agentRunningRef.current || bashRunningRef.current) return;
@@ -3661,7 +3708,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return;
     }
     confirmQueuedDraft(sid, draftKey, message);
-  }, [restoreFailedSubmission]);
+    resumeAutoFollow();
+  }, [restoreFailedSubmission, resumeAutoFollow]);
 
   const handlePromptWithStreamingBehavior = useCallback(async (
     message: string,
@@ -3691,11 +3739,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         streamingBehavior: behavior,
         ...(piImages?.length ? { images: piImages } : {}),
       });
+      resumeAutoFollow();
     } catch (e) {
       submissions.untrack(submission);
       restoreFailedSubmission("Failed to queue prompt:", e, message, images, draftKey);
     }
-  }, [restoreFailedSubmission, submissions]);
+  }, [restoreFailedSubmission, submissions, resumeAutoFollow]);
 
   const handleFollowUp = useCallback(async (message: string, images?: AttachedImage[], draftKey?: string) => {
     const sid = sessionIdRef.current;
@@ -3715,7 +3764,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return;
     }
     confirmQueuedDraft(sid, draftKey, message);
-  }, [restoreFailedSubmission]);
+    resumeAutoFollow();
+  }, [restoreFailedSubmission, resumeAutoFollow]);
 
   const handleAbortCompaction = useCallback(async () => {
     const sid = sessionIdRef.current;
