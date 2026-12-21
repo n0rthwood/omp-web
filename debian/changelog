@@ -1,3 +1,12 @@
+omp-web (0.5.87) jammy; urgency=medium
+
+  * Auto-resume follow (#201): scrolling back to the bottom (80px zone)
+    resumes auto-follow via an app-side scroll listener that bypasses the
+    stick-to-bottom re-lock guard streaming growth trips; sending a direct
+    message, steer, or follow-up also resumes follow at the commit point.
+
+ -- JoySort Release Bot <release@joysort.cc>  Mon, 21 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.86) jammy; urgency=medium
 
   * Upgrade bundled @oh-my-pi SDK 19.4.11 -> 19.8.6 (#195): the Antigravity
