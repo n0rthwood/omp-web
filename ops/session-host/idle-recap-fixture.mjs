@@ -26,7 +26,7 @@ export async function until(pred, what, timeoutMs = 8000) {
  * promise); `calls` records every runEphemeralTurn invocation, `recorded`
  * every SessionManager.recordRecap (history.db) write.
  */
-export async function makeRecapHost(t, { reply, locale, messages }) {
+export async function makeRecapHost(t, { reply, locale, messages, branchEntries }) {
   const runDir = mkdtempSync(join(tmpdir(), "omp-recap-"));
   process.env.OMP_WEB_HOST_RUN_DIR = runDir;
   process.env.PI_NO_TITLE = "1";
@@ -49,6 +49,10 @@ export async function makeRecapHost(t, { reply, locale, messages }) {
     getSessionFile: () => "",
     buildSessionContext: () => ({ messages: [] }),
     recordRecap: (text) => { recorded.push(text); },
+    // When supplied, branch entries are authoritative for the recap turn
+    // (#203); absent, the fake has no branch accessors and countRecapTurn
+    // falls back to session.messages.
+    ...(branchEntries !== undefined ? { getBranchView: () => branchEntries } : {}),
   };
   const session = {
     agent: { state: { messages: [] } },

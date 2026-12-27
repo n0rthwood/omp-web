@@ -30,7 +30,7 @@ import { ExtensionStatusBar } from "./ExtensionStatusBar";
 import { ProviderStatusStrip } from "./ProviderStatusStrip";
 import { OmpWordmark } from "./OmpWordmark";
 import { useI18n } from "@/hooks/useI18n";
-import { useAgentSession, recapReportMappingPath, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
+import { useAgentSession, recapReportMappingPath, partitionRecapNotices, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
 import { getCurrentMachineId } from "@/lib/api-path";
 import { aggregatePublicHref, publicPath as staticPublicPath } from "./static-content-helpers";
 import type { StaticMapping } from "@/lib/static-mappings";
@@ -220,6 +220,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   const [readingEntryId, setReadingEntryId] = useState<string | null>(null);
   const [highlightedEntryId, setHighlightedEntryId] = useState<string | null>(null);
   const [followJustPaused, setFollowJustPaused] = useState(false);
+  // #203: collapsed recaps show only the newest 3; ChatWindow is keyed per
+  // session, and the reset below covers any in-place session change.
+  const [recapExpanded, setRecapExpanded] = useState(false);
   const prevAutoFollowRef = useRef(autoFollow);
   const jumpSeqRef = useRef(0);
   const seekFrameRef = useRef<number | null>(null);
@@ -245,6 +248,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   // not suppress seeks in the new session).
   useEffect(() => {
     lastJumpRequestRef.current = null;
+    setRecapExpanded(false);
   }, [session?.id]);
   const handleOutlineTrigger = useCallback(() => {
     if (outlineRailSpace) setRailCollapsed((v) => !v);
@@ -695,6 +699,8 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     );
   }
 
+  const { visible: visibleRecapNotices, overflowCount } = partitionRecapNotices(recapNotices, recapExpanded);
+
   return (
     <div
       className="relative flex h-full min-w-0 flex-col overflow-hidden"
@@ -1136,7 +1142,23 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                 stacked in arrival order. No sound, no scroll side-effects.
                 Height-bounded and scrollable: a long reply must not push the
                 transcript away (history.db keeps the full text regardless). */}
-            {recapNotices.map((notice) => (
+            {overflowCount > 0 && (
+              <div style={{ padding: "4px 0" }}>
+                <button
+                  type="button"
+                  data-testid="recap-collapse-toggle"
+                  aria-expanded={recapExpanded}
+                  onClick={() => setRecapExpanded((expanded) => !expanded)}
+                  className="rounded-full border border-border bg-bg-panel px-4 py-1.5 text-xs text-text-muted transition-colors hover:text-text"
+                >
+                  {recapExpanded ? "▾" : "▸"}{" "}
+                  {recapExpanded
+                    ? t("chat.recapHideEarlier")
+                    : t("chat.recapShowEarlier", { count: overflowCount, countSuffix: overflowCount === 1 ? "" : "s" })}
+                </button>
+              </div>
+            )}
+            {visibleRecapNotices.map((notice) => (
               <div
                 key={notice.id}
                 data-testid="recap-notice"
@@ -1152,7 +1174,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                   overflowY: "auto",
                 }}
               >
-                {t("chat.recapLabel")}
+                {notice.turn !== undefined ? t("chat.recapLabelWithTurn", { turn: notice.turn }) : t("chat.recapLabel")}
                 {notice.text}
                 {notice.reports && notice.reports.length > 0 && (
                   <div data-testid="recap-reports" style={{ marginTop: 6, fontStyle: "normal" }}>

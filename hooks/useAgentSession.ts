@@ -206,6 +206,19 @@ export interface RecapNotice {
   /** Static-content reports published in this session (#189), oldest first.
    *  Absent when the delivering host carried none (older host or no reports). */
   reports?: HostRecapReport[];
+  /** 1-based ordinal of the user turn the recap summarizes (#203).
+   *  Absent from older hosts / when the host could not determine it. */
+  turn?: number;
+}
+
+/**
+ * Defensive cleanup of a recap frame's `turn` payload (#203). Only a finite
+ * positive safe integer is a usable ordinal; anything else (0, negatives,
+ * fractions, NaN/Infinity, strings, missing) degrades to `undefined` so the
+ * notice renders with the plain recap label.
+ */
+export function sanitizeRecapTurn(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 /**
@@ -254,9 +267,34 @@ export function recapReportMappingPath(publicPath: string): { mappingId: string;
  * buffered recap to every subscribed stream, so a tab that already rendered
  * it live must not stack a duplicate (each tab shows a recap exactly once).
  */
-export function appendRecapNotice(notices: RecapNotice[], text: string, id: string, reports?: HostRecapReport[]): RecapNotice[] {
+export function appendRecapNotice(notices: RecapNotice[], text: string, id: string, reports?: HostRecapReport[], turn?: number): RecapNotice[] {
   if (notices.some((notice) => notice.text === text)) return notices;
-  return [...notices, { id, text, ...(reports && reports.length > 0 ? { reports } : {}) }];
+  const sanitizedTurn = sanitizeRecapTurn(turn);
+  return [
+    ...notices,
+    {
+      id,
+      text,
+      ...(reports && reports.length > 0 ? { reports } : {}),
+      ...(sanitizedTurn !== undefined ? { turn: sanitizedTurn } : {}),
+    },
+  ];
+}
+
+/**
+ * Split recap notices into the visible window and the hidden overflow (#203).
+ * Collapsed, only the newest `limit` notices show — older recaps are the
+ * collapsed portion. Expanded (or at/below the limit) shows every notice in
+ * arrival order. Never mutates the input array.
+ */
+export function partitionRecapNotices(
+  notices: RecapNotice[],
+  expanded: boolean,
+  limit = 3,
+): { visible: RecapNotice[]; overflowCount: number } {
+  const overflowCount = Math.max(0, notices.length - limit);
+  if (expanded || overflowCount === 0) return { visible: notices, overflowCount };
+  return { visible: notices.slice(notices.length - limit), overflowCount };
 }
 
 export type AgentPhase =
@@ -2790,7 +2828,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const eventSessionId = event.sessionId as string | undefined;
         if (!text || eventSessionId !== sessionIdRef.current) break;
         const reports = sanitizeRecapReports(event.reports);
-        setRecapNotices((prev) => appendRecapNotice(prev, text, createClientId(), reports));
+        const turn = sanitizeRecapTurn(event.turn);
+        setRecapNotices((prev) => appendRecapNotice(prev, text, createClientId(), reports, turn));
         break;
       }
       case "extension_ui_cancelled":

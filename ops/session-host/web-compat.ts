@@ -1740,11 +1740,13 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     const text = recap.bufferedRecap();
     if (text === undefined) return false;
     const reports = recap.bufferedReports();
+    const turn = recap.bufferedTurn();
     const frame: HostRecapFrame = {
       type: "recap",
       text,
       sessionId: session.sessionId,
       ...(reports && reports.length > 0 ? { reports } : {}),
+      ...(turn !== undefined ? { turn } : {}),
     };
     transport.emitHostFrame(frame);
     return true;

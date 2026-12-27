@@ -654,7 +654,13 @@ release/systemd/
   (no new turn, no journal write); `agent_start` clears that buffer. (4) The
   page closes its SSE `EVENT_STREAM_IDLE_GRACE_MS` (30 s) after a turn it ran
   settles, so on such a page the live frame at +`idleSeconds` has no listener
-  and the recap shows only after the next mount.
+  and the recap shows only after the next mount. (5) `HostRecapFrame.turn`
+  (#203) is the 1-based ordinal of the user turn the recap summarizes, counted
+  host-side from `role:"user"` messages on the active branch
+  (`countRecapTurn`, falling back to `session.messages`), buffered with the
+  recap for redelivery and omitted when unknown; the client labels it
+  `chat.recapLabelWithTurn` and, past 3 notices, keeps only the newest 3 visible
+  behind a `chat.recapShowEarlier` toggle (`partitionRecapNotices`).
 - **Socket key ≠ session id.** `/api/agent/new` spawns under a temp key
   `__new__<uuid>`; socket/unit/marker are keyed by it while the registry and
   all routes use the real session id. Discovery resolves real id → socket

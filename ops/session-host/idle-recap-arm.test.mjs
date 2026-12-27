@@ -22,7 +22,7 @@ test("A1: a real-sized agent_end — invisible to the frame tap — arms the rec
   host.transport.stdoutAdapter.write(line);
 
   await until(() => client.recaps().length === 1, "live recap frame");
-  assert.deepEqual(client.recaps()[0], { type: "recap", text: TEXT, sessionId: "recap-session" });
+  assert.deepEqual(client.recaps()[0], { type: "recap", text: TEXT, sessionId: "recap-session", turn: 1 });
   assert.equal(host.calls.length, 1, "exactly one ephemeral turn");
   assert.equal(host.calls[0].tools, false, "the recap is a tool-free side turn");
   assert.deepEqual(host.recorded, [TEXT], "journaled once, to history.db only");

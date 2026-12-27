@@ -158,6 +158,54 @@ function reportsPromptText(reports: readonly HostRecapReport[]): string {
   return reports.map((report) => `${report.label}: ${report.publicPath}`).join("\n");
 }
 
+/**
+ * 1-based ordinal of the user turn a recap summarizes (#203): the count of
+ * `message.role === "user"` entries on the session's active branch at recap
+ * time (same definition as the session-list `userMessages` count). Prefers
+ * `sessionManager.getBranchView()` then `getBranch()`; when neither accessor
+ * exists (or throws), falls back to counting `session.messages`. Returns
+ * undefined when the count is 0 or cannot be computed, so callers omit the
+ * `turn` key entirely.
+ */
+export function countRecapTurn(
+  session: Pick<AgentSession, "messages">,
+  sessionManager: Pick<SessionManager, "getBranchView" | "getBranch">,
+): number | undefined {
+  const accessors: Array<(() => readonly unknown[] | undefined) | undefined> = [
+    typeof sessionManager.getBranchView === "function" ? () => sessionManager.getBranchView() : undefined,
+    typeof sessionManager.getBranch === "function" ? () => sessionManager.getBranch() : undefined,
+  ];
+  for (const accessor of accessors) {
+    if (!accessor) continue;
+    let branch: readonly unknown[] | undefined;
+    try {
+      branch = accessor();
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(branch)) continue;
+    let count = 0;
+    for (const entry of branch) {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+      if (!("type" in entry) || entry.type !== "message") continue;
+      if (!("message" in entry)) continue;
+      const message = entry.message;
+      if (message !== null && typeof message === "object" && "role" in message && message.role === "user") {
+        count += 1;
+      }
+    }
+    return count > 0 ? count : undefined;
+  }
+  if (!Array.isArray(session?.messages)) return undefined;
+  let count = 0;
+  for (const message of session.messages) {
+    if (message !== null && typeof message === "object" && "role" in message && message.role === "user") {
+      count += 1;
+    }
+  }
+  return count > 0 ? count : undefined;
+}
+
 /** Output language named in the recap prompt for a UI locale (#189).
  *  Missing/unknown locales default to English, matching the UI default. */
 export function recapOutputLanguage(locale?: Locale): string {
@@ -202,6 +250,8 @@ export interface IdleRecap {
   bufferedRecap(): string | undefined;
   /** Reports paired with the latest buffered recap, when any. */
   bufferedReports(): HostRecapReport[] | undefined;
+  /** Turn ordinal paired with the latest buffered recap, when determined (#203). */
+  bufferedTurn(): number | undefined;
   /** Drop the buffered text and its report metadata: new work superseded it,
    *  so a host that stays alive must not replay an hours-old recap on a later mount. */
   clearBuffered(): void;
@@ -215,6 +265,7 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
   let abort: AbortController | undefined;
   let buffered: string | undefined;
   let bufferedReports: HostRecapReport[] | undefined;
+  let bufferedTurn: number | undefined;
   let disposed = false;
 
   /**
@@ -251,6 +302,7 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
     if (!session.model) return;
     if (session.messages.length === 0) return;
     const reports = collectRecapReports(session);
+    const turn = countRecapTurn(session, sessionManager);
     const promptText = buildRecapPrompt(recapGoalText(), options.locale, reports);
     const controller = new AbortController();
     abort = controller;
@@ -265,11 +317,13 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
         sessionManager.recordRecap(replyText);
         buffered = replyText;
         bufferedReports = reports.length > 0 ? reports : undefined;
+        bufferedTurn = turn;
         const frame: HostRecapFrame = {
           type: "recap",
           text: replyText,
           sessionId: session.sessionId,
           ...(reports.length > 0 ? { reports } : {}),
+          ...(turn !== undefined ? { turn } : {}),
         };
         transport.emitHostFrame(frame);
       } catch (error) {
@@ -327,9 +381,11 @@ export function createIdleRecap(options: IdleRecapOptions): IdleRecap {
     pending: () => timer !== undefined || abort !== undefined,
     bufferedRecap: () => buffered,
     bufferedReports: () => bufferedReports?.map((report) => ({ ...report })),
+    bufferedTurn: () => bufferedTurn,
     clearBuffered: () => {
       buffered = undefined;
       bufferedReports = undefined;
+      bufferedTurn = undefined;
     },
     dispose,
   };

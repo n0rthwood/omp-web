@@ -128,6 +128,13 @@ export interface HostRecapFrame {
 	 * produced none.
 	 */
 	reports?: HostRecapReport[];
+	/**
+	 * 1-based ordinal of the user turn this recap summarizes (#203), counted
+	 * from user messages on the session's active branch. Omitted when the
+	 * host cannot determine it (older hosts, or no user messages yet), so
+	 * older hosts and clients stay compatible.
+	 */
+	turn?: number;
 }
 
 /**

@@ -12,8 +12,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { appendRecapNotice, sanitizeRecapReports, recapReportMappingPath } from "./useAgentSession.ts";
+import { appendRecapNotice, sanitizeRecapReports, sanitizeRecapTurn, partitionRecapNotices, recapReportMappingPath } from "./useAgentSession.ts";
 import { aggregatePublicHref } from "../components/static-content-helpers.ts";
+import { interpolateMessage } from "../lib/i18n/format.ts";
 import { enLocale } from "../lib/i18n/messages/en.ts";
 import { zhCNLocale } from "../lib/i18n/messages/zh-CN.ts";
 
@@ -42,8 +43,9 @@ test('case "recap" keeps the session-id guard and appends through the dedupe hel
   assert.ok(start >= 0, "recap case present");
   const body = source.slice(start, source.indexOf('case "extension_ui_cancelled":', start));
   assert.match(body, /eventSessionId !== sessionIdRef\.current\) break/);
-  assert.match(body, /setRecapNotices\(\(prev\) => appendRecapNotice\(prev, text, createClientId\(\), reports\)\)/);
+  assert.match(body, /setRecapNotices\(\(prev\) => appendRecapNotice\(prev, text, createClientId\(\), reports, turn\)\)/);
   assert.match(body, /const reports = sanitizeRecapReports\(event\.reports\)/);
+  assert.match(body, /const turn = sanitizeRecapTurn\(event\.turn\)/);
   assert.ok(!/\[\.\.\.prev, \{ id:/.test(body), "no second, un-deduped rendering path");
 });
 
@@ -81,7 +83,7 @@ test("recap redelivery waits for a successful durable resync, never for a new se
 test("the recap notice label and tooltip are localized, not hardcoded English (#189)", async () => {
   const chatWindow = await readFile(new URL("../components/ChatWindow.tsx", import.meta.url), "utf8");
   assert.match(chatWindow, /title=\{t\("chat\.recapTooltip"\)\}/);
-  assert.match(chatWindow, /\{t\("chat\.recapLabel"\)\}/);
+  assert.match(chatWindow, /notice\.turn !== undefined \? t\("chat\.recapLabelWithTurn", \{ turn: notice\.turn \}\) : t\("chat\.recapLabel"\)/);
   assert.doesNotMatch(chatWindow, /Recap while you were away/, "no hardcoded English tooltip");
   assert.doesNotMatch(chatWindow, /※ recap:/, "no hardcoded English label");
 
@@ -90,6 +92,84 @@ test("the recap notice label and tooltip are localized, not hardcoded English (#
   assert.match(zhCNLocale.messages["chat.recapTooltip"], /回顾/);
   assert.match(zhCNLocale.messages["chat.recapLabel"], /回顾/);
   assert.doesNotMatch(zhCNLocale.messages["chat.recapLabel"], /recap/);
+});
+
+test("sanitizeRecapTurn accepts positive safe integers only (#203)", () => {
+  assert.equal(sanitizeRecapTurn(1), 1);
+  assert.equal(sanitizeRecapTurn(3), 3);
+  for (const invalid of [0, -1, 1.5, NaN, Infinity, -Infinity, "3", undefined, null, Number.MAX_SAFE_INTEGER + 1, {}, []]) {
+    assert.equal(sanitizeRecapTurn(invalid), undefined, `rejects ${String(invalid)}`);
+  }
+});
+
+test("appendRecapNotice attaches a valid turn and omits the key when absent or invalid (#203)", () => {
+  const withTurn = appendRecapNotice([], "Turn three recap.", "n1", undefined, 3);
+  assert.deepEqual(withTurn, [{ id: "n1", text: "Turn three recap.", turn: 3 }]);
+  // Existing call shape keeps producing exactly { id, text }.
+  const plain = appendRecapNotice([], "Plain recap.", "n2");
+  assert.deepEqual(plain, [{ id: "n2", text: "Plain recap." }]);
+  assert.equal("turn" in plain[0], false);
+  for (const invalid of [0, -1, 1.5, NaN, Infinity, "3", undefined, null]) {
+    const notice = appendRecapNotice([], `Invalid turn ${String(invalid)}.`, "n3", undefined, invalid)[0];
+    assert.equal("turn" in notice, false, `omits turn for ${String(invalid)}`);
+  }
+  // Turn rides along with reports, and dedupe still returns the same state.
+  const reports = [{ id: "r1", label: "Report", publicPath: "/static/h/r1/index.html", createdAt: "" }];
+  const both = appendRecapNotice([], "Both.", "n4", reports, 2);
+  assert.deepEqual(both, [{ id: "n4", text: "Both.", reports, turn: 2 }]);
+  assert.equal(appendRecapNotice(both, "Both.", "n5", undefined, 9), both, "redelivery with same text returns same state");
+});
+
+test("partitionRecapNotices collapses to the newest 3 and expands in arrival order (#203)", () => {
+  const make = (ids) => ids.map((id) => ({ id, text: `recap ${id}` }));
+  const three = make(["n1", "n2", "n3"]);
+  assert.deepEqual(partitionRecapNotices(three, false), { visible: three, overflowCount: 0 });
+  assert.deepEqual(partitionRecapNotices(three, true), { visible: three, overflowCount: 0 });
+  assert.deepEqual(partitionRecapNotices([], false), { visible: [], overflowCount: 0 });
+
+  const five = make(["n1", "n2", "n3", "n4", "n5"]);
+  const original = [...five];
+  const collapsed = partitionRecapNotices(five, false);
+  assert.equal(collapsed.overflowCount, 2);
+  assert.deepEqual(collapsed.visible.map((notice) => notice.id), ["n3", "n4", "n5"]);
+  const expanded = partitionRecapNotices(five, true);
+  assert.equal(expanded.overflowCount, 2);
+  assert.deepEqual(expanded.visible.map((notice) => notice.id), ["n1", "n2", "n3", "n4", "n5"]);
+  assert.deepEqual(five, original, "input array is not mutated");
+  // Explicit limit honoured.
+  assert.deepEqual(partitionRecapNotices(five, false, 2).visible.map((notice) => notice.id), ["n4", "n5"]);
+  assert.equal(partitionRecapNotices(five, false, 2).overflowCount, 3);
+});
+
+test("recap turn/show-earlier i18n keys exist and interpolate in both locales (#203)", () => {
+  assert.equal(enLocale.messages["chat.recapLabelWithTurn"], "※ Turn {turn} recap: ");
+  assert.equal(enLocale.messages["chat.recapShowEarlier"], "Show {count} earlier recap{countSuffix}");
+  assert.equal(enLocale.messages["chat.recapHideEarlier"], "Hide earlier recaps");
+  assert.equal(zhCNLocale.messages["chat.recapLabelWithTurn"], "※ 第 {turn} 轮回顾：");
+  assert.equal(zhCNLocale.messages["chat.recapShowEarlier"], "展开更早的 {count} 条回顾");
+  assert.equal(zhCNLocale.messages["chat.recapHideEarlier"], "收起回顾");
+
+  assert.equal(interpolateMessage(enLocale.messages["chat.recapLabelWithTurn"], { turn: 3 }), "※ Turn 3 recap: ");
+  assert.equal(interpolateMessage(zhCNLocale.messages["chat.recapLabelWithTurn"], { turn: 3 }), "※ 第 3 轮回顾：");
+  assert.equal(interpolateMessage(enLocale.messages["chat.recapShowEarlier"], { count: 1, countSuffix: "" }), "Show 1 earlier recap");
+  assert.equal(interpolateMessage(enLocale.messages["chat.recapShowEarlier"], { count: 2, countSuffix: "s" }), "Show 2 earlier recaps");
+  assert.equal(interpolateMessage(zhCNLocale.messages["chat.recapShowEarlier"], { count: 2 }), "展开更早的 2 条回顾");
+});
+
+test("ChatWindow collapses recaps behind a gated toggle above the visible list (#203)", async () => {
+  const chatWindow = await readFile(new URL("../components/ChatWindow.tsx", import.meta.url), "utf8");
+  assert.match(chatWindow, /partitionRecapNotices\(recapNotices, recapExpanded\)/);
+  assert.match(chatWindow, /\{overflowCount > 0 && \(/);
+  assert.match(chatWindow, /data-testid="recap-collapse-toggle"/);
+  assert.match(chatWindow, /aria-expanded=\{recapExpanded\}/);
+  assert.match(chatWindow, /type="button"/);
+  assert.match(chatWindow, /t\("chat\.recapShowEarlier", \{ count: overflowCount, countSuffix: overflowCount === 1 \? "" : "s" \}\)/);
+  assert.match(chatWindow, /t\("chat\.recapHideEarlier"\)/);
+  assert.match(chatWindow, /t\("chat\.recapLabelWithTurn", \{ turn: notice\.turn \}\)/);
+  assert.match(chatWindow, /const \[recapExpanded, setRecapExpanded\] = useState\(false\)/);
+  assert.ok(!/recapNotices\.map\(/.test(chatWindow), "no direct recapNotices.map rendering path remains");
+  // Toggle renders before the visible list.
+  assert.ok(chatWindow.indexOf('data-testid="recap-collapse-toggle"') < chatWindow.indexOf("visibleRecapNotices.map"));
 });
 
 test("reports ride along on append, are absent when none, and survive a deduped redelivery (#189)", () => {
