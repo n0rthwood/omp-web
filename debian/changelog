@@ -1,3 +1,14 @@
+omp-web (0.5.89) jammy; urgency=medium
+
+  * Session host cold start no longer blocks on provider model discovery
+    (#204): the shared omp runtime loads the cached/bundled model catalog
+    offline and refreshes online discovery in the background, so a cold
+    session host starts in ~1s instead of waiting out the SDK's 15s
+    discovery timeout when a configured provider is unreachable; the host
+    connect budgets are raised (server 30s, SSE client 40s).
+
+ -- JoySort Release Bot <release@joysort.cc>  Mon, 28 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.88) jammy; urgency=medium
 
   * Idle recap turn numbers and collapsing (#203): each recap now carries the
