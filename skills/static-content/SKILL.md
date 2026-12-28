@@ -23,8 +23,18 @@ its source directory has passed the registration check.
 ## Rules
 
 - Do not construct a host name, origin, machine ID, mapping ID, or public URL.
-  Use the returned `publicPath` exactly; it is normally
-  `/static/<machine-id>/<mapping-id>/index.html`.
+  Use the returned explicit-host `publicPath` exactly; it is normally
+  `/static/<machine-id>/<mapping-id>/index.html`. The machine segment of
+  `publicPath` is this host's explicit fleet machine ID, resolved from
+  `OMP_WEB_MACHINE_ID`, else sanitized `OMP_WEB_MACHINE_NAME`, else the
+  sanitized OS hostname.
+- Never return a `/static/local/...` link. The `local` segment is an internal
+  sentinel only: a `/static/local/...` link resolves to the gateway's own
+  machine and 404s, so it must NEVER be returned to the user. If a tool
+  returns a `/static/local/...` path, treat it as misconfiguration — do not
+  hand that URL out. Set `OMP_WEB_MACHINE_ID` to the host's gateway registry
+  machine id, restart omp-web, and re-run the command; existing mappings
+  then report the explicit path.
 - Generated mappings use the returned `writeDir`; never guess the server's
   storage directory. External mappings use their existing `sourceRoot` and do
   not return a writable directory.
@@ -53,7 +63,8 @@ its source directory has passed the registration check.
 - When the local CLI runs inside an omp session, an omitted `sessionId` is
   stamped automatically from the session environment; no manual provenance
   field is needed for normal publish commands.
-- In the final response, return only the returned `publicPath` link.
+- In the final response, return only the returned explicit-host `publicPath`
+  link — never a `/static/local/...` path.
 
 ## Primary CLI path
 

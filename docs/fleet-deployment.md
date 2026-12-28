@@ -51,6 +51,13 @@ On every remote:
   ```
 - Unit: `~/.config/systemd/user/omp-web.service`
 
+**Static-content machine id:** every remote must set `OMP_WEB_MACHINE_ID` to
+its gateway machine-registry id in `~/omp/ops/env/5010.env` (for example,
+172.30.3.250 → `joysort-ai-server`) so `/static/<machine-id>/...` links
+resolve through the gateway. Without it, the static-content CLI falls back to
+the sanitized hostname — or, on a build predating the explicit-id fix, to
+`/static/local/...`, which the gateway resolves to its own machine and 404s.
+
 On the gateway (172.30.3.123):
 
 - Each remote's password is mirrored at `~/omp/ops/env/fleet/<IP>.env`, mode

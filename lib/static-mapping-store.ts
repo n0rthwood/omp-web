@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { getAgentDir } from "@oh-my-pi/pi-coding-agent";
 import { withFileLockSync, writePrivateFileAtomicSync } from "./atomic-file";
 import { resolveProject } from "./worktree";
@@ -171,18 +172,37 @@ function normalizeSourceRoot(input: unknown, requireAllowedRoot = true): string 
   return normalized;
 }
 
-/** The stable fleet-visible identity used in publicPath and /static URLs. */
-export function getStaticPublicMachineId(): string {
-  const configured = process.env.OMP_WEB_MACHINE_ID?.trim().toLowerCase();
-  if (configured && MACHINE_ID_RE.test(configured)) return configured;
-
-  const name = process.env.OMP_WEB_MACHINE_NAME?.trim().normalize("NFKD").toLowerCase()
+function sanitizeStaticMachineId(value: string | undefined): string {
+  return value?.trim().normalize("NFKD").toLowerCase()
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 39)
-    .replace(/-+$/g, "");
-  return name && MACHINE_ID_RE.test(name) ? name : LOCAL_STATIC_MACHINE_ID;
+    .replace(/-+$/g, "") ?? "";
+}
+
+/**
+ * The stable fleet-visible identity used in publicPath and /static URLs.
+ * Never falls back to the internal "local" sentinel: a `/static/local/...`
+ * path resolves to the gateway's own machine and 404s for every remote.
+ * Resolution order: OMP_WEB_MACHINE_ID, then sanitized
+ * OMP_WEB_MACHINE_NAME, then the sanitized OS hostname.
+ */
+export function getStaticPublicMachineId(): string {
+  const configured = process.env.OMP_WEB_MACHINE_ID?.trim().toLowerCase();
+  if (configured && MACHINE_ID_RE.test(configured)) return configured;
+
+  const name = sanitizeStaticMachineId(process.env.OMP_WEB_MACHINE_NAME);
+  if (name && MACHINE_ID_RE.test(name)) return name;
+
+  const host = sanitizeStaticMachineId(hostname());
+  if (host && MACHINE_ID_RE.test(host)) return host;
+
+  throw new StaticMappingError(
+    "static machine id could not be resolved; set OMP_WEB_MACHINE_ID",
+    500,
+    "machineId",
+  );
 }
 
 export function isLocalStaticMachineId(machineId: string): boolean {

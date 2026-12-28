@@ -36,8 +36,18 @@ request and does not need browser credentials.
 
 Commands are `list-roots`, `create`, `list`, `update`, `renew`, and `revoke`.
 Use the `publicPath` returned by create/update/renew; never construct a host,
-origin, machine ID, or URL yourself. Origin-relative links keep readers on the
-authenticated origin; hard-coded domains can force cross-domain re-authentication.
+origin, machine ID, or URL yourself. The machine segment of `publicPath` is
+the host's explicit fleet machine ID, resolved from `OMP_WEB_MACHINE_ID`, else
+sanitized `OMP_WEB_MACHINE_NAME`, else the sanitized OS hostname. Never return
+a `/static/local/...` link: the `local` segment is an internal sentinel only,
+and a `/static/local/...` link resolves to the gateway's own machine and 404s.
+If a tool returns a `/static/local/...` path, treat it as misconfiguration —
+do not hand that URL out; set `OMP_WEB_MACHINE_ID` to the host's gateway
+registry machine id, restart omp-web, and re-run the command. Every fleet
+remote must set `OMP_WEB_MACHINE_ID` to its gateway registry id so
+`/static/<machine-id>/...` links resolve through the gateway. Origin-relative
+links keep readers on the authenticated origin; hard-coded domains can force
+cross-domain re-authentication.
 
 ### Generated mapping
 
