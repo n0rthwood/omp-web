@@ -1,3 +1,13 @@
+omp-web (0.5.90) jammy; urgency=medium
+
+  * Static-content publicPath now resolves an explicit host machine id
+    (#207): OMP_WEB_MACHINE_ID first, then sanitized OMP_WEB_MACHINE_NAME,
+    then the sanitized OS hostname; it never falls back to `local`.
+    static-content skill and docs forbid `/static/local/...` links, and
+    fleet remotes set OMP_WEB_MACHINE_ID.
+
+ -- JoySort Release Bot <release@joysort.cc>  Mon, 28 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.89) jammy; urgency=medium
 
   * Session host cold start no longer blocks on provider model discovery
