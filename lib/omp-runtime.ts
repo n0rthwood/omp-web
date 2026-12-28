@@ -42,8 +42,27 @@ async function createRuntime(): Promise<OmpRuntime> {
   // Pinning the registry to this exact AuthStorage keeps credential_disabled
   // events flowing to the same instance the routes read from.
   const modelRegistry = new ModelRegistry(authStorage);
-  await modelRegistry.refresh("online-if-uncached");
+  await primeModelCatalog(modelRegistry);
   return { agentDir, settings, authStorage, modelRegistry };
+}
+
+type ModelCatalogRegistry = Pick<ModelRegistry, "refresh" | "refreshInBackground">;
+
+/**
+ * Load the cached/bundled catalog without waiting on provider discovery, then
+ * refresh online in the background (#204).
+ *
+ * `refresh("online-if-uncached")` can block for the SDK's full 15s discovery
+ * timeout when a configured provider's endpoint is unreachable (e.g. an
+ * openai-codex OAuth account against chatgpt.com). Every session host builds
+ * this runtime before binding its socket, while the web tier's host-connect
+ * budget is bounded — awaiting online discovery made every cold spawn race its
+ * own deadline. The CLI's interactive startup already splits the work this
+ * way: cached rows are available immediately, discovery lands later.
+ */
+export async function primeModelCatalog(registry: ModelCatalogRegistry): Promise<void> {
+  await registry.refresh("offline");
+  registry.refreshInBackground("online-if-uncached");
 }
 
 export function getOmpRuntime(): Promise<OmpRuntime> {

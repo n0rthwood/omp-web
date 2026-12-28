@@ -430,11 +430,13 @@ export async function connectToHost(options: HostConnectionOptions): Promise<Hos
 
 /**
  * Connect with retries for the spawn race: systemd-run returns before the host
- * binds its socket. Bounded so a dead host cannot hang a route forever.
+ * binds its socket. Bounded so a dead host cannot hang a route forever; the
+ * budget sits above a worst-case host init (the client's SSE connect timeout
+ * is larger still) so a slow spawn is not mistaken for a dead host (#204).
  */
 export async function connectToHostWithRetry(
 	options: HostConnectionOptions,
-	timeoutMs = 15_000,
+	timeoutMs = 30_000,
 ): Promise<HostConnection> {
 	const deadline = Date.now() + timeoutMs;
 	let lastError: Error | undefined;
