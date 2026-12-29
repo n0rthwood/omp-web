@@ -37,6 +37,8 @@ import { useRealtimeVoiceInput } from "@/hooks/useRealtimeVoiceInput";
 import { applyVoiceAnchorFinal, applyVoiceAnchorUpdate, createVoiceAnchor, type VoiceAnchor } from "@/lib/voice-anchor";
 import { useI18n } from "@/hooks/useI18n";
 import { PRESET_DEFAULT, PRESET_FULL } from "@/lib/tool-presets";
+import { GoalControl } from "./GoalControl";
+import type { GoalAction, GoalModeState } from "@/lib/goal";
 
 export interface AttachedImage {
   data: string;   // base64, no prefix
@@ -99,6 +101,12 @@ interface Props {
   /** Current session mode (plan mode vs normal execution) and toggle. */
   planMode?: { enabled: boolean; planFilePath?: string; available: boolean } | null;
   onSetPlanMode?: (enabled: boolean) => void;
+  /** Host-mirrored native goal state; null = loaded, no goal. */
+  goal?: GoalModeState | null;
+  /** True until the first host state carrying goal state has been mirrored. */
+  goalLoading?: boolean;
+  /** Sends the `goal` wire command (create/pause/resume/drop/get). */
+  onGoalAction?: (action: GoalAction) => Promise<string | null>;
   soundEnabled?: boolean;
   onSoundToggle?: () => void;
   onAudioUnlock?: () => void;
@@ -551,6 +559,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   slashCommands, slashCommandsLoading, onLoadSlashCommands,
   onBuiltinCommand,
   planMode, onSetPlanMode,
+  goal, goalLoading, onGoalAction,
   soundEnabled, onSoundToggle, onAudioUnlock,
   onPromptWithStreamingBehavior,
   draftKey,
@@ -2761,6 +2770,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             />
             {planModeLoading ? t("chat.modeLoading") : planModeEnabled ? t("chat.planModeOn") : t("chat.modeExecute")}
           </button>
+          {onGoalAction && (
+            <GoalControl
+              goal={goal ?? null}
+              goalLoading={goalLoading}
+              planModeEnabled={planModeEnabled}
+              onGoalAction={onGoalAction}
+            />
+          )}
           {cwd && (
             <button
               type="button"

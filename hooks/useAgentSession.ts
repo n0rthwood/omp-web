@@ -23,6 +23,7 @@ import { getToolNamesForPreset, type ToolEntry } from "@/lib/tool-presets";
 import type { ContextUsage, SessionStatsInfo, SlashCommandInfo } from "@/lib/omp-types";
 import type { ModelRoleAssignment } from "@/lib/api-types";
 import { planModeStartupInfo, planModeTransitionErrorMessage, planSlashCommandIntent, planSlashCommandOutcome, type WebPlanModeInfo } from "@/lib/plan-mode-web";
+import { goalCommandForAction, goalStateFromGoalResult, goalStateFromGoalUpdated, normalizeGoalState, type GoalAction, type GoalModeState } from "@/lib/goal";
 import type { ConversationConfigSnapshot } from "@/lib/conversation-config-types";
 import { useWebUser } from "@/hooks/useWebUser";
 import { readUiLocale } from "@/hooks/useI18n";
@@ -110,6 +111,8 @@ function streamReducer(state: StreamingState, action: StreamAction): StreamingSt
 
 interface AgentEvent {
   type: string;
+  goal?: unknown;
+  state?: unknown;
   /** SDK flags mid-prompt agent_end continuations (#124). */
   willContinue?: boolean;
   [key: string]: unknown;
@@ -139,6 +142,8 @@ type AgentStateResponse = {
   queuedMessages?: { steering?: string[]; followUp?: string[] } | null;
   subagents?: SubagentSnapshot[];
   planMode?: WebPlanModeInfo | null;
+  /** Host-published native goal mode; absent on older hosts. */
+  goal?: GoalModeState | null;
   /** Mid-turn accumulated snapshot of the in-flight assistant message (#99). */
   activePartial?: { message: Partial<AgentMessage>; messageId?: string; hostSeq: number; truncated?: boolean } | null;
   /** Server-owned wait stamps (#186 feature B, Unix ms); absent on older hosts. */
@@ -729,6 +734,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessages>({ steering: [], followUp: [] });
   const [subagents, setSubagents] = useState<SubagentSnapshot[]>([]);
   const [planMode, setPlanMode] = useState<WebPlanModeInfo | null>(null);
+  const [goal, setGoal] = useState<GoalModeState | null>(null);
+  // Brand-new chats have no host state to wait for (create works at once);
+  // existing sessions load until the first get_state / goal_updated lands.
+  const [goalLoading, setGoalLoading] = useState(!isNew);
+  // Mirror host-published goal state (get_state / goal_updated). A malformed
+  // payload normalizes to undefined and keeps the previous value; a valid
+  // null clears it. This is the only path that changes `goal` besides a
+  // successful `goal` command, so agent-side goal changes (the `goal`
+  // tool) and reloads land here too.
+  const applyGoalFromState = (state?: AgentStateResponse | null) => {
+    setGoalLoading(false);
+    const next = normalizeGoalState(state?.goal);
+    if (next !== undefined) setGoal(next);
+  };
   const [historyHasEarlier, setHistoryHasEarlier] = useState(cachedHasEarlier);
   const [historyLoading, setHistoryLoading] = useState(false);
   // --- #104 outline + historic around-view state ---
@@ -1385,9 +1404,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (liveState.extensionStatuses !== undefined) setExtensionStatuses(liveState.extensionStatuses ?? []);
           if (liveState.extensionWidgets !== undefined) setExtensionWidgets(liveState.extensionWidgets ?? []);
           if (liveState.planMode !== undefined) setPlanMode(liveState.planMode ?? null);
+          applyGoalFromState(liveState);
           if (liveState.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
           if (liveState.subagents !== undefined) setSubagents((current) => mergeSubagentSnapshots(current, liveState.subagents ?? []));
         } else if (!agentState.running) {
+          // Journal-only session: no host state will ever arrive, so stop
+          // waiting — browsing must not leave the control disabled forever.
+          // The value stays as-is; a Refresh (`goal get`) brings the host
+          // up and restores the authoritative state.
+          setGoalLoading(false);
           setQueuedMessages({ steering: [], followUp: [] });
         }
         return agentState;
@@ -1399,6 +1424,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // A late rejection for a session we already navigated away from must
       // not touch the new view (same guard as the success path).
       if (sessionIdRef.current !== sid) return false;
+      setGoalLoading(false);
       const message = String(e);
       // #100: a failed refresh is fatal only while nothing is rendered. Once
       // messages/streaming are on screen it becomes a non-blocking count that
@@ -2435,6 +2461,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
         const state = data.state;
         setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
+        applyGoalFromState(state);
         const promptActive = Boolean(data.running && state && (state.isStreaming || state.isPromptRunning));
         if (promptActive) {
           eventStreamGraceActiveRef.current = false;
@@ -2587,6 +2614,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (state?.tokensPerSecond !== undefined) setTokensPerSecond(state.tokensPerSecond ?? null);
       setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
       if (state?.planMode !== undefined) setPlanMode(state.planMode ?? null);
+      applyGoalFromState(state);
       const busy = data.running && state
         && (state.isStreaming || state.isPromptRunning || state.isCompacting);
       if (busy || !agentRunningRef.current) return;
@@ -2616,6 +2644,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setRefreshError(null);
       if (data.state?.contextUsage !== undefined) setContextUsage(data.state.contextUsage ?? null);
       if (data.state?.tokensPerSecond !== undefined) setTokensPerSecond(data.state.tokensPerSecond ?? null);
+      applyGoalFromState(data.state);
     } catch {
       // The next refresh retries; state reconciliation owns error recovery.
     }
@@ -2730,6 +2759,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               if (d.state?.extensionWidgets !== undefined) setExtensionWidgets(d.state.extensionWidgets ?? []);
               if (d.state?.subagents !== undefined) setSubagents((current) => mergeSubagentSnapshots(current, d.state?.subagents ?? []));
               if (d.state?.planMode !== undefined) setPlanMode(d.state.planMode ?? null);
+              applyGoalFromState(d.state);
               if (d.state?.admittedAt !== undefined || d.state?.waitStartedAt !== undefined) {
                 syncWaitTiming(d.state.admittedAt ?? null, d.state.waitStartedAt ?? null);
               }
@@ -2800,6 +2830,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           typeof event.waitStartedAt === "number" ? event.waitStartedAt : null,
         );
         setAgentPhase((prev) => (prev?.kind === "waiting_model" ? waitingModelPhase() : prev));
+        break;
+      }
+      case "goal_updated": {
+        // Native goal lifecycle (goal tool, host commands, budget limits)
+        // pushes the new state so every open tab follows without a poll.
+        const next = goalStateFromGoalUpdated(event);
+        if (next !== undefined) {
+          setGoal(next);
+          setGoalLoading(false);
+        }
         break;
       }
       case "mode_change": {
@@ -3607,6 +3647,34 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [addNotice, ensureNewSession]);
 
+  // Native goal control (#205 Phase 0): create / pause / resume / drop /
+  // get through the existing `goal` wire command. Returns the raw server
+  // error message (the UI maps known ones to localized copy) or null.
+  // No auto-continuation setting is touched here.
+  const handleGoalAction = useCallback(async (action: GoalAction): Promise<string | null> => {
+    const sid = sessionIdRef.current ?? await ensureNewSession();
+    if (!sid) return "No active session";
+    try {
+      const result = await sendAgentCommand<unknown>(sid, goalCommandForAction(action));
+      // A late result for a session we have since left must not overwrite
+      // the new session's mirrored state.
+      if (sessionIdRef.current !== sid) return null;
+      const next = goalStateFromGoalResult(result);
+      if (next !== undefined) {
+        setGoal(next);
+        setGoalLoading(false);
+        // A goal is durable user intent even before the first chat message.
+        // Give it a reloadable URL and move any unsent draft with the session.
+        if (action.op === "create" && next) promoteNewSession();
+        // Explicit refresh can be the command that revives an idle host.
+        // A journal-only tab had no SSE to receive its restored decorations.
+        if (action.op === "get" && !isNew) await loadSession(sid, false, true);
+      }
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }, [ensureNewSession, isNew, loadSession, promoteNewSession]);
 
   const handleBuiltinSlashCommand = useCallback(async (text: string): Promise<BuiltinSlashCommandResult> => {
     if (!text.startsWith("/")) return { handled: false };
@@ -3930,6 +3998,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (state.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(state.queuedMessages));
         if (state.subagents !== undefined) setSubagents((currentSnapshots) => mergeSubagentSnapshots(currentSnapshots, state.subagents ?? []));
         if (state.planMode !== undefined) setPlanMode(state.planMode ?? null);
+        applyGoalFromState(state);
       }
     };
 
@@ -4134,7 +4203,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunning, modelNames, modelList, modelError, modelScopeWarnings, hiddenModelCount, hiddenByProvider, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats,
-    slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode,
+    slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode, goal, goalLoading,
     notices: noticeState.visible, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection: isNew && newSessionModel === null,
     agentPhase,
@@ -4152,7 +4221,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     handleSend, handleAbort, handleFork, handleNavigate, handleModelChange, handleRoleModelChange,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
     handleRecallQueue,
-    handleBuiltinSlashCommand, handleSetPlanMode,
+    handleBuiltinSlashCommand, handleSetPlanMode, handleGoalAction,
     handleToolPresetChange, handleThinkingLevelChange, loadTools, loadSlashCommands, setActiveLeafId, setData,
     uploadSessionFiles,
     dispatch, setAgentRunning, setForkingEntryId,

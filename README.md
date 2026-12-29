@@ -106,6 +106,39 @@ Two places surface them:
 
 Session titles follow the same routing: omp-web asks omp to name a session, and omp resolves that through the `tiny` → `commit` → `smol` chain rather than the session's primary model.
 
+## Smart TODO (optional Pi plugin)
+
+For work with parallel outcomes, start a Goal in the composer or type
+`/smart-todo goal <objective>` in an idle session. Native Goal owns the budget
+and any continuation (RPC continuation is opt-in); `smart_todo` tracks branches,
+evidence and review proposals. Keep native `todo` for the steps of the current
+task. No Advisor configuration is required.
+
+Install once per host as the account running omp-web, from the app directory
+(`~/omp/ompweb` on a Debian install):
+
+```sh
+omp plugin link "$PWD/plugins/smart-todo"
+omp plugin config set omp-smart-todo reviewModel @smol
+omp plugin config set omp-smart-todo reviewTokenBudget 24000
+```
+
+Use `/smart-todo show`, `/smart-todo focus t1` or `/smart-todo off` in a
+conversation. The Plugins panel can disable or remove the package; changes
+apply to **new session hosts**, not a page reload. The no-tools preset skips
+plugins. Fleet config sync does not install them.
+
+The reviewer sends a bounded, redacted digest to the configured model, not
+the full conversation. It skips unresolved or same-model selections by default.
+Set the token budget to `0` for deterministic tracking only. A review is
+skipped if the remaining budget cannot cover a conservative input allowance
+(one token per UTF-8 byte plus message framing) and a minimal reply. This can
+leave some budget unused. Provider-reported usage, including any additional
+thinking tokens, is counted in full in plugin status and snapshots, not the
+SDK cost totals. This is not a provider-side billing cap. An idle update never
+starts a turn; if the event stream has closed its card appears on reload or
+the next prompt.
+
 ## HTTP Proxy
 
 omp-web reads the standard `HTTP_PROXY` and `HTTPS_PROXY` environment variables for server-side model and API requests. Bun reads them once at process start, so set them before launching:

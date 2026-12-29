@@ -166,7 +166,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelError, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, toolPreset, thinkingLevel,
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
-    slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode,
+    slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode, goal, goalLoading,
     notices, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection,
     agentPhase,
@@ -180,7 +180,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     handleSend, handleAbort, handleFork, handleNavigate, handleModelChange, handleRoleModelChange,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
     handleRecallQueue,
-    handleBuiltinSlashCommand, handleSetPlanMode,
+    handleBuiltinSlashCommand, handleSetPlanMode, handleGoalAction,
     handleToolPresetChange, handleThinkingLevelChange, loadSlashCommands, uploadSessionFiles,
   } = useAgentSession({
     session, newSessionCwd, onAgentEnd: wrappedOnAgentEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSessionRenamed,
@@ -627,6 +627,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
       onBuiltinCommand={handleBuiltinSlashCommand}
       planMode={planMode}
       onSetPlanMode={handleSetPlanMode}
+      goal={goal}
+      goalLoading={goalLoading}
+      onGoalAction={handleGoalAction}
       soundEnabled={soundEnabled}
       onSoundToggle={onSoundToggle}
       onAudioUnlock={unlockAudio}

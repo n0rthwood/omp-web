@@ -33,7 +33,8 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { realpathSync, unlinkSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { resolveVisibleModels, selectInitialModelScope } from "../../lib/model-scope";
-import { untrustedProjectSessionOptions } from "../../lib/project-trust";
+import { resolveUntrustedPluginSessionOptions } from "./plugin-trust";
+import { cfgDisabledExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { readDefaultModelRole } from "../../lib/model-roles";
 import { applyConversationRotation } from "../../lib/model-rotation";
 import { getOmpSetting } from "../../lib/omp-setting-access";
@@ -266,14 +267,22 @@ async function main(): Promise<void> {
     }
 
     // Gate untrusted project code so opening a repository in a browser tab does
-    // not run its `.omp/extensions`, `.omp/tools`, or `.mcp.json` servers (see
-    // lib/project-trust.ts). Discovery still runs — only project-local entries
-    // are dropped, so user-level extensions keep working.
+    // not run its `.omp/extensions`, `.omp/tools`, `.omp/plugins`, or
+    // `.mcp.json` servers (see lib/project-trust.ts and ./plugin-trust.ts).
+    // Discovery still runs — only project-local entries are dropped, and a
+    // user plugin shadowed by a same-named project plugin is restored, so
+    // user-level extensions keep working. The `none` preset still loads no
+    // extensions at all: restrictToolNames below ignores preloaded paths.
     const [extensionPaths, customToolPaths] = await Promise.all([
       discoverSessionExtensionPaths({}, sessionCwd, sessionSettings),
       discoverCustomToolPaths([], sessionCwd),
     ]);
-    const untrusted = untrustedProjectSessionOptions(sessionCwd, agentDir, { extensionPaths, customToolPaths });
+    const untrusted = await resolveUntrustedPluginSessionOptions(
+      sessionCwd,
+      agentDir,
+      { extensionPaths, customToolPaths },
+      { disabledExtensionIds: cfgDisabledExtensions.get(sessionSettings) },
+    );
     // Managed defaults bind once to a new conversation, not to each host incarnation.
     const promptProfile = await bindPromptProfile(sessionManager, sessionCwd, !args.sessionFile, agentDir);
 

@@ -12,7 +12,10 @@
  */
 import type { AgentSession, SessionManager, Settings } from "@oh-my-pi/pi-coding-agent";
 import { SessionManager as SessionManagerClass, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent";
-import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
+import {
+  buildAvailableSlashCommands,
+  type AvailableCommandsSession,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 import { BUILTIN_SLASH_COMMAND_DEFS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import {
   executeAcpBuiltinSlashCommand,
@@ -241,10 +244,42 @@ export async function getAvailableSlashCommands(session: AgentSession): Promise<
 
   // The SDK asks the session whether Spotlight may serve it; the web host has
   // no Spotlight access, so answer false and let /compact advertise only its
-  // non-spotlight modes. Build a null-prototype view so a missing method on
-  // the SDK session (or a test stub) cannot throw.
-  const discoverySession = Object.create(session) as AgentSession & { isSpotlightCompactionAvailable(): boolean };
-  discoverySession.isSpotlightCompactionAvailable = () => false;
+  // non-spotlight modes. Forward every member through a facade bound to the
+  // REAL session instead of `Object.create(session)`: SDK getters/methods
+  // (skills, customCommands, setSlashCommands, …) read private fields, which
+  // a prototype-inherited copy does not carry — invoking them on the copy
+  // throws "Cannot access invalid private field". Reading the properties
+  // here and calling methods as `session.<method>(…)` keeps `this` on the
+  // real session, so extension commands are discovered on real sessions.
+  const discoverySession: AvailableCommandsSession = {
+    get extensionRunner() {
+      return session.extensionRunner;
+    },
+    get customCommands() {
+      return session.customCommands;
+    },
+    get mcpPromptCommands() {
+      return session.mcpPromptCommands;
+    },
+    get skills() {
+      return session.skills;
+    },
+    get skillsSettings() {
+      return session.skillsSettings;
+    },
+    get effectiveExtensionRoots() {
+      return session.effectiveExtensionRoots;
+    },
+    setSlashCommands(slashCommands) {
+      session.setSlashCommands(slashCommands);
+    },
+    get sessionManager() {
+      return session.sessionManager;
+    },
+    isSpotlightCompactionAvailable() {
+      return false;
+    },
+  };
   const discovered = await buildAvailableSlashCommands(discoverySession);
   for (const command of discovered) {
     // Builtins were taken from the complete registry above, including
