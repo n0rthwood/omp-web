@@ -103,7 +103,9 @@ export function reviewQueue(host: ReviewHost, request = review) {
   return {
     observe(message: unknown) {
       const line = summarize(message);
-      if (!line) return;
+      // The task result itself is not forwarded. A pure wait/view step has
+      // no fresh evidence: keep the budget for the agent's actual findings.
+      if (!line || /^assistant: \[tools: (?:wait|smart_todo view)\]$|^tool (?:wait|smart_todo): ok$/.test(line)) return;
       if (lines.length === 32) lines.shift();
       lines.push(line);
     },

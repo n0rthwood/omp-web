@@ -364,6 +364,78 @@ test("review prompt stays capped and redacted for a 5 MB line and dirty state", 
 	assert.match(prompt, /Migrate joysort2026/);
 });
 
+// --- metric provenance: scheduler durations are not measurements ---
+
+test("summarize(wait/task toolResults) drops scheduler duration instead of forwarding it as a metric", () => {
+	for (const toolName of ["wait", "task"]) {
+		assert.equal(
+			summarize({
+				role: "toolResult",
+				toolName,
+				isError: false,
+				content: [{ type: "text", text: '<task-result duration="9.7s">done</task-result>' }],
+			}),
+			`tool ${toolName}: ok`,
+		);
+	}
+});
+
+test("summarize(smart_todo toolResult) does not mine goal targets from an echoed recap", () => {
+	assert.equal(
+		summarize({
+			role: "toolResult",
+			toolName: "smart_todo",
+			isError: false,
+			content: [{ type: "text", text: "Recap: target 10 tok/s; last run 9.7 tok/s" }],
+		}),
+		"tool smart_todo: ok",
+	);
+});
+
+const METRIC_TARGET_LINES = ["user: target 10 tok/s", "tool wait: ok metric=9.7 s"];
+
+for (const [label, mutate] of [
+	["add rationale", (output) => { output.apply = [{ op: "add", ref: "r1", parentId: "t1", title: "Speed up", kind: "task", rationale: "Measured 9.7 tok/s, below target" }]; }],
+	["flag.note", (output) => { output.flag = { kind: "drift", note: "Measured 9.7 tok/s, below target" }; }],
+	["note text", (output) => { output.apply = [{ op: "note", id: "t1", text: "Measured 9.7 tok/s, below target" }]; }],
+	["proposal evidence", (output) => { output.propose = [{ op: "done", id: "t1", evidence: "Measured 9.7 tok/s" }]; }],
+]) {
+	test(`review discards unverified 9.7 tok/s claim in ${label} atomically`, async () => {
+		const output = JSON.parse(JSON.stringify(VALID_OUTPUT));
+		mutate(output);
+		const result = await doReview({
+			lines: METRIC_TARGET_LINES,
+			behavior: () => assistantMessage(JSON.stringify(output)),
+		});
+		assert.ok(result.error, "expected an error for an unverified metric claim");
+		assert.equal(result.output, undefined);
+		assert.equal(result.summary, "");
+		assert.deepEqual(result.spend, { reviews: 1, inputTokens: 120, outputTokens: 40 });
+		assert.equal(result.model, "test/small-1");
+	});
+}
+
+test("review allows a measured 3.1 tok/s from source text alongside a 10 tok/s target", async () => {
+	const output = JSON.parse(JSON.stringify(VALID_OUTPUT));
+	output.apply = [{ op: "add", ref: "r1", parentId: "t1", title: "Speed up", kind: "task", rationale: "Measured 3.1 tok/s, below target 10 tok/s" }];
+	const result = await doReview({
+		lines: ["user: target 10 tok/s", "tool bash: ok metric=3.1 tok/s"],
+		behavior: () => assistantMessage(JSON.stringify(output)),
+	});
+	assert.equal(result.error, undefined);
+	assert.deepEqual(result.output, output);
+});
+
+test("review allows a measured 3.1tok/s claim spelled without a space in an add", async () => {
+	const output = JSON.parse(JSON.stringify(VALID_OUTPUT));
+	output.apply = [{ op: "add", ref: "r1", parentId: "t1", title: "Speed up", kind: "task", rationale: "Measured 3.1tok/s, below target 10 tok/s" }];
+	const result = await doReview({
+		lines: ["user: target 10 tok/s", "tool bash: ok metric=3.1 tok/s"],
+		behavior: () => assistantMessage(JSON.stringify(output)),
+	});
+	assert.equal(result.error, undefined);
+	assert.deepEqual(result.output, output);
+});
 test("review summary redacts flag notes and stays within 320 bytes", async () => {
 	const result = await doReview({
 		behavior: () =>

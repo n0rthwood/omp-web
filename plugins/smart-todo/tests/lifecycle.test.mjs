@@ -189,6 +189,20 @@ test("runtime preset, dropped goal while off and mixed tool batches respect the 
   assert.equal(f.timers.size, 0);
 });
 
+test("waiting for a child without new evidence does not spend a review", async () => {
+  const f = fixture();
+  await f.emit("session_start");
+  await f.emit("goal_updated", { goal: { id: "g", objective: "Measure throughput", status: "active" } });
+  await f.emit("message_end", { message: { role: "assistant", content: [{ type: "toolCall", name: "wait" }] } });
+  await f.emit("message_end", { message: { role: "toolResult", toolName: "wait", content: 'duration="9.7s"' } });
+  await f.emit("turn_end");
+  await f.emit("agent_end");
+  assert.equal(f.timers.size, 0);
+  await f.emit("message_end", { message: { role: "assistant", content: "Measured 3.1 tok/s" } });
+  await f.emit("turn_end");
+  assert.equal(f.timers.size, 1);
+});
+
 test("a stale decision is discarded, actual spend retained, and a later lifecycle transition aborts the trailing review", async () => {
   const f = fixture();
   const settings = settingsFor();
