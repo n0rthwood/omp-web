@@ -281,9 +281,52 @@ test("review digest does not render a per-node flag", async () => {
 	assert.doesNotMatch(calls[0].context.messages[0].content, /INVENTED-NODE-FLAG/);
 });
 
-test("review clamps maxTokens to the remaining session budget", async () => {
-	await doReview({ state: makeState({ spend: { reviews: 2, inputTokens: 23_500, outputTokens: 400 } }) });
-	assert.equal(calls[0].options.maxTokens, 100);
+test("review budgets maxTokens against the digest and refuses a near-exhausted budget", async () => {
+	// Measure the actual fixture digest first: a healthy call with a
+	// multi-byte Chinese activity line, so the byte budget is derived from
+	// the real UTF-8 prompt, not a guessed constant.
+	const healthy = await doReview({ lines: ["user: 已完成迁移验证"] });
+	assert.equal(healthy.error, undefined);
+	assert.equal(calls.length, 1);
+	const digestBytes = Buffer.byteLength(calls[0].context.messages[0].content, "utf8");
+	assert.ok(digestBytes > 0);
+
+	// Live-exercise shape: 23,620 of a 24,000 budget already spent leaves
+	// 380 tokens. The digest alone consumes more than that, so the reviewer
+	// must make no request and report zero usage, with a budget error.
+	const near = await doReview({
+		lines: ["user: 已完成迁移验证"],
+		state: makeState({ spend: { reviews: 3, inputTokens: 23_620, outputTokens: 0 } }),
+	});
+	assert.equal(near.error, "insufficient review budget");
+	assert.match(near.error, /budget/);
+	assert.deepEqual(near.spend, { reviews: 0, inputTokens: 0, outputTokens: 0 });
+	assert.equal(calls.length, 0);
+
+	// Even less remaining behaves identically.
+	const less = await doReview({
+		lines: ["user: 已完成迁移验证"],
+		state: makeState({ spend: { reviews: 3, inputTokens: 23_900, outputTokens: 0 } }),
+	});
+	assert.equal(less.error, "insufficient review budget");
+	assert.match(less.error, /budget/);
+	assert.deepEqual(less.spend, { reviews: 0, inputTokens: 0, outputTokens: 0 });
+	assert.equal(calls.length, 0);
+
+	// Positive reduced budget: remaining = digest bytes + 512 leaves exactly
+	// one request whose maxTokens is clamped to the reduced budget (<= 512).
+	const full = await doReview({ lines: ["user: 已完成迁移验证"] });
+	assert.equal(full.error, undefined);
+	const used = full.spend.inputTokens + full.spend.outputTokens;
+	const reduced = await doReview({
+		lines: ["user: 已完成迁移验证"],
+		state: makeState({ spend: { reviews: 3, inputTokens: SETTINGS.reviewTokenBudget - digestBytes - 512 - used, outputTokens: used } }),
+		settings: { ...SETTINGS },
+	});
+	assert.equal(reduced.error, undefined);
+	assert.equal(calls.length, 1);
+	assert.ok(calls[0].options.maxTokens > 0);
+	assert.ok(calls[0].options.maxTokens <= 512);
 });
 
 // --- review: skips ---

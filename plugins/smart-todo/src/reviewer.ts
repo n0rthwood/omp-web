@@ -24,6 +24,10 @@ import type { SmartTodoState } from "./state";
 
 const MAX_PROMPT_BYTES = 16_384;
 const MAX_OUTPUT_TOKENS = 2_048;
+// One user message, no tools. Allow room for chat framing and a minimal
+// structured response without relying on a provider-specific tokenizer.
+const FRAME_ALLOWANCE = 64;
+const MIN_OUTPUT_TOKENS = 128;
 const MAX_SUMMARY_BYTES = 320;
 const MAX_LINE_BYTES = 240;
 const MAX_LINES = 32;
@@ -396,7 +400,12 @@ export async function review(
 				? Math.floor(settings.reviewTokenBudget) - (state.spend.inputTokens + state.spend.outputTokens)
 				: 0;
 		if (remaining <= 0) return fail("review budget exhausted");
-		const maxTokens = Math.min(MAX_OUTPUT_TOKENS, remaining);
+
+		// maxTokens limits output only. Reserve one token per UTF-8 byte
+		// conservatively; never bill this estimate instead of actual usage.
+		const digest = buildPrompt(state, lines);
+		const maxTokens = Math.min(MAX_OUTPUT_TOKENS, remaining - byteLength(digest) - FRAME_ALLOWANCE);
+		if (maxTokens < MIN_OUTPUT_TOKENS) return fail("insufficient review budget");
 
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 		if (!auth.ok) return fail("review credentials unavailable");
@@ -409,7 +418,6 @@ export async function review(
 			...(auth.headers ? { headers: auth.headers } : {}),
 		};
 		// No tools, no system prompt, no history: one digest message only.
-		const digest = buildPrompt(state, lines);
 		const context: Context = {
 			messages: [{ role: "user", content: digest, timestamp: Date.now() }],
 		};

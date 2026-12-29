@@ -130,8 +130,12 @@ plugins. Fleet config sync does not install them.
 
 The reviewer sends a bounded, redacted digest to the configured model, not
 the full conversation. It skips unresolved or same-model selections by default.
-Set the token budget to `0` for deterministic tracking only. Usage is reported
-in plugin status and snapshots, not the SDK cost totals. An idle update never
+Set the token budget to `0` for deterministic tracking only. A review is
+skipped if the remaining budget cannot cover a conservative input allowance
+(one token per UTF-8 byte plus message framing) and a minimal reply. This can
+leave some budget unused. Provider-reported usage, including any additional
+thinking tokens, is counted in full in plugin status and snapshots, not the
+SDK cost totals. This is not a provider-side billing cap. An idle update never
 starts a turn; if the event stream has closed its card appears on reload or
 the next prompt.
 
