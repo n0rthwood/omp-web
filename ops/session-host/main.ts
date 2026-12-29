@@ -34,6 +34,8 @@ import { realpathSync, unlinkSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { resolveVisibleModels, selectInitialModelScope } from "../../lib/model-scope";
 import { resolveUntrustedPluginSessionOptions } from "./plugin-trust";
+import { mergeExtensionFactories, resolveBuiltinExtensionOptions } from "./builtin-extensions";
+import { createSmartTodo } from "../../plugins/smart-todo/src/index";
 import { cfgDisabledExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { readDefaultModelRole } from "../../lib/model-roles";
 import { applyConversationRotation } from "../../lib/model-rotation";
@@ -285,6 +287,18 @@ async function main(): Promise<void> {
     );
     // Managed defaults bind once to a new conversation, not to each host incarnation.
     const promptProfile = await bindPromptProfile(sessionManager, sessionCwd, !args.sessionFile, agentDir);
+    const promptOptions = promptSessionOptions(promptProfile, toolsOption !== undefined);
+    // #209: Smart TODO is a built-in working mode (disabled until the user
+    // turns it on). It loads as an inline factory on the trusted and the
+    // untrusted path alike, never for the `none` preset, and a PluginManager
+    // install of the same package is dropped from the path list so it cannot
+    // load twice (see ./builtin-extensions.ts).
+    const builtin = resolveBuiltinExtensionOptions({
+      restricted: toolsOption !== undefined,
+      factories: [createSmartTodo({ builtin: true })],
+      discoveredExtensionPaths: extensionPaths,
+      untrustedExtensionPaths: untrusted?.preloadedExtensionPaths,
+    });
 
     const { modelRegistry } = runtime;
 
@@ -345,7 +359,10 @@ async function main(): Promise<void> {
       ...(initial.scopedModels.length > 0 ? { scopedModels: initial.scopedModels } : {}),
       ...(toolsOption !== undefined ? { toolNames: toolsOption, restrictToolNames: true } : {}),
       ...(untrusted ?? {}),
-      ...promptSessionOptions(promptProfile, toolsOption !== undefined),
+      ...promptOptions,
+      ...(builtin.preloadedExtensionPaths ? { preloadedExtensionPaths: builtin.preloadedExtensionPaths } : {}),
+      // The managed-prompt factory and the built-ins share `extensions`.
+      ...mergeExtensionFactories(promptOptions.extensions, builtin.extensions),
     });
 
     const persistedPreferences = await persistExplicitStartupPreferences(

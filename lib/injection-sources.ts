@@ -88,6 +88,8 @@ export const INJECTION_SOURCES = {
   // and are rendered as a tree; there is no omp setting that turns them off.
   "smart-todo-context": { id: "smart-todo-context", label: "Smart TODO context", effect: "next-turn" },
   "smart-todo-reminder": { id: "smart-todo-reminder", label: "Smart TODO reminder", effect: "next-turn" },
+  // #209: a late stop-judge "continue" verdict resumes an idle session.
+  "smart-todo-resume": { id: "smart-todo-resume", label: "Smart TODO resume", effect: "next-turn" },
   unknown: { id: "unknown", label: "Unknown injection", effect: "next-turn" },
 } as const satisfies Record<string, InjectionSourceDef>;
 
@@ -120,6 +122,7 @@ const CUSTOM_TYPE_SOURCES: Record<string, InjectionSourceId> = {
   "tool-roster-notice": "tool-roster",
   "smart-todo:context": "smart-todo-context",
   "smart-todo:reminder": "smart-todo-reminder",
+  "smart-todo:resume": "smart-todo-resume",
 };
 
 export interface InjectionSignature {

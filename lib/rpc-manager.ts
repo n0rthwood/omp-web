@@ -1311,6 +1311,9 @@ const HOST_INHERITED_ENV = [
   "OMP_WEB_MACHINE_NAME",
   "OMP_WEB_STATIC_MAPPINGS_FILE",
   "OMP_WEB_STATIC_ROOT",
+  // #209: Smart TODO built-in — settings file override and judge trace dir.
+  "OMP_WEB_SMART_TODO_FILE",
+  "SMART_TODO_TRACE_DIR",
 ] as const;
 
 /** `--setenv=K=V` for each listed key present in `env`; absent keys stay unset host-side. */

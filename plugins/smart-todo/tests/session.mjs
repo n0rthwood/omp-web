@@ -1,25 +1,59 @@
+// Real-AgentSession harness for Smart TODO v2 (#209). Runs in a child process
+// whose HOME is a throwaway directory (see lifecycle.test.mjs); it refuses to
+// run against an agent dir that is not marked as harness-owned, and pins the
+// SDK's agent dir before the SDK is imported.
 import assert from "node:assert/strict";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
-import { SessionManager, Settings, createAgentSession } from "@oh-my-pi/pi-coding-agent";
-import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
-import { RpcGoalController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
-import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { getAgentDir } from "@oh-my-pi/pi-utils";
+import { setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { assertIsolatedAgentDir } from "../../../lib/live-verification/harness-support.mjs";
-import { overrideOmpSetting } from "../../../lib/omp-setting-access.ts";
 
-const agentDir = getAgentDir();
+const agentDir = join(process.env.HOME, ".omp", "agent");
 assertIsolatedAgentDir(agentDir);
+setAgentDir(agentDir);
+
+const { createAssistantMessageEventStream } = await import("@oh-my-pi/pi-ai");
+const { SessionManager, Settings, createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+const { getAgentDir } = await import("@oh-my-pi/pi-utils");
+const { createSmartTodo } = await import("../src/index.ts");
+assert.equal(getAgentDir(), agentDir);
+
 const cwd = process.cwd();
-const manager = new PluginManager(cwd);
-const packageName = "omp-smart-todo";
 const errors = [], sends = [];
-async function start(options = {}) {
+const GOAL = "Make the detector run on the Jetson";
+const PROMPT = "Please get it going on the board, and keep x86 working while you do.";
+
+// The judge: a scripted stand-in for the model call, nothing else is stubbed.
+const judged = [];
+const usage = { input: 40, output: 9, cacheRead: 0, cacheWrite: 0, totalTokens: 49, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+async function complete(_model, context) {
+  const system = context.systemPrompt.join("\n");
+  const user = context.messages[0].content;
+  const kind = system.includes("Maintain the requirements ledger") ? "ledger" : system.includes("about to stop") ? "stop" : "other";
+  judged.push({ kind, user });
+  let output = { reasoning: "nothing" };
+  if (kind === "ledger") {
+    output = user.includes("keep x86 working")
+      ? { reasoning: "The owner added a constraint.", add: [{ text: "x86 must keep working", quote: "keep x86 working" }], modify: [], waive: [], answers: [] }
+      : { reasoning: "The objective states the outcome.", add: [{ text: "The detector runs on the Jetson", quote: "run on the Jetson" }], modify: [], waive: [], answers: [] };
+  }
+  if (kind === "stop") {
+    const first = judged.filter(j => j.kind === "stop").length === 1;
+    output = first
+      ? { verdict: "continue", reasoning: "Nothing was run on the board yet.", gaps: [], decisions: [], next: "Run the detector on the board." }
+      : { verdict: "done", reasoning: "Nothing further can be established in this fixture.", gaps: [], decisions: [] };
+  }
+  return { role: "assistant", content: [{ type: "text", text: JSON.stringify(output) }], api: "stub", provider: "stub", model: "judge", usage, stopReason: "stop", timestamp: Date.now() };
+}
+const deps = { complete, resolveModel: spec => (spec === "@judge" ? { provider: "stub", id: "judge" } : undefined), getAuth: async () => ({ ok: true, apiKey: "test-only" }) };
+
+async function start(options = {}, sessionManager = SessionManager.inMemory(cwd), extension = true) {
   const settings = await Settings.loadIsolated({ cwd, agentDir, inMemory: true });
   const { session } = await createAgentSession({
-    cwd, agentDir, settings, sessionManager: SessionManager.inMemory(cwd),
-    enableMCP: false, enableLsp: false, ...options,
+    cwd, agentDir, settings, sessionManager, enableMCP: false, enableLsp: false,
+    ...(extension ? { extensions: [createSmartTodo({ builtin: true, deps })] } : {}),
+    ...options,
   });
   await initializeExtensions(session, {
     mode: "rpc", trackExtensionSend: s => sends.push(s),
@@ -29,101 +63,132 @@ async function start(options = {}) {
   return session;
 }
 
-if (process.argv[3] === "disabled") {
-  const disabled = await start();
-  assert.equal(disabled.getAllToolNames().includes("smart_todo"), false);
-  assert.equal(disabled.extensionRunner?.getCommand("smart-todo"), undefined);
-  await disabled.dispose();
-  process.exit(0);
+const calls = [];
+function offline(session) {
+  session.modelRegistry.registerProvider("offline209", {
+    api: "openai-completions", baseUrl: "http://127.0.0.1:1", apiKey: "test-only-key",
+    models: [{ id: "fixture", name: "Fixture", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 1024,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  });
+  session.agent.streamFn = (model, context) => {
+    calls.push(context.messages.map(m => JSON.stringify(m.content)));
+    const stream = createAssistantMessageEventStream();
+    const message = {
+      role: "assistant", content: [{ type: "text", text: "Inspection noted." }], api: model.api, provider: model.provider, model: model.id,
+      usage: { input: 8, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 11, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop", timestamp: Date.now(),
+    };
+    queueMicrotask(() => { stream.push({ type: "done", reason: "stop", message }); stream.end(); });
+    return stream;
+  };
+  return session.setModelTemporary(session.modelRegistry.find("offline209", "fixture"));
 }
-await manager.link(join(import.meta.dir, ".."));
-await manager.setPluginSetting(packageName, "reviewTokenBudget", 0);
-const session = await start();
+const smartEntries = session => session.sessionManager.getBranch().filter(e => typeof e.customType === "string" && e.customType.startsWith("smart-todo"));
+const latest = session => session.sessionManager.getBranch().filter(e => e.customType === "smart-todo-state").at(-1)?.data;
+async function until(check, label) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await Bun.sleep(10);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+// 1. Disabled (the built-in default): same tool roster as a session without
+//    the extension, no entry, no judge call, a prompt settles after one turn.
+const bare = await start({}, SessionManager.inMemory(cwd), false);
+const bareTools = bare.getActiveToolNames();
+await bare.dispose();
+const off = await start();
+assert.deepEqual(off.getActiveToolNames(), bareTools);
+assert.equal(off.getActiveToolNames().includes("smart_todo"), false);
+await offline(off);
+await off.prompt("Hello there.");
+await off.waitForIdle();
+assert.equal(calls.length, 1);
+assert.deepEqual(smartEntries(off), []);
+assert.equal(judged.length, 0);
+await off.dispose();
+calls.length = 0;
+
+// 2. Enabled through the user file under the agent dir.
+writeFileSync(join(agentDir, "omp-web-smart-todo.json"), JSON.stringify({ enabled: true }));
+const manager = SessionManager.create(cwd);
+const session = await start({}, manager);
 assert.equal(session.getActiveToolNames().includes("smart_todo"), true);
-assert.equal(session.getMountedToolCommandNames().includes("smart_todo"), false);
 assert.ok(session.getEnabledToolNames().includes("todo"));
 const runner = session.extensionRunner;
 const action = runner.getCommand("smart-todo");
 assert.ok(action);
-let starts = 0;
-const controller = new RpcGoalController(session);
-const done = Promise.withResolvers();
-session.subscribe(event => {
-  if (event.type === "agent_start") starts++;
-  if (event.type === "agent_end" && starts === 2) done.resolve();
-  controller.observe(event);
-});
-const goal = await controller.handle({ op: "create", objective: "Move to Jetson", token_budget: 8000 });
-assert.equal(goal.goal.status, "active");
-await new Promise(setImmediate);
-const tool = session.getToolByName("smart_todo");
-const init = await tool.execute("init", { op: "init", items: [{ title: "Camera migration" }] });
-assert.equal(init.isError, undefined, JSON.stringify(init.content));
-assert.equal(init.details.goal.nativeGoalId, goal.goal.id);
-const finish = { type: "tool_call", toolName: "goal", input: { op: "complete" }, toolCallId: "complete" };
-assert.match((await runner.emitToolCall(finish)).reason, /t1/);
-const result = await tool.execute("done", { op: "done", id: "t1", evidence: "Passed on ARM" });
-assert.match(result.content[0].text, /Camera migration/);
-assert.equal((await runner.emitToolCall(finish))?.block, undefined);
-await action.handler("show", runner.createContext());
-await Promise.all(sends);
-const card = session.sessionManager.getBranch().find(e => e.customType === "smart-todo:reminder");
-assert.equal(card.excludeFromContext, true);
-assert.equal(card.details.nodes[1].status, "completed");
-assert.equal(starts, 0);
+await action.handler(`goal ${GOAL}`, runner.createContext());
+await until(() => latest(session)?.requirements.length === 1, "the ledger seeded from the goal objective");
+assert.equal(latest(session).requirements[0].quote, "run on the Jetson");
+assert.equal(latest(session).requirements[0].source.kind, "goal");
 
-session.modelRegistry.registerProvider("offline205", {
-  api: "openai-completions", baseUrl: "http://127.0.0.1:1", apiKey: "test-only-key",
-  models: [{ id: "fixture", name: "Fixture", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 1024,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-});
-await session.setModelTemporary(session.modelRegistry.find("offline205", "fixture"));
-const calls = [];
-session.agent.streamFn = (model, context) => {
-  calls.push(context.messages.map(m => JSON.stringify(m.content)));
-  const stream = createAssistantMessageEventStream();
-  const message = {
-    role: "assistant", content: [{ type: "text", text: "Inspection noted." }], api: model.api, provider: model.provider, model: model.id,
-    usage: { input: 8, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 11, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    stopReason: "stop", timestamp: Date.now(),
-  };
-  queueMicrotask(() => { stream.push({ type: "done", reason: "stop", message }); stream.end(); });
-  return stream;
-};
-// Only this throwaway host opts in. The RPC controller, not a plugin, must
-// schedule the second turn. An idle card racing admission must never add one.
-overrideOmpSetting(session.settings, "goal.continuationModes", ["rpc"]);
-const racing = action.handler("show", runner.createContext());
-await session.prompt("Review the work so far.");
-await racing;
-await Promise.race([done.promise, Bun.sleep(4000).then(() => { throw Error(`Missing continuation after ${starts} starts and ${calls.length} provider calls`); })]);
+// 3. A prompt whose reply has no tool call reaches session_stop; the handler
+//    continues once with context rendered from state, the judge then says
+//    done and the session settles.
+await offline(session);
+let ends = 0;
+session.subscribe(event => { if (event.type === "agent_end") ends++; });
+await session.prompt(PROMPT);
 await session.waitForIdle();
 await Promise.all(sends);
-await new Promise(setImmediate);
-assert.equal(calls.length, 2);
-assert.equal(calls[0].filter(m => m.includes("Treat quoted map fields")).length, 1);
-assert.ok(calls[1].filter(m => m.includes("Treat quoted map fields")).length > 1);
-assert.equal(calls.flat().some(m => m.includes(`rev ${card.details.revision} ·`)), false);
-const continuation = session.sessionManager.getBranch().some(e => e.customType === "goal-continuation");
-assert.equal(continuation, true);
-await controller.handle({ op: "drop" });
-await session.resetSessionContext();
-const afterClear = await tool.execute("after-clear", { op: "init", goal: "Independent map" });
-assert.equal(afterClear.details.goal.source, "plugin");
-assert.deepEqual(afterClear.details.nodes.map(n => n.title), ["Independent map"]);
+await until(() => latest(session)?.requirements.length === 2, "the ledger update from the human prompt");
+assert.equal(calls.length, 2, `provider calls: ${calls.length}`);
+assert.equal(calls[0].some(m => m.includes("Do not stop yet")), false);
+const continued = calls[1].find(m => m.includes("Do not stop yet"));
+assert.ok(continued, "the continuation context reached the model");
+assert.match(continued, /Nothing was run on the board yet\./);
+assert.match(continued, /Run the detector on the board\./);
+assert.match(continued, /R1 \\+"The detector runs on the Jetson/);
+assert.match(continued, /Delegate detail work with `task`/);
+const state = latest(session);
+assert.deepEqual(state.verdicts.filter(v => v.kind === "stop").map(v => v.conclusion.split(":")[0].split(" ")[0]), ["continue", "done"]);
+assert.deepEqual(state.requirements.map(r => [r.id, r.quote, r.source.kind]), [["R1", "run on the Jetson", "goal"], ["R2", "keep x86 working", "owner_message"]]);
+assert.equal(judged.filter(j => j.kind === "stop").length, 2);
+assert.ok(judged.find(j => j.kind === "stop").user.includes(PROMPT), "the stop judge reads the owner's messages verbatim");
+assert.ok(judged.find(j => j.kind === "stop").user.includes("Inspection noted."), "and the agent's last message");
+assert.equal(session.sessionManager.getBranch().some(e => e.customType === "session-stop-continuation"), true);
+assert.equal(session.isStreaming, false);
+const spend = state.spend;
+assert.equal(spend.calls, 4);
+
+// 4. The trace: one JSON line per judge call, for this session.
+const traceFile = join(process.env.SMART_TODO_TRACE_DIR, `${session.sessionId}.jsonl`);
+assert.ok(existsSync(traceFile), traceFile);
+const trace = readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+assert.deepEqual(trace.map(t => t.kind).sort(), ["ledger", "ledger", "stop", "stop"]);
+assert.ok(trace.every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1));
+
+// 5. Reload: a new process-level session over the same journal rebuilds the
+//    map, the ledger, the verdicts and the spend from the branch.
+const file = session.sessionFile;
+assert.ok(file && existsSync(file), "the session is journalled");
+const { modelRegistry, authStorage } = session;
 await session.dispose();
+// The fixture provider lives in the first session's registry: share it so the journalled model restores.
+const reopened = await start({ modelRegistry, ...(authStorage ? { authStorage } : {}) }, await SessionManager.open(file));
+assert.equal(reopened.getActiveToolNames().includes("smart_todo"), true);
+const view = await reopened.getToolByName("smart_todo").execute("view", { op: "view" });
+assert.equal(view.isError, undefined, JSON.stringify(view.content));
+assert.equal(view.details.goal.text, GOAL);
+assert.deepEqual(view.details.requirements.map(r => r.id), ["R1", "R2"]);
+assert.deepEqual(view.details.verdicts.map(v => v.id), state.verdicts.map(v => v.id));
+assert.deepEqual(view.details.spend, spend);
+const added = await reopened.getToolByName("smart_todo").execute("add", { op: "add", title: "Run the detector on the board", serves: ["R1"] });
+assert.equal(added.isError, undefined, JSON.stringify(added.content));
+assert.equal(added.details.nodes.at(-1).id, "t1");
+await reopened.dispose();
+
+// 6. No tools preset: the SDK loads no inline extension. Subagent: no tool, no entry.
 const noTools = await start({ toolNames: [], restrictToolNames: true });
 assert.equal(noTools.getEnabledToolNames().includes("smart_todo"), false);
 assert.equal(noTools.extensionRunner?.getCommand("smart-todo"), undefined);
 await noTools.dispose();
 const child = await start({ taskDepth: 1, agentName: "inspect" });
 assert.equal(child.getEnabledToolNames().includes("smart_todo"), false);
-assert.equal(child.getMountedToolCommandNames().includes("smart_todo"), false);
-assert.ok(!child.sessionManager.getBranch().some(e => e.customType === "smart-todo-state"));
+assert.equal(child.getActiveToolNames().includes("smart_todo"), false);
+assert.deepEqual(smartEntries(child), []);
 await child.dispose();
-await manager.setEnabled(packageName, false);
-// Discovery is process-cached. A new web session host is a new Bun process.
-const probe = Bun.spawn([process.execPath, import.meta.path, process.argv[2], "disabled"], { stderr: "inherit" });
-assert.equal(await probe.exited, 0);
 assert.deepEqual(errors, []);
-await Bun.write(process.argv[2], JSON.stringify({ starts, continuation }));
+writeFileSync(process.argv[2], JSON.stringify({ providerCalls: calls.length, ends, judged: judged.map(j => j.kind), traceLines: trace.length }));

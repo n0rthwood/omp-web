@@ -2191,7 +2191,7 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
   // `smart-todo:context` arrives display:false, so it stays collapsed until
   // expanded; both render as a bounded tree with plain-text bodies (never
   // markdown) because the text is plugin-rendered from untrusted node data.
-  const smartTodoState = message.customType === "smart-todo:reminder" || message.customType === "smart-todo:context"
+  const smartTodoState = message.customType === "smart-todo:reminder" || message.customType === "smart-todo:context" || message.customType === "smart-todo:resume"
     ? parseSmartTodoState(message.details)
     : null;
   const smartTodoExtra = smartTodoState ? smartTodoNonRecapText(body, smartTodoState.revision) : "";

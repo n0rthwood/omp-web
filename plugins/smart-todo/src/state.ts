@@ -1,40 +1,87 @@
-// Smart TODO tree state: pure reducer + validator + recap renderer.
+// Smart TODO v2 state (#209): pure reducer + validator + renderers.
 //
-// Frozen contract (#205): no I/O, no SDK imports. `mutate` / `applyReview`
-// never mutate their input — they work on a deep clone and throw on any
-// invalid operation or batch, so a rejected batch leaves `prev` untouched.
+// Contract: no I/O, no SDK imports. Every entry point works on a deep clone
+// and never mutates its input. `mutate` throws on any invalid operation, so a
+// rejected op leaves `prev` untouched. `applyVerdict` applies a judge output
+// PER ITEM: an invalid item is skipped and named in `dropped`, the rest lands.
 
-export type SmartTodoStatus = "pending" | "in_progress" | "blocked" | "completed" | "dropped";
+export type SmartTodoStatus = "candidate" | "proposed" | "pending" | "in_progress" | "blocked" | "completed" | "dropped";
 export type SmartTodoKind = "goal" | "subgoal" | "task";
-export type SmartTodoOrigin = "user" | "agent" | "reviewer";
+export type SmartTodoOrigin = "user" | "agent" | "judge" | "report";
 export type SmartTodoPriority = "now" | "next" | "later";
-export type SmartTodoProgress = "on_track" | "stalled" | "off_track" | "done";
+export type SmartTodoVerdictKind = "ledger" | "triage" | "acceptance" | "stop";
+
+export interface SmartTodoReport {
+	result: string;
+	evidence: string;
+	method: string;
+	caveats: string[];
+	discoveries: string[];
+	ref?: string; // toolCallId
+	agentId?: string;
+}
 
 export interface SmartTodoNode {
 	id: string; // plugin-allocated: t0 root, children t1, t1.2, t1.2.1
 	parentId: string | null;
 	title: string; // <= 100 chars (native root objective may be longer), stored raw
 	kind: SmartTodoKind;
+	/** candidate = discovered, not judged; proposed = judge says required.
+	 *  Both are OPEN for every gate and cannot start before `decide` accepts. */
 	status: SmartTodoStatus;
-	priority?: SmartTodoPriority;
 	origin: SmartTodoOrigin;
-	rationale?: string; // required for subgoals, <= 160 chars
-	evidence?: string; // <= 160 chars
+	purpose?: string; // required for subgoal and for judge/report origin
+	acceptance?: string;
+	serves?: string[]; // requirement ids
+	evidence?: string;
+	rationale?: string; // why it was blocked / dropped / rejected
+	ownerCheck?: boolean;
+	report?: SmartTodoReport;
+	sourceNodeId?: string;
+	verdictId?: string;
+	priority?: SmartTodoPriority;
 	createdSeq: number;
 	updatedSeq: number;
 	completedSeq?: number;
 }
 
-export interface SmartTodoProposal {
-	id: string;
-	op: "done" | "drop" | "start" | "focus";
-	nodeId: string;
+export interface SmartTodoRequirement {
+	id: string; // R1, R2 … never reused, never deleted
+	text: string;
+	quote: string; // verbatim excerpt of the owner's words
+	source: { kind: "goal" | "owner_message" | "document"; ref?: string; seq: number };
+	origin: "owner" | "judge" | "agent";
+	status: "open" | "met" | "waived";
 	evidence?: string;
+	nodes?: string[];
+	ownerCheck?: boolean;
+}
+
+export interface SmartTodoVerdict {
+	id: string; // v1 …
+	kind: SmartTodoVerdictKind;
+	subject?: string;
+	conclusion: string;
+	reasoning: string;
+	quotes: string[];
+	seq: number;
+	model?: string;
+}
+
+export interface SmartTodoOwnerDecision {
+	id: string; // d1 …
+	question: string;
+	why: string;
+	options: string[];
+	recommendation?: string;
+	nodeId?: string;
+	status: "open" | "answered";
+	answer?: string;
 	seq: number;
 }
 
 export interface SmartTodoState {
-	version: 1;
+	version: 2;
 	goal: {
 		source: "native" | "plugin";
 		nativeGoalId?: string;
@@ -44,18 +91,14 @@ export interface SmartTodoState {
 	goalHistory: { text: string; seq: number; origin: "user" | "agent" }[];
 	nodes: SmartTodoNode[];
 	focus: string | null;
-	proposals: SmartTodoProposal[];
-	/** High-water mark: a late confirm must never apply to a different proposal. */
-	lastProposalId?: number;
-	rollingSummary: string;
+	requirements: SmartTodoRequirement[];
+	verdicts: SmartTodoVerdict[]; // newest MAX_VERDICTS
+	decisions: SmartTodoOwnerDecision[];
 	seq: number;
-	lastReviewSeq: number;
 	revision: number;
 	pendingContext: boolean;
-	spend: { reviews: number; inputTokens: number; outputTokens: number };
-	flag?: { kind: "drift" | "blocker"; note: string };
+	spend: { calls: number; inputTokens: number; outputTokens: number };
 	disabled?: boolean;
-	lastProgress?: SmartTodoProgress;
 }
 
 export interface Limits {
@@ -63,19 +106,52 @@ export interface Limits {
 	maxDepth: number;
 }
 
-export const MAX_STATE_BYTES = 12288; // 12 KiB hard cap on serialized state
-export const MAX_STATE_WORKING_BYTES = 11264; // 12 KiB minus 1 KiB room for spend/summary
-export const MAX_RECAP_BYTES = 1536; // 1.5 KiB model-facing recap
-export const MAX_TITLE_CHARS = 100;
-export const MAX_NOTE_CHARS = 160;
-export const MAX_EXCERPT_CHARS = 1000;
+export interface SmartTodoOpenWork {
+	nodes: string[];
+	undecided: string[];
+	requirements: string[];
+	decisions: string[];
+}
 
-const STATUSES: readonly string[] = ["pending", "in_progress", "blocked", "completed", "dropped"];
+export const MAX_STATE_BYTES = 49152; // 48 KiB hard cap on serialized state
+export const MAX_RECAP_BYTES = 3072; // 3 KiB model-facing recap
+export const DEFAULT_LIMITS: Limits = { maxNodes: 96, maxDepth: 5 };
+export const MAX_TITLE_CHARS = 100;
+export const MAX_PURPOSE_CHARS = 300;
+export const MAX_ACCEPTANCE_CHARS = 300;
+export const MAX_EVIDENCE_CHARS = 400;
+export const MAX_RATIONALE_CHARS = 400;
+export const MAX_REPORT_FIELD_CHARS = 600;
+export const MAX_REPORT_ITEMS = 8;
+export const MAX_REPORT_ITEM_CHARS = 240;
+export const MAX_REQUIREMENT_TEXT_CHARS = 300;
+export const MAX_REQUIREMENT_QUOTE_CHARS = 400;
+export const MAX_REQUIREMENTS = 48;
+export const MAX_VERDICTS = 12;
+export const MAX_VERDICT_REASONING_CHARS = 1500;
+export const MAX_VERDICT_CONCLUSION_CHARS = 300;
+export const MAX_VERDICT_QUOTES = 6;
+export const MAX_DECISIONS = 32;
+export const MAX_DECISION_QUESTION_CHARS = 300;
+export const MAX_DECISION_WHY_CHARS = 400;
+export const MAX_DECISION_OPTIONS = 6;
+export const MAX_DECISION_OPTION_CHARS = 160;
+export const MAX_DECISION_ANSWER_CHARS = 600;
+export const MAX_REF_CHARS = 200;
+export const MAX_EXCERPT_CHARS = 1000;
+export const TRUNCATION_MARKER = "…[cut]";
+/** Ops `mutate` accepts only with origin "user" (slash command). */
+export const USER_ONLY_OPS: readonly string[] = ["answer", "req_waive", "req_edit"];
+
+const HARD_MAX_NODES = 256;
+const STATUSES: readonly string[] = ["candidate", "proposed", "pending", "in_progress", "blocked", "completed", "dropped"];
 const KINDS: readonly string[] = ["goal", "subgoal", "task"];
 const PRIORITIES: readonly string[] = ["now", "next", "later"];
-const ORIGINS: readonly string[] = ["user", "agent", "reviewer"];
-const PROGRESS: readonly string[] = ["on_track", "stalled", "off_track", "done"];
-const PROPOSAL_OPS: readonly string[] = ["done", "drop", "start", "focus"];
+const ORIGINS: readonly string[] = ["user", "agent", "judge", "report"];
+const VERDICT_KINDS: readonly string[] = ["ledger", "triage", "acceptance", "stop"];
+const SOURCE_KINDS: readonly string[] = ["goal", "owner_message", "document"];
+const REQ_ORIGINS: readonly string[] = ["owner", "judge", "agent"];
+const REQ_STATUSES: readonly string[] = ["open", "met", "waived"];
 
 const encoder = new TextEncoder();
 
@@ -97,24 +173,11 @@ function clone<T>(v: T): T {
 function stateBytes(s: SmartTodoState): number {
 	return byteLen(JSON.stringify(s));
 }
-// Baseline serialization length of the reserved fields at zero/empty. The
-// 1 KiB between the working and absolute caps is headroom for growth of
-// these review-booked fields, not for tree content.
-const RESERVED_SPEND_BYTES = byteLen(JSON.stringify({ reviews: 0, inputTokens: 0, outputTokens: 0 }));
-
-function reservedOverhead(s: SmartTodoState): number {
-	return byteLen(JSON.stringify(s.rollingSummary)) - 2
-		+ byteLen(JSON.stringify(s.spend)) - RESERVED_SPEND_BYTES
-		+ byteLen(String(s.lastReviewSeq)) - 1;
-}
-
-function measureState(s: SmartTodoState): { total: number; working: number } {
-	const total = stateBytes(s);
-	return { total, working: total - reservedOverhead(s) };
-}
-
 function fail(message: string): never {
 	throw new Error(`smart_todo: ${message}`);
+}
+function reason(error: unknown): string {
+	return (error instanceof Error ? error.message : String(error)).replace(/^smart_todo: /, "");
 }
 function checkLimits(limits: Limits): void {
 	if (!isPlainObject(limits) || !Number.isInteger(limits.maxNodes) || limits.maxNodes < 1 || !Number.isInteger(limits.maxDepth) || limits.maxDepth < 0) {
@@ -126,6 +189,9 @@ function isTerminal(status: SmartTodoStatus): boolean {
 }
 function isOpen(status: SmartTodoStatus): boolean {
 	return !isTerminal(status);
+}
+function isUndecided(status: SmartTodoStatus): boolean {
+	return status === "candidate" || status === "proposed";
 }
 function depthOf(id: string): number {
 	return id === "t0" ? 0 : id.split(".").length;
@@ -156,9 +222,22 @@ function nextChildId(state: SmartTodoState, parentId: string): string {
 	}
 	return `${prefix}${max + 1}`;
 }
-function nextProposalId(state: SmartTodoState): string {
-	state.lastProposalId = (state.lastProposalId ?? 0) + 1;
-	return `p${state.lastProposalId}`;
+/** Requirements and decisions are never deleted and the verdict ring always
+ *  keeps its newest entry, so max+1 never reuses an id. */
+function nextSerialId(prefix: string, items: readonly { id: string }[]): string {
+	let max = 0;
+	for (const item of items) max = Math.max(max, Number(item.id.slice(prefix.length)));
+	return `${prefix}${max + 1}`;
+}
+function normalizeKey(text: string): string {
+	return text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+/** Bound free text: over-long values are cut and marked, never rejected. */
+function clip(value: string, maxChars: number): string {
+	const trimmed = value.trim();
+	const points = [...trimmed];
+	if (points.length <= maxChars) return trimmed;
+	return points.slice(0, maxChars - charLen(TRUNCATION_MARKER)).join("").trimEnd() + TRUNCATION_MARKER;
 }
 function checkString(value: unknown, label: string, maxChars: number, required: true): string;
 function checkString(value: unknown, label: string, maxChars: number, required: false): string | undefined;
@@ -171,17 +250,26 @@ function checkString(value: unknown, label: string, maxChars: number, required: 
 	if (charLen(value) > maxChars) fail(`${label} exceeds ${maxChars} chars`);
 	return value;
 }
+/** Judge/report text: absent or blank counts as missing, long text is clipped. */
+function lenientString(value: unknown, label: string, maxChars: number, required: true): string;
+function lenientString(value: unknown, label: string, maxChars: number, required: false): string | undefined;
+function lenientString(value: unknown, label: string, maxChars: number, required: boolean): string | undefined {
+	if (value === undefined || value === null || (typeof value === "string" && value.trim().length === 0)) {
+		if (required) fail(`${label} is required`);
+		return undefined;
+	}
+	if (typeof value !== "string") fail(`${label} must be a string`);
+	return clip(value, maxChars);
+}
 function checkPriority(value: unknown): SmartTodoPriority | undefined {
 	if (value === undefined) return undefined;
 	if (!PRIORITIES.includes(value as string)) fail("priority must be one of now, next, later");
 	return value as SmartTodoPriority;
 }
-function checkKind(value: unknown, allowGoal: boolean): SmartTodoKind {
+function checkKind(value: unknown): SmartTodoKind {
 	if (value === undefined) return "task";
-	if (!KINDS.includes(value as string) || (!allowGoal && value === "goal")) {
-		fail("kind must be subgoal or task");
-	}
-	return value as SmartTodoKind;
+	if (value !== "subgoal" && value !== "task") fail("kind must be subgoal or task");
+	return value;
 }
 function rejectUnknown(params: Record<string, unknown>, allowed: readonly string[]): void {
 	for (const key of Object.keys(params)) {
@@ -190,32 +278,22 @@ function rejectUnknown(params: Record<string, unknown>, allowed: readonly string
 }
 function emptyState(): SmartTodoState {
 	return {
-		version: 1,
+		version: 2,
 		goal: { source: "plugin", text: "" },
 		goalHistory: [],
 		nodes: [],
 		focus: null,
-		proposals: [],
-		rollingSummary: "",
+		requirements: [],
+		verdicts: [],
+		decisions: [],
 		seq: 0,
-		lastReviewSeq: 0,
 		revision: 0,
 		pendingContext: false,
-		spend: { reviews: 0, inputTokens: 0, outputTokens: 0 },
+		spend: { calls: 0, inputTokens: 0, outputTokens: 0 },
 	};
 }
 function makeRoot(text: string, origin: SmartTodoOrigin, seq: number, status: SmartTodoStatus): SmartTodoNode {
-	const root: SmartTodoNode = {
-		id: "t0",
-		parentId: null,
-		title: text,
-		kind: "goal",
-		status,
-		origin,
-		createdSeq: seq,
-		updatedSeq: seq,
-	};
-	return root;
+	return { id: "t0", parentId: null, title: text, kind: "goal", status, origin, createdSeq: seq, updatedSeq: seq };
 }
 /** Light redaction for excerpts stored in state; callers should already sanitize. */
 function redactExcerpt(text: string): string {
@@ -225,22 +303,33 @@ function redactExcerpt(text: string): string {
 		.replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,})\b/g, "[redacted]")
 		.slice(0, MAX_EXCERPT_CHARS);
 }
-/** Enforce the working ceiling on tree content (excluding reserved-field
- *  growth) and always the absolute serialized cap, in one measurement. */
-function ensureFits(state: SmartTodoState): void {
-	const { total, working } = measureState(state);
-	if (working > MAX_STATE_WORKING_BYTES) fail(`state would exceed ${MAX_STATE_WORKING_BYTES} bytes`);
-	if (total > MAX_STATE_BYTES) fail(`state would exceed ${MAX_STATE_BYTES} bytes`);
+function truncateToBytes(text: string, maxBytes: number): string {
+	if (byteLen(text) <= maxBytes) return text;
+	const bytes = encoder.encode(text);
+	let end = maxBytes;
+	while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+	return new TextDecoder().decode(bytes.slice(0, end));
 }
-/** Bump seq/revision, mark pending, enforce the working byte budget. */
+
+/** Verdicts are the only expendable content: trim the oldest first, keep the
+ *  newest (it anchors the id sequence), then give up. */
+function ensureFits(state: SmartTodoState): void {
+	if (state.verdicts.length > MAX_VERDICTS) state.verdicts = state.verdicts.slice(-MAX_VERDICTS);
+	while (stateBytes(state) > MAX_STATE_BYTES) {
+		if (state.verdicts.length <= 1) fail(`map is full (state would exceed ${MAX_STATE_BYTES} bytes): drop finished branches or shorten text`);
+		state.verdicts.shift();
+	}
+}
+/** Re-establish derived invariants, bump seq/revision, enforce the byte cap. */
 function commit(next: SmartTodoState): SmartTodoState {
-	if (next.proposals.length) {
-		next.proposals = next.proposals.filter(p => {
-			const target = findNode(next, p.nodeId);
-			if (!target || isTerminal(target.status)) return false;
-			if (p.op === "focus") return next.focus !== p.nodeId;
-			return p.op !== "start" || target.status !== "in_progress";
-		});
+	if (next.focus) {
+		const focus = findNode(next, next.focus);
+		if (!focus || isTerminal(focus.status)) next.focus = null;
+	}
+	// A requirement cannot stay `met` while a node that delivered it is open.
+	for (const requirement of next.requirements) {
+		if (requirement.status !== "met" || !requirement.nodes) continue;
+		if (requirement.nodes.some((id) => isOpen(findNode(next, id)?.status ?? "dropped"))) requirement.status = "open";
 	}
 	next.seq += 1;
 	next.revision += 1;
@@ -248,90 +337,150 @@ function commit(next: SmartTodoState): SmartTodoState {
 	ensureFits(next);
 	return next;
 }
-/** Deep-equality on the change-bearing slices, ignoring counters/pendingContext. */
+/** Equality on the change-bearing slices, ignoring counters and timestamps. */
 function sameContent(a: SmartTodoState, b: SmartTodoState): boolean {
 	const pick = (s: SmartTodoState) => JSON.stringify({
 		goal: s.goal, goalHistory: s.goalHistory, nodes: s.nodes, focus: s.focus,
-		proposals: s.proposals, flag: s.flag ?? null, lastProgress: s.lastProgress ?? null,
-		disabled: s.disabled ?? false,
-	});
+		requirements: s.requirements, verdicts: s.verdicts, decisions: s.decisions, disabled: s.disabled ?? false,
+	}, (key, value) => (key === "updatedSeq" ? undefined : value));
 	return pick(a) === pick(b);
 }
-function applyMeta(node: SmartTodoNode, params: Record<string, unknown>, seq: number): void {
-	// Priority updates are first-class: every status op may also re-prioritize.
-	if (params.evidence !== undefined) node.evidence = checkString(params.evidence, "evidence", MAX_NOTE_CHARS, true);
-	if (params.rationale !== undefined) node.rationale = checkString(params.rationale, "rationale", MAX_NOTE_CHARS, true);
-	if (params.priority !== undefined) node.priority = checkPriority(params.priority);
-	node.updatedSeq = seq;
-}
-/** Apply a priority-only change to a node (used when no status change applies). */
-function applyPriorityOnly(node: SmartTodoNode, params: Record<string, unknown>, seq: number): boolean {
-	const priority = checkPriority(params.priority);
-	if (priority !== undefined && priority !== node.priority) {
-		node.priority = priority;
-		node.updatedSeq = seq;
-		return true;
-	}
-	return false;
+function settle(prev: SmartTodoState, next: SmartTodoState): SmartTodoState {
+	return sameContent(prev, next) ? prev : commit(next);
 }
 
-interface BatchItem {
+// ---------------------------------------------------------------------------
+// Node construction
+// ---------------------------------------------------------------------------
+
+interface NodeSpec {
 	title: string;
+	kind: SmartTodoKind;
 	ref?: string;
 	parentId?: string;
-	kind: SmartTodoKind;
-	rationale?: string;
+	purpose?: string;
+	acceptance?: string;
+	serves?: string[];
+	ownerCheck?: boolean;
 	priority?: SmartTodoPriority;
 }
 
-/** Validate one batch item (init `items` entry or reviewer `apply` entry). */
-function parseBatchItem(raw: unknown, context: string): BatchItem {
-	if (!isPlainObject(raw)) fail(`${context} item must be an object`);
-	rejectUnknown(raw, ["op", "title", "ref", "parentId", "kind", "rationale", "priority"]);
-	if (raw.op !== undefined && raw.op !== "add") fail(`${context} item op must be add`);
-	const title = checkString(raw.title, `${context} title`, MAX_TITLE_CHARS, true);
+function parseServes(state: SmartTodoState, raw: unknown, notes?: string[]): string[] | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (!Array.isArray(raw) || raw.some((id) => typeof id !== "string")) fail("serves must be an array of requirement ids");
+	const out: string[] = [];
+	for (const id of raw as string[]) {
+		if (out.includes(id)) continue;
+		if (!state.requirements.some((r) => r.id === id)) {
+			if (!notes) fail(`unknown requirement id: ${id}`);
+			notes.push(`serves ${clip(id, 20)} is unknown (ignored)`);
+			continue;
+		}
+		out.push(id);
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+/** Strict for agent/user ops (reject over-long, unknown ids, unknown fields);
+ *  lenient for judge output (`notes` given: clip, filter, ignore extras). */
+function parseSpec(state: SmartTodoState, raw: unknown, context: string, opts: { notes?: string[]; requirePurpose?: boolean; allowed?: readonly string[] }): NodeSpec {
+	if (!isPlainObject(raw)) fail(`${context} must be an object`);
+	const lenient = opts.notes !== undefined;
+	if (opts.allowed) rejectUnknown(raw, opts.allowed);
+	const text = (value: unknown, label: string, max: number, required: boolean): string | undefined =>
+		lenient
+			? (required ? lenientString(value, `${context} ${label}`, max, true) : lenientString(value, `${context} ${label}`, max, false))
+			: (required ? checkString(value, `${context} ${label}`, max, true) : checkString(value, `${context} ${label}`, max, false));
+	const title = text(raw.title, "title", MAX_TITLE_CHARS, true) as string;
+	const kind = checkKind(raw.kind);
+	const purpose = text(raw.purpose, "purpose", MAX_PURPOSE_CHARS, false);
+	if (purpose === undefined && (kind === "subgoal" || opts.requirePurpose)) {
+		fail(`${context} purpose is required${kind === "subgoal" ? " for a subgoal" : ""}`);
+	}
+	const acceptance = text(raw.acceptance, "acceptance", MAX_ACCEPTANCE_CHARS, false);
 	let ref: string | undefined;
-	if (raw.ref !== undefined) {
+	if (raw.ref !== undefined && raw.ref !== null) {
 		if (!isNonEmptyString(raw.ref)) fail(`${context} ref must be a non-empty string`);
+		if (/^t\d+(?:\.\d+)*$/.test(raw.ref)) fail(`${context} ref collides with reserved node ids`);
 		ref = raw.ref;
 	}
 	let parentId: string | undefined;
-	if (raw.parentId !== undefined) {
+	if (raw.parentId !== undefined && raw.parentId !== null) {
 		if (!isNonEmptyString(raw.parentId)) fail(`${context} parentId must be a non-empty string`);
 		parentId = raw.parentId;
 	}
-	const kind = checkKind(raw.kind, false);
-	let rationale: string | undefined;
-	if (raw.rationale !== undefined) rationale = checkString(raw.rationale, `${context} rationale`, MAX_NOTE_CHARS, true);
-	if (kind === "subgoal" && rationale === undefined) fail(`${context} rationale is required for subgoal`);
-	return { title, ref, parentId, kind, rationale, priority: checkPriority(raw.priority) };
+	if (raw.ownerCheck !== undefined && raw.ownerCheck !== null && typeof raw.ownerCheck !== "boolean") fail(`${context} ownerCheck must be a boolean`);
+	const priority = lenient ? undefined : checkPriority(raw.priority);
+	const serves = parseServes(state, raw.serves, opts.notes);
+	return {
+		title, kind,
+		...(ref !== undefined && { ref }),
+		...(parentId !== undefined && { parentId }),
+		...(purpose !== undefined && { purpose }),
+		...(acceptance !== undefined && { acceptance }),
+		...(serves && { serves }),
+		...(raw.ownerCheck === true && { ownerCheck: true }),
+		...(priority && { priority }),
+	};
+}
+
+/** Why a node cannot be created under `parentId`, or undefined when it can. */
+function parentError(state: SmartTodoState, parentId: string, limits: Limits, allowProposed = false): string | undefined {
+	const parent = findNode(state, parentId);
+	if (!parent) return `unknown parent ${clip(parentId, 40)}`;
+	if (isTerminal(state.nodes[0].status)) return "the goal is closed";
+	if (isTerminal(parent.status)) return `parent ${parentId} is ${parent.status} (reopen it first)`;
+	if (parent.status === "candidate" || (parent.status === "proposed" && !allowProposed)) return `parent ${parentId} is ${parent.status} (decide it first)`;
+	if (depthOf(parentId) >= limits.maxDepth) return `adding under ${parentId} would exceed maxDepth ${limits.maxDepth}`;
+	return undefined;
+}
+
+function createNode(
+	next: SmartTodoState, parentId: string, spec: NodeSpec, status: SmartTodoStatus, origin: SmartTodoOrigin, seq: number,
+	extra: { sourceNodeId?: string; verdictId?: string } = {},
+): SmartTodoNode {
+	const node: SmartTodoNode = {
+		id: nextChildId(next, parentId), parentId, title: spec.title, kind: spec.kind, status, origin,
+		...(spec.purpose !== undefined && { purpose: spec.purpose }),
+		...(spec.acceptance !== undefined && { acceptance: spec.acceptance }),
+		...(spec.serves && { serves: spec.serves }),
+		...(spec.ownerCheck && { ownerCheck: true }),
+		...(extra.sourceNodeId !== undefined && { sourceNodeId: extra.sourceNodeId }),
+		...(extra.verdictId !== undefined && { verdictId: extra.verdictId }),
+		...(spec.priority && { priority: spec.priority }),
+		createdSeq: seq, updatedSeq: seq,
+	};
+	next.nodes.push(node);
+	return node;
 }
 
 /** `next` is a private draft. A bad reference discards the whole draft. */
-function appendBatch(next: SmartTodoState, items: readonly BatchItem[], origin: SmartTodoOrigin, limits: Limits, seq: number) {
+function appendBatch(next: SmartTodoState, items: readonly NodeSpec[], origin: SmartTodoOrigin, limits: Limits, seq: number): void {
 	if (next.nodes.length + items.length > limits.maxNodes) fail(`batch would exceed maxNodes ${limits.maxNodes}`);
 	const refs = new Map<string, string>();
 	for (const item of items) {
-		if (item.ref) {
-			if (refs.has(item.ref)) fail(`duplicate ref: ${item.ref}`);
-			if (/^t\d+(?:\.\d+)*$/.test(item.ref)) fail("ref collides with reserved task ids");
-		}
+		if (item.ref && refs.has(item.ref)) fail(`duplicate ref: ${item.ref}`);
 		const requested = item.parentId ?? "t0";
 		const parentId = refs.get(requested) ?? requested;
-		const parent = findNode(next, parentId);
-		if (!parent) fail(`unknown parentId (must be an existing node or an earlier ref): ${requested}`);
-		if (depthOf(parentId) >= limits.maxDepth) fail(`adding under ${parentId} would exceed maxDepth ${limits.maxDepth}`);
-		if (isTerminal(parent.status)) fail(`reopen ${parentId} before adding children`);
-		const id = nextChildId(next, parentId);
-		if (item.ref) refs.set(item.ref, id);
-		next.nodes.push({
-			id, parentId, title: item.title, kind: item.kind, status: "pending",
-			origin, createdSeq: seq, updatedSeq: seq,
-			...(item.rationale && { rationale: item.rationale }),
-			...(item.priority && { priority: item.priority }),
-		});
+		const error = parentError(next, parentId, limits);
+		if (error) fail(error.startsWith("unknown parent") ? `unknown parentId (must be an existing node or an earlier ref): ${requested}` : error);
+		const node = createNode(next, parentId, item, "pending", origin, seq);
+		if (item.ref) refs.set(item.ref, node.id);
 	}
-	return refs;
+}
+
+/** Where follow-up work found on `nodeId` belongs: the node itself when it is
+ *  a level (root/subgoal), otherwise its parent; closed or too-deep levels
+ *  bubble up. Undefined when the goal is closed. */
+function followUpParent(state: SmartTodoState, nodeId: string, limits: Limits): string | undefined {
+	const node = findNode(state, nodeId);
+	if (!node) return undefined;
+	let cursor: string | null = node.kind === "task" && node.parentId !== null ? node.parentId : node.id;
+	while (cursor !== null) {
+		if (!parentError(state, cursor, limits)) return cursor;
+		cursor = findNode(state, cursor)?.parentId ?? null;
+	}
+	return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -341,10 +490,38 @@ function appendBatch(next: SmartTodoState, items: readonly BatchItem[], origin: 
 function counter(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
+function boundedString(value: unknown, maxChars: number, allowEmpty = false): value is string {
+	return typeof value === "string" && (allowEmpty || value.length > 0) && charLen(value) <= maxChars;
+}
+function optionalString(value: unknown, maxChars: number): boolean {
+	return value === undefined || boundedString(value, maxChars);
+}
+function stringList(value: unknown, maxItems: number, maxChars: number): value is string[] {
+	return Array.isArray(value) && value.length <= maxItems && value.every((item) => boundedString(item, maxChars));
+}
+function serialIds(items: unknown[], pattern: RegExp): boolean {
+	let last = 0;
+	for (const item of items) {
+		if (!isPlainObject(item) || typeof item.id !== "string" || !pattern.test(item.id)) return false;
+		const n = Number(item.id.slice(1));
+		if (n <= last) return false;
+		last = n;
+	}
+	return true;
+}
+function isReport(value: unknown): boolean {
+	if (!isPlainObject(value)) return false;
+	return boundedString(value.result, MAX_REPORT_FIELD_CHARS, true) &&
+		boundedString(value.evidence, MAX_REPORT_FIELD_CHARS, true) &&
+		boundedString(value.method, MAX_REPORT_FIELD_CHARS, true) &&
+		stringList(value.caveats, MAX_REPORT_ITEMS, MAX_REPORT_ITEM_CHARS) &&
+		stringList(value.discoveries, MAX_REPORT_ITEMS, MAX_REPORT_ITEM_CHARS) &&
+		optionalString(value.ref, MAX_REF_CHARS) && optionalString(value.agentId, MAX_REF_CHARS);
+}
 
 export function isState(data: unknown): data is SmartTodoState {
 	if (!isPlainObject(data)) return false;
-	if (data.version !== 1) return false;
+	if (data.version !== 2) return false;
 	if (!isPlainObject(data.goal)) return false;
 	const goal = data.goal;
 	if (goal.source !== "native" && goal.source !== "plugin") return false;
@@ -355,59 +532,84 @@ export function isState(data: unknown): data is SmartTodoState {
 	for (const entry of data.goalHistory) {
 		if (!isPlainObject(entry) || typeof entry.text !== "string" || !counter(entry.seq) || (entry.origin !== "user" && entry.origin !== "agent")) return false;
 	}
-	if (!Array.isArray(data.nodes) || data.nodes.length > 64 || data.nodes[0]?.id !== "t0") return false;
-	const ids = new Set<string>();
+
+	if (!Array.isArray(data.requirements) || data.requirements.length > MAX_REQUIREMENTS || !serialIds(data.requirements, /^R[1-9]\d*$/)) return false;
+	const requirementIds = new Set<string>();
+	for (const raw of data.requirements as Record<string, unknown>[]) {
+		requirementIds.add(raw.id as string);
+		if (!boundedString(raw.text, MAX_REQUIREMENT_TEXT_CHARS) || !boundedString(raw.quote, MAX_REQUIREMENT_QUOTE_CHARS)) return false;
+		if (!isPlainObject(raw.source) || !SOURCE_KINDS.includes(raw.source.kind as string) || !counter(raw.source.seq) || !optionalString(raw.source.ref, MAX_REF_CHARS)) return false;
+		if (!REQ_ORIGINS.includes(raw.origin as string) || !REQ_STATUSES.includes(raw.status as string)) return false;
+		if (!optionalString(raw.evidence, MAX_EVIDENCE_CHARS)) return false;
+		if (raw.nodes !== undefined && !stringList(raw.nodes, HARD_MAX_NODES, MAX_REF_CHARS)) return false;
+		if (raw.ownerCheck !== undefined && typeof raw.ownerCheck !== "boolean") return false;
+	}
+
+	if (!Array.isArray(data.nodes) || data.nodes.length > HARD_MAX_NODES || data.nodes[0]?.id !== "t0") return false;
 	const byId = new Map<string, Record<string, unknown>>();
 	for (const raw of data.nodes) {
 		if (!isPlainObject(raw)) return false;
-		if (!isNonEmptyString(raw.id) || ids.has(raw.id)) return false;
-		ids.add(raw.id);
+		if (!isNonEmptyString(raw.id) || byId.has(raw.id)) return false;
 		byId.set(raw.id, raw);
 		if (raw.parentId !== null && typeof raw.parentId !== "string") return false;
 		if (typeof raw.title !== "string" || raw.title.length === 0) return false;
 		if (raw.id !== "t0" && charLen(raw.title) > MAX_TITLE_CHARS) return false;
 		if (!KINDS.includes(raw.kind as string) || !STATUSES.includes(raw.status as string) || !ORIGINS.includes(raw.origin as string)) return false;
 		if (raw.priority !== undefined && !PRIORITIES.includes(raw.priority as string)) return false;
-		if (raw.rationale !== undefined && (typeof raw.rationale !== "string" || charLen(raw.rationale) > MAX_NOTE_CHARS)) return false;
-		if (raw.evidence !== undefined && (typeof raw.evidence !== "string" || charLen(raw.evidence) > MAX_NOTE_CHARS)) return false;
+		if (!optionalString(raw.purpose, MAX_PURPOSE_CHARS) || !optionalString(raw.acceptance, MAX_ACCEPTANCE_CHARS)) return false;
+		if (!optionalString(raw.evidence, MAX_EVIDENCE_CHARS) || !optionalString(raw.rationale, MAX_RATIONALE_CHARS)) return false;
+		if (raw.ownerCheck !== undefined && typeof raw.ownerCheck !== "boolean") return false;
+		if (raw.serves !== undefined && (!stringList(raw.serves, MAX_REQUIREMENTS, 20) || raw.serves.some((id) => !requirementIds.has(id)))) return false;
+		if (raw.report !== undefined && !isReport(raw.report)) return false;
+		if (raw.verdictId !== undefined && (typeof raw.verdictId !== "string" || !/^v[1-9]\d*$/.test(raw.verdictId))) return false;
+		if (!optionalString(raw.sourceNodeId, MAX_REF_CHARS)) return false;
 		if (!counter(raw.createdSeq) || !counter(raw.updatedSeq)) return false;
 		if (raw.completedSeq !== undefined && !counter(raw.completedSeq)) return false;
-		if (raw.kind === "subgoal" && (typeof raw.rationale !== "string" || raw.rationale.length === 0)) return false;
+		if (raw.id !== "t0" && raw.purpose === undefined && (raw.kind === "subgoal" || raw.origin === "judge" || raw.origin === "report")) return false;
 	}
 	const root = byId.get("t0");
 	if (!root || root.parentId !== null || root.kind !== "goal" || root.title !== goal.text) return false;
-	for (const raw of data.nodes) {
+	if (root.status === "candidate" || root.status === "proposed" || root.status === "blocked") return false;
+	for (const raw of data.nodes as Record<string, unknown>[]) {
+		if (raw.sourceNodeId !== undefined && !byId.has(raw.sourceNodeId as string)) return false;
 		if (raw.id === "t0") continue;
-		const parent = byId.get(raw.parentId as string);
-		if (!parent) return false;
-		// Hierarchical ids: top-level nodes are t1, t2, … under t0; deeper
-		// nodes append one numeric segment to the parent id (t1.2 under t1).
-		if (raw.kind === "goal" || !/^t[1-9]\d?(?:\.[1-9]\d?){0,7}$/.test(raw.id)) return false;
-		const segments = raw.id.split(".");
+		// Hierarchical ids: t1, t2 … under t0; deeper nodes append one segment.
+		if (raw.kind === "goal" || !/^t[1-9]\d{0,2}(?:\.[1-9]\d{0,2}){0,7}$/.test(raw.id as string)) return false;
+		const segments = (raw.id as string).split(".");
 		const expectedParent = segments.length === 1 ? "t0" : segments.slice(0, -1).join(".");
-		if (raw.parentId !== expectedParent) return false;
+		if (raw.parentId !== expectedParent || !byId.has(expectedParent)) return false;
 	}
-	if (data.focus !== null && (typeof data.focus !== "string" || !ids.has(data.focus))) return false;
-	if (!Array.isArray(data.proposals)) return false;
-	if (data.lastProposalId !== undefined && !counter(data.lastProposalId)) return false;
-	const proposalIds = new Set<string>();
-	for (const p of data.proposals) {
-		if (!isPlainObject(p) || typeof p.id !== "string" || !/^p[1-9]\d*$/.test(p.id) ||
-			!PROPOSAL_OPS.includes(p.op as string) || typeof p.nodeId !== "string" ||
-			p.nodeId === "t0" || !ids.has(p.nodeId) || !counter(p.seq)) return false;
-		if (p.evidence !== undefined && (typeof p.evidence !== "string" || charLen(p.evidence) > MAX_NOTE_CHARS)) return false;
-		if (proposalIds.has(p.id) || Number(p.id.slice(1)) > (data.lastProposalId ?? 0)) return false;
-		proposalIds.add(p.id);
+	if (data.focus !== null && (typeof data.focus !== "string" || !byId.has(data.focus))) return false;
+	const openNode = (id: string) => {
+		const status = byId.get(id)?.status;
+		return status !== "completed" && status !== "dropped";
+	};
+	for (const raw of data.requirements as Record<string, unknown>[]) {
+		const nodes = (raw.nodes ?? []) as string[];
+		if (nodes.some((id) => !byId.has(id))) return false;
+		if (raw.status === "met" && nodes.some(openNode)) return false;
 	}
-	if (typeof data.rollingSummary !== "string") return false;
-	if (!counter(data.seq) || !counter(data.lastReviewSeq) || !counter(data.revision)) return false;
+
+	if (!Array.isArray(data.verdicts) || data.verdicts.length > MAX_VERDICTS || !serialIds(data.verdicts, /^v[1-9]\d*$/)) return false;
+	for (const raw of data.verdicts as Record<string, unknown>[]) {
+		if (!VERDICT_KINDS.includes(raw.kind as string) || !optionalString(raw.subject, MAX_REF_CHARS) || !optionalString(raw.model, MAX_REF_CHARS)) return false;
+		if (!boundedString(raw.conclusion, MAX_VERDICT_CONCLUSION_CHARS) || !boundedString(raw.reasoning, MAX_VERDICT_REASONING_CHARS, true)) return false;
+		if (!stringList(raw.quotes, MAX_VERDICT_QUOTES, MAX_REQUIREMENT_QUOTE_CHARS) || !counter(raw.seq)) return false;
+	}
+	if (!Array.isArray(data.decisions) || data.decisions.length > MAX_DECISIONS || !serialIds(data.decisions, /^d[1-9]\d*$/)) return false;
+	for (const raw of data.decisions as Record<string, unknown>[]) {
+		if (!boundedString(raw.question, MAX_DECISION_QUESTION_CHARS) || !boundedString(raw.why, MAX_DECISION_WHY_CHARS)) return false;
+		if (!stringList(raw.options, MAX_DECISION_OPTIONS, MAX_DECISION_OPTION_CHARS) || !optionalString(raw.recommendation, MAX_DECISION_QUESTION_CHARS)) return false;
+		if (raw.nodeId !== undefined && (typeof raw.nodeId !== "string" || !byId.has(raw.nodeId))) return false;
+		if (raw.status !== "open" && raw.status !== "answered") return false;
+		if (raw.status === "answered" ? !boundedString(raw.answer, MAX_DECISION_ANSWER_CHARS) : raw.answer !== undefined) return false;
+		if (!counter(raw.seq)) return false;
+	}
+
+	if (!counter(data.seq) || !counter(data.revision)) return false;
 	if (typeof data.pendingContext !== "boolean") return false;
-	if (!isPlainObject(data.spend) || !counter(data.spend.reviews) || !counter(data.spend.inputTokens) || !counter(data.spend.outputTokens)) return false;
-	if (data.flag !== undefined) {
-		if (!isPlainObject(data.flag) || (data.flag.kind !== "drift" && data.flag.kind !== "blocker") || typeof data.flag.note !== "string" || data.flag.note.length === 0 || charLen(data.flag.note) > MAX_NOTE_CHARS) return false;
-	}
+	if (!isPlainObject(data.spend) || !counter(data.spend.calls) || !counter(data.spend.inputTokens) || !counter(data.spend.outputTokens)) return false;
 	if (data.disabled !== undefined && typeof data.disabled !== "boolean") return false;
-	if (data.lastProgress !== undefined && !PROGRESS.includes(data.lastProgress as string)) return false;
 	try {
 		if (stateBytes(data as unknown as SmartTodoState) > MAX_STATE_BYTES) return false;
 	} catch {
@@ -431,6 +633,8 @@ function rootStatusForGoal(status: string): SmartTodoStatus {
 	}
 }
 
+/** Mirror the native goal onto the root. A new native goal starts a fresh map
+ *  with an EMPTY ledger: the ledger judge extracts the requirements. */
 export function syncGoal(
 	prev: SmartTodoState | undefined,
 	goal: { id: string; objective: string; status: string } | null,
@@ -448,11 +652,10 @@ export function syncGoal(
 		fail("goal must have non-empty id, objective and status");
 	}
 	const targetStatus = rootStatusForGoal(goal.status);
-	// The authoritative objective lives in native Goal. Reserve space for
-	// children and keep the same bounded projection across repeated events.
+	// The authoritative objective lives in native Goal; keep a bounded projection.
 	const objective = truncateToBytes(goal.objective, 1024);
 	// A different native goal id (or a plugin root being replaced by a native
-	// goal) must not inherit stale branches: start from a fresh root only.
+	// goal) must not inherit stale branches, requirements or decisions.
 	if (prev === undefined || prev.goal.source !== "native" || prev.goal.nativeGoalId !== goal.id) {
 		const state = emptyState();
 		const seq = prev ? prev.seq + 1 : 1;
@@ -460,28 +663,15 @@ export function syncGoal(
 		state.revision = prev ? prev.revision + 1 : 1;
 		state.goal = { source: "native", nativeGoalId: goal.id, text: objective };
 		state.goalHistory = [...(prev?.goalHistory.slice(-2) ?? []), { text: objective, seq, origin: "user" as const }];
-		if (prev) {
-			state.spend = prev.spend;
-			state.lastProposalId = prev.lastProposalId;
-		}
+		if (prev) state.spend = { ...prev.spend };
 		state.nodes = [makeRoot(objective, "user", seq, targetStatus)];
+		if (targetStatus === "completed") state.nodes[0].completedSeq = seq;
 		state.pendingContext = true;
-		let measure = measureState(state);
-		while (state.goalHistory.length > 1 && measure.working > MAX_STATE_WORKING_BYTES) {
-			state.goalHistory.shift();
-			measure = measureState(state);
-		}
-		if (measure.working > MAX_STATE_WORKING_BYTES) fail(`state would exceed ${MAX_STATE_WORKING_BYTES} bytes`);
-		if (measure.total > MAX_STATE_BYTES) fail(`state would exceed ${MAX_STATE_BYTES} bytes`);
+		ensureFits(state);
 		return state;
 	}
-	const root = findNode(prev, "t0");
-	if (!root) fail("previous state has no root node");
-	const changed =
-		prev.goal.text !== objective ||
-		root.title !== objective ||
-		root.status !== targetStatus ||
-		root.kind !== "goal";
+	const root = prev.nodes[0];
+	const changed = prev.goal.text !== objective || root.title !== objective || root.status !== targetStatus;
 	if (!changed) return prev;
 	const next = clone(prev);
 	const seq = next.seq + 1;
@@ -498,9 +688,66 @@ export function syncGoal(
 	return commit(next);
 }
 
+/** Book judge usage. Not a content change: no revision bump, no recap. */
+export function chargeSpend(prev: SmartTodoState, usage: { inputTokens?: number; outputTokens?: number }): SmartTodoState {
+	const next = clone(prev);
+	const add = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
+	next.spend = {
+		calls: next.spend.calls + 1,
+		inputTokens: Math.min(Number.MAX_SAFE_INTEGER, next.spend.inputTokens + add(usage?.inputTokens)),
+		outputTokens: Math.min(Number.MAX_SAFE_INTEGER, next.spend.outputTokens + add(usage?.outputTokens)),
+	};
+	return next;
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+export function openWork(state: SmartTodoState): SmartTodoOpenWork {
+	return {
+		nodes: state.nodes.filter((n) => n.id !== "t0" && (n.status === "pending" || n.status === "in_progress" || n.status === "blocked")).map((n) => n.id),
+		undecided: state.nodes.filter((n) => isUndecided(n.status)).map((n) => n.id),
+		requirements: state.requirements.filter((r) => r.status === "open").map((r) => r.id),
+		decisions: state.decisions.filter((d) => d.status === "open").map((d) => d.id),
+	};
+}
+
+/** What still stands between the map and goal completion, by id. Empty = the
+ *  goal may complete. Text is escaped and bounded (it reaches the model). */
+export function completionBlockers(state: SmartTodoState): string[] {
+	const out: string[] = [];
+	for (const r of state.requirements) {
+		if (r.status === "open") out.push(`requirement ${r.id} is not met: ${brief(r.text, 160)}${r.ownerCheck ? " (needs the owner's check)" : ""}`);
+	}
+	for (const n of state.nodes) {
+		if (isUndecided(n.status)) out.push(`node ${n.id} is ${n.status} and undecided (accept or reject it with decide): ${brief(n.title, 160)}`);
+	}
+	for (const n of state.nodes) {
+		if (n.id !== "t0" && isOpen(n.status) && !isUndecided(n.status)) out.push(`node ${n.id} is ${n.status}: ${brief(n.title, 160)}`);
+	}
+	for (const d of state.decisions) {
+		if (d.status === "open") out.push(`owner decision ${d.id} is unanswered: ${brief(d.question, 160)}`);
+	}
+	return out;
+}
+
+/** Root → node, inclusive. Empty for an unknown id. */
+export function lineage(state: SmartTodoState, nodeId: string): SmartTodoNode[] {
+	const out: SmartTodoNode[] = [];
+	let cursor = findNode(state, nodeId);
+	while (cursor) {
+		out.unshift(cursor);
+		cursor = cursor.parentId ? findNode(state, cursor.parentId) : undefined;
+	}
+	return out;
+}
+
 // ---------------------------------------------------------------------------
 // mutate
 // ---------------------------------------------------------------------------
+
+const NODE_FIELDS = ["title", "kind", "purpose", "acceptance", "serves", "parentId", "ownerCheck", "priority"] as const;
 
 export function mutate(
 	prev: SmartTodoState | undefined,
@@ -513,21 +760,22 @@ export function mutate(
 	if (origin !== "agent" && origin !== "user") fail("origin must be agent or user");
 	if (!isPlainObject(params) || !isNonEmptyString(params.op)) fail("params.op must be a non-empty string");
 	const op = params.op;
-	if (op !== "view" && prev === undefined && op !== "init") fail(`cannot ${op} before init`);
 	if (prev === undefined && op === "view") fail("no Smart TODO state to view");
+	if (prev === undefined && op !== "init") fail(`cannot ${op} before init`);
+	if (USER_ONLY_OPS.includes(op) && origin !== "user") {
+		fail(`${op} is the owner's call: the agent cannot ${op === "answer" ? "answer an owner decision" : "waive or edit a requirement"}`);
+	}
+	const state = prev as SmartTodoState;
 
 	switch (op) {
-		case "view": {
+		case "view":
 			rejectUnknown(params, ["op"]);
-			return prev as SmartTodoState;
-		}
-		case "init": {
+			return state;
+		case "init":
 			return mutateInit(prev, params, limits, origin, requestExcerpt);
-		}
 		case "add": {
-			rejectUnknown(params, ["op", "title", "ref", "parentId", "kind", "rationale", "priority"]);
-			const item = parseBatchItem(params, "add");
-			const next = clone(prev as SmartTodoState);
+			const item = parseSpec(state, params, "add", { allowed: ["op", ...NODE_FIELDS] });
+			const next = clone(state);
 			appendBatch(next, [item], origin, limits, next.seq + 1);
 			return commit(next);
 		}
@@ -537,14 +785,50 @@ export function mutate(
 		case "start":
 		case "reopen":
 		case "focus":
-		case "note": {
-			return mutateNodeOp(prev as SmartTodoState, params, op);
+		case "note":
+			return mutateNodeOp(state, params, op, origin);
+		case "report": {
+			rejectUnknown(params, ["op", "id", "result", "evidence", "method", "caveats", "discoveries"]);
+			const node = requireNode(state, params.id);
+			if (isUndecided(node.status)) fail(`cannot report on ${node.id}: it is ${node.status}, decide it first`);
+			for (const field of ["result", "evidence", "method"] as const) {
+				if (!isNonEmptyString(params[field])) fail(`report ${field} is required`);
+			}
+			return storeReport(state, node.id, normalizeReport(params), limits).state;
 		}
-		case "confirm": {
-			rejectUnknown(params, ["op", "id", "accept"]);
-			const proposalId = checkString(params.id, "id", 200, true);
-			if (typeof params.accept !== "boolean") fail("accept must be a boolean");
-			return mutateConfirm(prev as SmartTodoState, proposalId, params.accept);
+		case "decide":
+			return mutateDecide(state, params);
+		case "req_add":
+		case "req_met":
+		case "req_waive":
+		case "req_edit":
+			return mutateRequirement(state, params, op, origin);
+		case "owner": {
+			rejectUnknown(params, ["op", "question", "why", "options", "recommendation", "nodeId"]);
+			const question = checkString(params.question, "question", MAX_DECISION_QUESTION_CHARS, true);
+			const why = checkString(params.why, "why", MAX_DECISION_WHY_CHARS, true);
+			const recommendation = checkString(params.recommendation, "recommendation", MAX_DECISION_QUESTION_CHARS, false);
+			const options = parseOptions(params.options, false);
+			const nodeId = params.nodeId === undefined ? undefined : requireNode(state, params.nodeId).id;
+			// Re-asking an open question is a no-op, not a second decision.
+			if (duplicateDecision(state, question)) return state;
+			if (state.decisions.length >= MAX_DECISIONS) fail(`too many owner decisions (max ${MAX_DECISIONS})`);
+			const next = clone(state);
+			pushDecision(next, { question, why, options, recommendation, nodeId }, next.seq + 1);
+			return commit(next);
+		}
+		case "answer": {
+			rejectUnknown(params, ["op", "id", "answer"]);
+			const id = checkString(params.id, "id", MAX_REF_CHARS, true);
+			const answer = checkString(params.answer, "answer", MAX_DECISION_ANSWER_CHARS, true);
+			const decision = state.decisions.find((d) => d.id === id);
+			if (!decision) fail(`unknown owner decision id: ${id}`);
+			if (decision.status !== "open") fail(`owner decision ${id} is already answered`);
+			const next = clone(state);
+			const target = next.decisions.find((d) => d.id === id) as SmartTodoOwnerDecision;
+			target.status = "answered";
+			target.answer = answer;
+			return commit(next);
 		}
 		default:
 			return fail(`unknown op: ${op}`);
@@ -560,360 +844,833 @@ function mutateInit(
 ): SmartTodoState {
 	rejectUnknown(params, ["op", "goal", "items"]);
 	// requestExcerpt is a trusted function argument only — never a tool param.
-	const goalText = params.goal !== undefined ? checkString(params.goal, "goal", MAX_STATE_BYTES, true) : undefined;
+	const goalText = params.goal !== undefined ? checkString(params.goal, "goal", 4000, true) : undefined;
 	if (requestExcerpt !== undefined && typeof requestExcerpt !== "string") fail("requestExcerpt must be a string");
-	const excerpt = requestExcerpt;
-	const cleanExcerpt = excerpt && excerpt.trim().length > 0 ? redactExcerpt(excerpt.trim()) : undefined;
+	const cleanExcerpt = requestExcerpt && requestExcerpt.trim().length > 0 ? redactExcerpt(requestExcerpt.trim()) : undefined;
+	if (params.items !== undefined && !Array.isArray(params.items)) fail("items must be an array");
+	const rawItems = (params.items ?? []) as unknown[];
+	const parseItems = (state: SmartTodoState) => rawItems.map((raw) => parseSpec(state, raw, "init item", { allowed: ["ref", ...NODE_FIELDS] }));
 
-	let items: BatchItem[] = [];
-	if (params.items !== undefined) {
-		if (!Array.isArray(params.items)) fail("items must be an array");
-		items = params.items.map((raw) => parseBatchItem(raw, "init"));
-	}
-
-	if (prev === undefined) {
+	const root = prev?.nodes[0];
+	// No state yet, or a terminated native goal being replaced by a plugin map.
+	if (prev === undefined || (goalText !== undefined && prev.goal.source === "native" && isTerminal((root as SmartTodoNode).status))) {
 		if (goalText === undefined) fail("init requires a goal when no state exists");
 		const state = emptyState();
-		const seq = 1;
+		const seq = prev ? prev.seq + 1 : 1;
 		state.seq = seq;
-		state.revision = 1;
+		state.revision = prev ? prev.revision + 1 : 1;
 		state.goal = { source: "plugin", text: goalText, ...(cleanExcerpt ? { requestExcerpt: cleanExcerpt } : {}) };
-		state.goalHistory = [{ text: goalText, seq, origin }];
+		state.goalHistory = [...(prev?.goalHistory ?? []), { text: goalText, seq, origin }].slice(-20);
+		if (prev) state.spend = { ...prev.spend };
 		state.nodes = [makeRoot(goalText, origin, seq, "in_progress")];
+		const items = parseItems(state);
 		if (items.length > 0) appendBatch(state, items, origin, limits, seq);
 		state.pendingContext = true;
 		ensureFits(state);
 		return state;
 	}
 
-	const root = findNode(prev, "t0");
-	if (!root) fail("previous state has no root node");
-	// A terminated native goal may be replaced by a fresh plugin map.
-	if (goalText !== undefined && prev.goal.source === "native" && isTerminal(root.status)) {
-		const state = emptyState();
-		const seq = prev.seq + 1;
-		state.seq = seq;
-		state.revision = prev.revision + 1;
-		state.goal = { source: "plugin", text: goalText, ...(cleanExcerpt ? { requestExcerpt: cleanExcerpt } : {}) };
-		state.goalHistory = [...prev.goalHistory, { text: goalText, seq, origin }].slice(-20);
-		state.spend = prev.spend;
-		state.lastProposalId = prev.lastProposalId;
-		state.nodes = [makeRoot(goalText, origin, seq, "in_progress")];
-		if (items.length > 0) appendBatch(state, items, origin, limits, seq);
-		state.pendingContext = true;
-		ensureFits(state);
-		return state;
-	}
 	if (goalText !== undefined && prev.goal.source === "native" && goalText !== prev.goal.text) {
 		fail("cannot overwrite a native goal with init; change it with the native goal control");
 	}
-	if (goalText === undefined && items.length === 0 && cleanExcerpt === undefined) return prev;
+	const items = parseItems(prev);
 	const next = clone(prev);
 	const seq = next.seq + 1;
 	if (goalText !== undefined && goalText !== prev.goal.text) {
 		next.goal = { ...next.goal, text: goalText };
 		next.goalHistory = [...next.goalHistory, { text: goalText, seq, origin }].slice(-20);
-		const nextRoot = findNode(next, "t0") as SmartTodoNode;
-		nextRoot.title = goalText;
-		nextRoot.updatedSeq = seq;
+		next.nodes[0].title = goalText;
+		next.nodes[0].updatedSeq = seq;
 	}
-	if (cleanExcerpt !== undefined && cleanExcerpt !== prev.goal.requestExcerpt) {
-		next.goal = { ...next.goal, requestExcerpt: cleanExcerpt };
-	}
+	if (cleanExcerpt !== undefined) next.goal = { ...next.goal, requestExcerpt: cleanExcerpt };
 	if (items.length > 0) appendBatch(next, items, origin, limits, seq);
-	if (sameContent(prev, next)) return prev;
-	return commit(next);
+	return settle(prev, next);
 }
 
 function requireNode(state: SmartTodoState, id: unknown): SmartTodoNode {
-	const nodeId = checkString(id, "id", 200, true);
+	const nodeId = checkString(id, "id", MAX_REF_CHARS, true);
 	const node = findNode(state, nodeId);
 	if (!node) fail(`unknown node id: ${nodeId}`);
 	return node;
 }
 
-function autoCloseParents(next: SmartTodoState, startParentId: string | null, seq: number): void {
-	// Closing the last open child closes a non-root parent.
-	let parentId = startParentId;
-	while (parentId !== null && parentId !== "t0") {
-		const parent = findNode(next, parentId);
-		if (!parent || !isOpen(parent.status)) break;
-		const siblings = childrenOf(next, parentId);
-		if (siblings.length === 0 || !siblings.every((c) => isTerminal(c.status))) break;
-		parent.status = "completed";
-		parent.completedSeq = seq;
-		parent.updatedSeq = seq;
-		if (next.focus === parentId) next.focus = null;
-		parentId = parent.parentId;
-	}
-}
-
-function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op: string): SmartTodoState {
-	rejectUnknown(params, op === "note" ? ["op", "id", "text", "priority"] : ["op", "id", "evidence", "rationale", "priority"]);
+function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op: string, origin: "agent" | "user"): SmartTodoState {
+	const fields: Record<string, string[]> = {
+		done: ["evidence"], drop: ["rationale", "evidence"], block: ["rationale"],
+		start: [], reopen: [], focus: [], note: ["text"],
+	};
+	rejectUnknown(params, ["op", "id", "priority", ...fields[op]]);
 	const node = requireNode(prev, params.id);
 	if (node.id === "t0" && op !== "note" && op !== "focus" && prev.goal.source === "native") {
 		fail("the native root is read-only: use `goal` complete or the goal control");
 	}
 	if (node.id !== "t0" && isTerminal(prev.nodes[0].status)) fail("the goal is closed");
-	const seq = prev.seq + 1;
+	const undecided = (verb: string) => {
+		if (isUndecided(node.status)) fail(`cannot ${verb} ${node.id}: it is ${node.status} — accept or reject it with decide first`);
+	};
+	const priority = checkPriority(params.priority);
+	const next = clone(prev);
+	const seq = next.seq + 1;
+	const target = findNode(next, node.id) as SmartTodoNode;
+	target.updatedSeq = seq;
+	if (priority) target.priority = priority;
 
 	switch (op) {
 		case "focus": {
 			if (isTerminal(node.status)) fail(`cannot focus ${node.id}: node is ${node.status}`);
-			if (prev.focus === node.id && params.priority === undefined) return prev;
-			const next = clone(prev);
+			undecided("focus");
 			next.focus = node.id;
-			const nextNode = findNode(next, node.id) as SmartTodoNode;
-			applyPriorityOnly(nextNode, params, seq);
-			if (sameContent(prev, next)) return prev;
-			return commit(next);
+			break;
 		}
-		case "done": {
-			if (node.status === "completed") {
-				// Allow a priority-only update on an already-completed node.
-				if (params.priority === undefined && params.evidence === undefined && params.rationale === undefined) return prev;
-				const next = clone(prev);
-				applyMeta(findNode(next, node.id) as SmartTodoNode, params, seq);
-				return commit(next);
-			}
-			if (node.status === "dropped") fail(`cannot complete ${node.id}: node is dropped`);
-			const openDescendants = descendantsOf(prev, node.id).filter((d) => isOpen(d.status));
-			if (openDescendants.length > 0) {
-				fail(`cannot complete ${node.id}: open descendants ${openDescendants.map((d) => d.id).join(", ")}`);
-			}
-			const next = clone(prev);
-			const nextNode = findNode(next, node.id) as SmartTodoNode;
-			applyMeta(nextNode, params, seq);
-			nextNode.status = "completed";
-			nextNode.completedSeq = seq;
-			nextNode.updatedSeq = seq;
-			if (next.focus === node.id) next.focus = null;
-			autoCloseParents(next, node.parentId, seq);
-			return commit(next);
-		}
-		case "drop": {
-			if (node.status === "dropped") {
-				if (params.priority === undefined && params.evidence === undefined) return prev;
-				const next = clone(prev);
-				applyMeta(findNode(next, node.id) as SmartTodoNode, params, seq);
-				return commit(next);
-			}
-			if (node.status === "completed") fail(`cannot drop ${node.id}: node is completed`);
-			const rationale = checkString(params.rationale, "rationale", MAX_NOTE_CHARS, true);
-			const next = clone(prev);
-			const dropTargets = [findNode(next, node.id) as SmartTodoNode, ...descendantsOf(next, node.id).filter((d) => isOpen(d.status))];
-			for (const target of dropTargets) {
-				target.status = "dropped";
-				delete target.completedSeq;
-				target.updatedSeq = seq;
-				if (target.id === node.id) target.rationale = rationale;
-				if (next.focus === target.id) next.focus = null;
-			}
-			if (params.evidence !== undefined) (findNode(next, node.id) as SmartTodoNode).evidence = checkString(params.evidence, "evidence", MAX_NOTE_CHARS, true);
-			applyPriorityOnly(findNode(next, node.id) as SmartTodoNode, params, seq);
-			autoCloseParents(next, node.parentId, seq);
-			return commit(next);
+		case "start": {
+			if (node.id === "t0") fail("cannot start the root: it follows the native/plugin goal");
+			if (isTerminal(node.status)) fail(`cannot start ${node.id}: node is ${node.status} (reopen it first)`);
+			undecided("start");
+			target.status = "in_progress";
+			break;
 		}
 		case "block": {
 			// `start` refuses the root, so a blocked root could never resume.
 			if (node.id === "t0") fail("cannot block the root: it follows the native/plugin goal");
 			if (isTerminal(node.status)) fail(`cannot block ${node.id}: node is ${node.status}`);
-			if (node.status === "blocked" && params.evidence === undefined && params.rationale === undefined && params.priority === undefined) return prev;
-			const next = clone(prev);
-			const nextNode = findNode(next, node.id) as SmartTodoNode;
-			applyMeta(nextNode, params, seq);
-			nextNode.status = "blocked";
-			nextNode.updatedSeq = seq;
-			return commit(next);
+			undecided("block");
+			target.rationale = checkString(params.rationale, "rationale", MAX_RATIONALE_CHARS, true);
+			target.status = "blocked";
+			break;
 		}
-		case "start": {
-			if (node.id === "t0") fail("cannot start the root: it follows the native/plugin goal");
-			if (isTerminal(node.status)) fail(`cannot start ${node.id}: node is ${node.status}`);
-			if (node.status === "in_progress" && params.evidence === undefined && params.rationale === undefined && params.priority === undefined) return prev;
-			const next = clone(prev);
-			const nextNode = findNode(next, node.id) as SmartTodoNode;
-			applyMeta(nextNode, params, seq);
-			nextNode.status = "in_progress";
-			nextNode.updatedSeq = seq;
-			return commit(next);
+		case "done": {
+			if (node.status === "dropped") fail(`cannot complete ${node.id}: node is dropped (reopen it first)`);
+			undecided("complete");
+			if (node.status === "completed") {
+				if (params.evidence !== undefined) target.evidence = checkString(params.evidence, "evidence", MAX_EVIDENCE_CHARS, true);
+				break;
+			}
+			// A level is never closed on "the task finished": say what proves it.
+			target.evidence = checkString(params.evidence, "evidence", MAX_EVIDENCE_CHARS, true);
+			const openDescendants = descendantsOf(prev, node.id).filter((d) => isOpen(d.status));
+			if (openDescendants.length > 0) {
+				fail(`cannot complete ${node.id}: open descendants ${openDescendants.map((d) => `${d.id} (${d.status})`).join(", ")}`);
+			}
+			if (node.ownerCheck && origin === "agent" && !prev.decisions.some((d) => d.nodeId === node.id && d.status === "answered")) {
+				fail(`cannot complete ${node.id}: it needs the owner's check — prepare the material, file it with owner {nodeId: "${node.id}"} and wait for the answer`);
+			}
+			if (node.id === "t0") {
+				const blockers = completionBlockers(prev);
+				if (blockers.length > 0) fail(`cannot complete the goal: ${blockers.join("; ")}`);
+			}
+			target.status = "completed";
+			target.completedSeq = seq;
+			// No auto-close: the parent level needs its own `done` or acceptance.
+			break;
+		}
+		case "drop": {
+			if (node.status === "completed") fail(`cannot drop ${node.id}: node is completed (reopen it first)`);
+			if (params.evidence !== undefined) target.evidence = checkString(params.evidence, "evidence", MAX_EVIDENCE_CHARS, true);
+			if (node.status === "dropped") {
+				if (params.rationale !== undefined) target.rationale = checkString(params.rationale, "rationale", MAX_RATIONALE_CHARS, true);
+				break;
+			}
+			target.rationale = checkString(params.rationale, "rationale", MAX_RATIONALE_CHARS, true);
+			dropBranch(next, target, seq);
+			break;
 		}
 		case "reopen": {
-			if (!isTerminal(node.status)) return prev; // reopening an open node is a no-op
-			const next = clone(prev);
-			const reopened = [findNode(next, node.id) as SmartTodoNode];
-			let parentId = node.parentId;
-			while (parentId !== null && parentId !== "t0") {
-				const parent = findNode(next, parentId);
-				if (!parent) break;
-				if (isTerminal(parent.status)) reopened.push(parent);
-				parentId = parent.parentId;
+			if (!isTerminal(node.status)) break; // reopening an open node is a no-op
+			let cursor: SmartTodoNode | undefined = target;
+			while (cursor) {
+				if (isTerminal(cursor.status)) {
+					cursor.status = cursor.parentId ? "pending" : "in_progress";
+					delete cursor.completedSeq;
+					cursor.updatedSeq = seq;
+				}
+				cursor = cursor.parentId && cursor.parentId !== "t0" ? findNode(next, cursor.parentId) : undefined;
 			}
-			for (const target of reopened) {
-				target.status = target.parentId ? "pending" : "in_progress";
-				delete target.completedSeq;
-				target.updatedSeq = seq;
-			}
-			applyMeta(reopened[0], params, seq);
-			return commit(next);
+			break;
 		}
 		case "note": {
-			const text = checkString(params.text, "text", MAX_NOTE_CHARS, true);
-			if (node.evidence === text && params.priority === undefined) return prev;
-			const next = clone(prev);
-			const nextNode = findNode(next, node.id) as SmartTodoNode;
-			nextNode.evidence = text;
-			nextNode.updatedSeq = seq;
-			applyPriorityOnly(nextNode, params, seq);
-			return commit(next);
+			target.evidence = checkString(params.text, "text", MAX_EVIDENCE_CHARS, true);
+			break;
 		}
 		default:
 			return fail(`unknown op: ${op}`);
 	}
+	return settle(prev, next);
 }
 
-function mutateConfirm(prev: SmartTodoState, proposalId: string, accept: boolean): SmartTodoState {
-	const proposal = prev.proposals.find((p) => p.id === proposalId);
-	if (!proposal) fail(`unknown proposal id: ${proposalId}`);
-	const draft = { ...prev, proposals: prev.proposals.filter(p => p.id !== proposalId) };
-	if (!accept) return commit(draft);
-	const args: Record<string, unknown> = { op: proposal.op, id: proposal.nodeId };
-	if (proposal.evidence) args[proposal.op === "drop" ? "rationale" : "evidence"] = proposal.evidence;
-	const next = mutateNodeOp(draft, args, proposal.op);
-	return next === draft ? commit(draft) : next;
+function dropBranch(next: SmartTodoState, target: SmartTodoNode, seq: number): void {
+	for (const node of [target, ...descendantsOf(next, target.id).filter((d) => isOpen(d.status))]) {
+		node.status = "dropped";
+		delete node.completedSeq;
+		node.updatedSeq = seq;
+	}
 }
 
-// ---------------------------------------------------------------------------
-// applyReview
-// ---------------------------------------------------------------------------
-
-export function applyReview(prev: SmartTodoState, output: unknown, limits: Limits): SmartTodoState {
-	if (prev === undefined) fail("cannot apply a review without state");
-	checkLimits(limits);
-	if (!isPlainObject(output)) fail("review output must be an object");
-	rejectUnknown(output, ["progress", "focus", "apply", "propose", "flag"]);
-
-	if (typeof output.progress !== "string" || !PROGRESS.includes(output.progress)) fail("invalid progress");
-	if (output.focus !== null && !isNonEmptyString(output.focus)) fail("focus must be a node id or null");
-	if (!Array.isArray(output.apply) || !Array.isArray(output.propose) || !isPlainObject(output.flag)) fail("incomplete review");
-	if (typeof output.flag.note !== "string" || charLen(output.flag.note) > MAX_NOTE_CHARS) fail("invalid flag note");
+function mutateDecide(prev: SmartTodoState, params: Record<string, unknown>): SmartTodoState {
+	rejectUnknown(params, ["op", "decisions"]);
+	if (!Array.isArray(params.decisions) || params.decisions.length === 0) fail("decisions must be a non-empty array of {id, accept, reason?}");
+	const seen = new Set<string>();
+	const parsed = params.decisions.map((raw) => {
+		if (!isPlainObject(raw)) fail("each decision must be an object {id, accept, reason?}");
+		rejectUnknown(raw, ["id", "accept", "reason"]);
+		const id = checkString(raw.id, "decision id", MAX_REF_CHARS, true);
+		if (seen.has(id)) fail(`duplicate decision for ${id}`);
+		seen.add(id);
+		if (typeof raw.accept !== "boolean") fail(`decision ${id}: accept must be a boolean`);
+		const why = checkString(raw.reason, `decision ${id} reason`, MAX_RATIONALE_CHARS, false);
+		if (!raw.accept && why === undefined) fail(`decision ${id}: rejecting requires a reason`);
+		return { id, accept: raw.accept, why };
+	});
 	const next = clone(prev);
 	const seq = next.seq + 1;
-	let changed = false;
-	const progress = output.progress as SmartTodoProgress;
-	let refToId = new Map<string, string>();
-
-	if (progress !== prev.lastProgress) {
-		next.lastProgress = progress;
-		changed = true;
-	}
-
-	{
-		rejectUnknown(output.flag, ["kind", "note"]);
-		const kind = output.flag.kind;
-		if (kind === "none") {
-			if (next.flag !== undefined) {
-				delete next.flag;
-				changed = true;
-			}
-		} else if (kind === "drift" || kind === "blocker") {
-			const note = checkString(output.flag.note, "flag note", MAX_NOTE_CHARS, true);
-			if (next.flag?.kind !== kind || next.flag?.note !== note) {
-				next.flag = { kind, note };
-				changed = true;
-			}
-		} else {
-			fail("flag.kind must be none, drift or blocker");
+	// Parents first, so a parent and its child can be accepted in one batch.
+	for (const item of [...parsed].sort((a, b) => depthOf(a.id) - depthOf(b.id))) {
+		const node = findNode(next, item.id);
+		if (!node) fail(`unknown node id: ${item.id}`);
+		if (!isUndecided(node.status)) fail(`cannot decide ${item.id}: node is ${node.status}, not candidate/proposed`);
+		node.updatedSeq = seq;
+		if (!item.accept) {
+			node.rationale = item.why as string;
+			dropBranch(next, node, seq);
+			continue;
 		}
+		const parent = findNode(next, node.parentId as string) as SmartTodoNode;
+		if (isUndecided(parent.status)) fail(`cannot accept ${item.id}: decide its parent ${parent.id} first`);
+		if (isTerminal(parent.status)) fail(`cannot accept ${item.id}: parent ${parent.id} is ${parent.status} (reopen it first)`);
+		node.status = "pending";
 	}
-
-	{
-		if (output.apply.length > 10) fail("apply contains too many entries (max 10)");
-		const additions = output.apply.filter((e) => isPlainObject(e) && e.op === "add").length;
-		if (additions > 3) fail("at most 3 additions per review");
-		if (output.apply.length > 0) {
-			const adds: BatchItem[] = [];
-			const notes: { id: string; text: string }[] = [];
-			const noteTargets = new Set<string>();
-			for (const entry of output.apply) {
-				if (!isPlainObject(entry) || !isNonEmptyString(entry.op)) fail("apply entries need an op");
-				if (entry.op === "add") {
-					rejectUnknown(entry, ["op", "ref", "parentId", "title", "kind", "rationale", "priority"]);
-					adds.push(parseBatchItem(entry, "apply add"));
-				} else if (entry.op === "note") {
-					rejectUnknown(entry, ["op", "id", "text"]);
-					const id = checkString(entry.id, "note id", 200, true);
-					const text = checkString(entry.text, "note text", MAX_NOTE_CHARS, true);
-					if (noteTargets.has(id)) fail(`duplicate note for ${id}`);
-					notes.push({ id, text });
-					noteTargets.add(id);
-				} else {
-					fail(`reviewer apply may only add or note, not ${entry.op}`);
-				}
-			}
-			if (adds.length > 0) refToId = appendBatch(next, adds, "reviewer", limits, seq);
-			let notesChanged = false;
-			for (const note of notes) {
-				const targetId = refToId.get(note.id) ?? note.id;
-				const target = findNode(next, targetId);
-				if (!target) fail(`note references unknown node: ${note.id}`);
-				// Never overwrite evidence a human/agent already recorded.
-				if (target.evidence) continue;
-				target.evidence = note.text;
-				target.updatedSeq = seq;
-				notesChanged = true;
-			}
-			if (adds.length > 0 || notesChanged) changed = true;
-		}
-	}
-
-	if (output.focus !== null && !findNode(next, refToId.get(output.focus) ?? output.focus)) fail("unknown focus");
-	{
-		if (output.propose.length > 10) fail("propose contains too many entries (max 10)");
-		const planned: { op: SmartTodoProposal["op"]; nodeId: string; evidence?: string }[] = [];
-		const seen = new Set<string>(next.proposals.map((p) => `${p.op}:${p.nodeId}`));
-		for (const entry of output.propose) {
-			if (!isPlainObject(entry) || !isNonEmptyString(entry.op)) fail("propose entries need an op");
-			if (!PROPOSAL_OPS.includes(entry.op)) fail(`reviewer may only propose done, drop, start or focus, not ${entry.op}`);
-			rejectUnknown(entry, ["op", "id", "evidence"]);
-			const rawId = checkString(entry.id, "proposal id", 200, true);
-			if (entry.op === "drop" && !isNonEmptyString(entry.evidence)) fail("drop proposal requires evidence");
-			if (rawId === "t0") fail("reviewer cannot change the root");
-			const nodeId = refToId.get(rawId) ?? rawId;
-			const target = findNode(next, nodeId);
-			if (!target) fail(`proposal references unknown node: ${rawId}`);
-			const op = entry.op as SmartTodoProposal["op"];
-			// Stale proposals (already satisfied, or already filed) dedup away.
-			const satisfied =
-				(op === "done" && target.status === "completed") ||
-				(op === "start" && target.status === "in_progress") ||
-				(op === "focus" && next.focus === nodeId) ||
-				(op === "drop" && target.status === "dropped");
-			if (satisfied || seen.has(`${op}:${nodeId}`)) continue;
-			if (isTerminal(target.status)) fail(`cannot propose ${op} on ${nodeId}: node is ${target.status}`);
-			seen.add(`${op}:${nodeId}`);
-			planned.push({
-				op,
-				nodeId,
-				...(entry.evidence !== undefined ? { evidence: checkString(entry.evidence, "proposal evidence", MAX_NOTE_CHARS, true) } : {}),
-			});
-		}
-		if (planned.length > 0) {
-			for (const item of planned) {
-				next.proposals.push({ id: nextProposalId(next), op: item.op, nodeId: item.nodeId, ...(item.evidence !== undefined ? { evidence: item.evidence } : {}), seq });
-			}
-			changed = true;
-		}
-	}
-
-	if (!changed) return prev;
 	return commit(next);
 }
 
+function parseSource(raw: unknown): { kind: SmartTodoRequirement["source"]["kind"]; ref?: string } {
+	const value = typeof raw === "string" ? { kind: raw } : raw;
+	if (!isPlainObject(value) || !SOURCE_KINDS.includes(value.kind as string)) fail("source.kind must be one of goal, owner_message, document");
+	const ref = checkString(value.ref, "source.ref", MAX_REF_CHARS, false);
+	return { kind: value.kind as SmartTodoRequirement["source"]["kind"], ...(ref !== undefined && { ref }) };
+}
+
+function requireRequirement(state: SmartTodoState, id: unknown): SmartTodoRequirement {
+	const requirementId = checkString(id, "id", MAX_REF_CHARS, true);
+	const requirement = state.requirements.find((r) => r.id === requirementId);
+	if (!requirement) fail(`unknown requirement id: ${requirementId}`);
+	return requirement;
+}
+
+function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>, op: string, origin: "agent" | "user"): SmartTodoState {
+	const next = clone(prev);
+	const seq = next.seq + 1;
+	switch (op) {
+		case "req_add": {
+			rejectUnknown(params, ["op", "text", "quote", "source", "ownerCheck"]);
+			const text = checkString(params.text, "text", MAX_REQUIREMENT_TEXT_CHARS, true);
+			const quote = checkString(params.quote, "quote (the owner's verbatim words)", MAX_REQUIREMENT_QUOTE_CHARS, true);
+			const source = parseSource(params.source);
+			if (params.ownerCheck !== undefined && typeof params.ownerCheck !== "boolean") fail("ownerCheck must be a boolean");
+			const duplicate = prev.requirements.find((r) => normalizeKey(r.text) === normalizeKey(text));
+			if (duplicate) fail(`requirement already recorded as ${duplicate.id}`);
+			if (prev.requirements.length >= MAX_REQUIREMENTS) fail(`too many requirements (max ${MAX_REQUIREMENTS})`);
+			next.requirements.push({
+				id: nextSerialId("R", next.requirements), text, quote, source: { ...source, seq },
+				origin: origin === "user" ? "owner" : "agent", status: "open",
+				...(params.ownerCheck === true && { ownerCheck: true }),
+			});
+			break;
+		}
+		case "req_met": {
+			rejectUnknown(params, ["op", "id", "evidence", "nodes", "decisionId"]);
+			const requirement = requireRequirement(next, params.id);
+			if (requirement.status === "waived") fail(`requirement ${requirement.id} is waived`);
+			const evidence = checkString(params.evidence, "evidence", MAX_EVIDENCE_CHARS, true);
+			let nodes: string[] | undefined;
+			if (params.nodes !== undefined) {
+				if (!Array.isArray(params.nodes)) fail("nodes must be an array of node ids");
+				nodes = [...new Set(params.nodes.map((id) => requireNode(prev, id).id))];
+				const open = nodes.filter((id) => isOpen((findNode(prev, id) as SmartTodoNode).status));
+				if (open.length > 0) fail(`requirement ${requirement.id} cannot be met while its nodes are open: ${open.join(", ")}`);
+			}
+			if (requirement.ownerCheck && origin === "agent") {
+				// Only the owner can judge it: the agent must cite the owner's answer.
+				const decisionId = checkString(params.decisionId, "decisionId", MAX_REF_CHARS, false);
+				const decision = decisionId === undefined ? undefined : prev.decisions.find((d) => d.id === decisionId);
+				if (!decision || decision.status !== "answered") {
+					fail(`requirement ${requirement.id} needs the owner's check: file it with owner, then pass the answered decisionId`);
+				}
+			}
+			requirement.status = "met";
+			requirement.evidence = evidence;
+			if (nodes && nodes.length > 0) requirement.nodes = nodes;
+			break;
+		}
+		case "req_waive": {
+			rejectUnknown(params, ["op", "id", "reason"]);
+			const requirement = requireRequirement(next, params.id);
+			const why = checkString(params.reason, "reason", MAX_EVIDENCE_CHARS, false);
+			requirement.status = "waived";
+			if (why !== undefined) requirement.evidence = why;
+			break;
+		}
+		case "req_edit": {
+			rejectUnknown(params, ["op", "id", "text", "quote"]);
+			const requirement = requireRequirement(next, params.id);
+			const text = checkString(params.text, "text", MAX_REQUIREMENT_TEXT_CHARS, false);
+			const quote = checkString(params.quote, "quote", MAX_REQUIREMENT_QUOTE_CHARS, false);
+			if (text === undefined && quote === undefined) fail("req_edit needs text and/or quote");
+			if (text !== undefined) requirement.text = text;
+			if (quote !== undefined) requirement.quote = quote;
+			// The statement changed: earlier "met" evidence no longer proves it.
+			if (text !== undefined && requirement.status === "met") requirement.status = "open";
+			break;
+		}
+		default:
+			return fail(`unknown op: ${op}`);
+	}
+	return settle(prev, next);
+}
+
 // ---------------------------------------------------------------------------
-// recap
+// Owner decisions
 // ---------------------------------------------------------------------------
 
-/** Escape user/reviewer text for model-facing rendering: Cc/Cf chars become
+function parseOptions(raw: unknown, lenient: boolean): string[] {
+	if (raw === undefined || raw === null) return [];
+	if (!Array.isArray(raw)) fail("options must be an array of strings");
+	const out: string[] = [];
+	for (const option of raw) {
+		if (lenient) {
+			if (typeof option === "string" && option.trim().length > 0 && out.length < MAX_DECISION_OPTIONS) out.push(clip(option, MAX_DECISION_OPTION_CHARS));
+		} else {
+			out.push(checkString(option, "option", MAX_DECISION_OPTION_CHARS, true));
+		}
+	}
+	if (out.length > MAX_DECISION_OPTIONS) fail(`at most ${MAX_DECISION_OPTIONS} options`);
+	return out;
+}
+function duplicateDecision(state: SmartTodoState, question: string): SmartTodoOwnerDecision | undefined {
+	const key = normalizeKey(question);
+	return state.decisions.find((d) => d.status === "open" && normalizeKey(d.question) === key);
+}
+function pushDecision(
+	next: SmartTodoState,
+	fields: { question: string; why: string; options: string[]; recommendation?: string; nodeId?: string },
+	seq: number,
+): SmartTodoOwnerDecision {
+	const decision: SmartTodoOwnerDecision = {
+		id: nextSerialId("d", next.decisions), question: fields.question, why: fields.why, options: fields.options,
+		...(fields.recommendation !== undefined && { recommendation: fields.recommendation }),
+		...(fields.nodeId !== undefined && { nodeId: fields.nodeId }),
+		status: "open", seq,
+	};
+	next.decisions.push(decision);
+	return decision;
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+function normalizeReport(raw: Record<string, unknown>): SmartTodoReport {
+	const field = (value: unknown) => (typeof value === "string" ? clip(value, MAX_REPORT_FIELD_CHARS) : "");
+	const list = (value: unknown): string[] => {
+		const items = typeof value === "string" ? [value] : Array.isArray(value) ? value : [];
+		const out: string[] = [];
+		for (const item of items) {
+			if (typeof item !== "string" || item.trim().length === 0) continue;
+			const text = clip(item, MAX_REPORT_ITEM_CHARS);
+			if (!out.some((existing) => normalizeKey(existing) === normalizeKey(text))) out.push(text);
+		}
+		return out.slice(0, MAX_REPORT_ITEMS);
+	};
+	const id = (value: unknown) => (isNonEmptyString(value) ? clip(value, MAX_REF_CHARS) : undefined);
+	const ref = id(raw.ref);
+	const agentId = id(raw.agentId);
+	return {
+		result: field(raw.result), evidence: field(raw.evidence), method: field(raw.method),
+		caveats: list(raw.caveats), discoveries: list(raw.discoveries),
+		...(ref !== undefined && { ref }), ...(agentId !== undefined && { agentId }),
+	};
+}
+
+function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoReport, limits: Limits): { state: SmartTodoState; candidates: string[] } {
+	const draft = clone(prev);
+	const seq = draft.seq + 1;
+	const node = findNode(draft, nodeId) as SmartTodoNode;
+	node.report = report;
+	node.updatedSeq = seq;
+	// Caveats and discoveries are tracked work until someone judges them away.
+	const parentId = followUpParent(draft, nodeId, limits);
+	const created: string[] = [];
+	if (parentId !== undefined) {
+		const titles = new Set(draft.nodes.map((n) => normalizeKey(n.title)));
+		const items = [
+			...report.caveats.map((text) => ({ text, label: "caveat" })),
+			...report.discoveries.map((text) => ({ text, label: "discovery" })),
+		];
+		for (const item of items) {
+			if (draft.nodes.length >= limits.maxNodes) break;
+			const title = clip(item.text, MAX_TITLE_CHARS);
+			if (titles.has(normalizeKey(title))) continue;
+			titles.add(normalizeKey(title));
+			const spec: NodeSpec = { title, kind: "task", purpose: clip(`${item.label} reported by ${nodeId}: ${item.text}`, MAX_PURPOSE_CHARS) };
+			created.push(createNode(draft, parentId, spec, "candidate", "report", seq, { sourceNodeId: nodeId }).id);
+		}
+	}
+	// Under byte pressure the report outranks its candidates: shed the newest.
+	for (;;) {
+		try {
+			return { state: commit(clone(draft)), candidates: created };
+		} catch (error) {
+			const last = created.pop();
+			if (last === undefined) throw error;
+			draft.nodes = draft.nodes.filter((n) => n.id !== last);
+		}
+	}
+}
+
+/** Store a (subagent or main) report on a node and harvest its caveats and
+ *  discoveries as de-duplicated `candidate` nodes. Bounds, never rejects, an
+ *  over-long report; keeps as many candidates as the node cap allows. */
+export function applyReport(prev: SmartTodoState, nodeId: string, report: unknown, limits: Limits): { state: SmartTodoState; candidates: string[] } {
+	if (prev === undefined) fail("cannot apply a report without state");
+	checkLimits(limits);
+	if (!isPlainObject(report)) fail("report must be an object");
+	if (typeof nodeId !== "string" || !findNode(prev, nodeId)) fail(`unknown node id: ${String(nodeId)}`);
+	const clean = normalizeReport(report);
+	if (!clean.result && !clean.evidence && !clean.method && clean.caveats.length === 0 && clean.discoveries.length === 0) fail("report is empty");
+	return storeReport(prev, nodeId, clean, limits);
+}
+
+/** Track an unbound `task` dispatch: an in_progress task under `parentId`,
+ *  else the focus, else the root (first level that can take a child). */
+export function registerDispatch(prev: SmartTodoState, dispatch: { title: string; parentId?: string }, limits: Limits): { state: SmartTodoState; nodeId: string } {
+	if (prev === undefined) fail("cannot register a dispatch without state");
+	checkLimits(limits);
+	if (!isPlainObject(dispatch) || !isNonEmptyString(dispatch.title)) fail("dispatch title is required");
+	if (prev.nodes.length >= limits.maxNodes) fail(`map is full (maxNodes ${limits.maxNodes})`);
+	const next = clone(prev);
+	const seq = next.seq + 1;
+	let parentId: string | undefined;
+	for (const start of [dispatch.parentId, prev.focus, "t0"]) {
+		if (typeof start !== "string" || !findNode(next, start)) continue;
+		let cursor: string | null = start;
+		while (cursor !== null && parentError(next, cursor, limits)) cursor = findNode(next, cursor)?.parentId ?? null;
+		if (cursor !== null) {
+			parentId = cursor;
+			break;
+		}
+	}
+	if (parentId === undefined) fail(parentError(next, "t0", limits) ?? "no open parent for the dispatch");
+	const node = createNode(next, parentId, { title: clip(dispatch.title.replace(/\s+/gu, " "), MAX_TITLE_CHARS), kind: "task" }, "in_progress", "agent", seq);
+	return { state: commit(next), nodeId: node.id };
+}
+
+// ---------------------------------------------------------------------------
+// applyVerdict
+// ---------------------------------------------------------------------------
+
+interface VerdictContext {
+	next: SmartTodoState;
+	seq: number;
+	verdictId: string;
+	limits: Limits;
+	allowCreate: boolean;
+	applied: string[];
+	dropped: string[];
+	quotes: string[];
+	refs: Map<string, string>;
+	skippedRefs: Set<string>;
+}
+
+function overallReasoning(output: Record<string, unknown>): string {
+	return typeof output.reasoning === "string" ? clip(output.reasoning, MAX_VERDICT_REASONING_CHARS) : "";
+}
+function roomForNode(ctx: VerdictContext): void {
+	if (!ctx.allowCreate) fail("map is full (state byte cap)");
+	if (ctx.next.nodes.length >= ctx.limits.maxNodes) fail(`map is full (maxNodes ${ctx.limits.maxNodes})`);
+}
+
+function fileDecision(ctx: VerdictContext, raw: unknown, label: string, nodeId?: string, fallback: { question?: string; why?: string } = {}): string | undefined {
+	try {
+		if (!isPlainObject(raw)) fail("not an object");
+		const question = lenientString(raw.question ?? fallback.question, "question", MAX_DECISION_QUESTION_CHARS, true);
+		const why = lenientString(raw.why ?? fallback.why, "why", MAX_DECISION_WHY_CHARS, true);
+		const recommendation = lenientString(raw.recommendation, "recommendation", MAX_DECISION_QUESTION_CHARS, false);
+		const options = parseOptions(raw.options, true);
+		const duplicate = duplicateDecision(ctx.next, question);
+		if (duplicate) fail(`duplicate of open decision ${duplicate.id}`);
+		if (ctx.next.decisions.length >= MAX_DECISIONS) fail(`too many owner decisions (max ${MAX_DECISIONS})`);
+		const decision = pushDecision(ctx.next, { question, why, options, recommendation, nodeId }, ctx.seq);
+		ctx.applied.push(`${label}: filed owner decision ${decision.id}`);
+		return decision.id;
+	} catch (error) {
+		ctx.dropped.push(`${label}: ${reason(error)}`);
+		return undefined;
+	}
+}
+
+function applyGap(ctx: VerdictContext, raw: unknown, label: string, defaultParentId: string | undefined): boolean {
+	try {
+		const notes: string[] = [];
+		const spec = parseSpec(ctx.next, raw, "gap", { notes, requirePurpose: true });
+		if (spec.parentId !== undefined && ctx.skippedRefs.has(spec.parentId)) fail(`depends on skipped item ${clip(spec.parentId, 40)}`);
+		const parentId = spec.parentId !== undefined ? (ctx.refs.get(spec.parentId) ?? spec.parentId) : defaultParentId;
+		if (parentId === undefined) fail(isTerminal(ctx.next.nodes[0].status) ? "the goal is closed" : "no open parent");
+		const error = parentError(ctx.next, parentId, ctx.limits, true);
+		if (error) fail(error);
+		const key = normalizeKey(spec.title);
+		const duplicate = ctx.next.nodes.find((n) => isOpen(n.status) && normalizeKey(n.title) === key);
+		if (duplicate) fail(`duplicate of open node ${duplicate.id}`);
+		roomForNode(ctx);
+		const node = createNode(ctx.next, parentId, spec, "proposed", "judge", ctx.seq, { verdictId: ctx.verdictId });
+		if (spec.ref) ctx.refs.set(spec.ref, node.id);
+		ctx.applied.push(`${label}: proposed ${node.id} under ${parentId}`);
+		for (const note of notes) ctx.dropped.push(`${label}: ${note}`);
+		return true;
+	} catch (error) {
+		if (isPlainObject(raw) && isNonEmptyString(raw.ref)) ctx.skippedRefs.add(raw.ref);
+		ctx.dropped.push(`${label}: ${reason(error)}`);
+		return false;
+	}
+}
+
+function applyTriage(ctx: VerdictContext, output: Record<string, unknown>): string {
+	const { next, seq } = ctx;
+	const list = [output.items, output.candidates, output.verdicts].find(Array.isArray) as unknown[] | undefined;
+	if (!list) {
+		ctx.dropped.push("triage: no items array");
+		return "not applied: no items";
+	}
+	const overall = overallReasoning(output);
+	type Item = { id: string; verdict: string; raw: Record<string, unknown> };
+	const pending: Item[] = [];
+	const batch = new Set<string>();
+	list.forEach((raw, index) => {
+		if (!isPlainObject(raw) || !isNonEmptyString(raw.id)) {
+			ctx.dropped.push(`triage #${index + 1}: item needs an id`);
+			return;
+		}
+		const id = raw.id;
+		const label = `triage ${clip(id, 40)}`;
+		const node = findNode(next, id);
+		if (!node) ctx.dropped.push(`${label}: unknown node`);
+		else if (batch.has(id)) ctx.dropped.push(`${label}: duplicate item`);
+		else if (node.status !== "candidate") ctx.dropped.push(`${label}: node is ${node.status}, not a candidate`);
+		else if (raw.verdict !== "required" && raw.verdict !== "not_required" && raw.verdict !== "owner") ctx.dropped.push(`${label}: invalid verdict`);
+		else {
+			batch.add(id);
+			pending.push({ id, verdict: raw.verdict, raw });
+		}
+	});
+	// Candidates that were in the list but did not survive validation still
+	// count as "skipped" for items that want to hang under them.
+	const mentioned = new Set(list.filter(isPlainObject).map((raw) => raw.id).filter(isNonEmptyString));
+	const outcome = new Map<string, string | null>(); // old id → new id when required, null otherwise
+	const count = { required: 0, not_required: 0, owner: 0 };
+
+	const applyItem = (item: Item, parentOverride: string | undefined): void => {
+		const label = `triage ${item.id}`;
+		const node = findNode(next, item.id) as SmartTodoNode;
+		const raw = item.raw;
+		try {
+			if (item.verdict === "not_required") {
+				const why = lenientString(raw.reasoning, "reasoning", MAX_RATIONALE_CHARS, false) ?? (overall ? clip(overall, MAX_RATIONALE_CHARS) : undefined);
+				if (why === undefined) fail("reasoning is required to drop a candidate");
+				node.status = "dropped";
+				node.rationale = why;
+				node.verdictId = ctx.verdictId;
+				node.updatedSeq = seq;
+				ctx.applied.push(`${label}: not required → dropped`);
+			} else if (item.verdict === "owner") {
+				const why = lenientString(raw.why ?? raw.reasoning, "reasoning", MAX_DECISION_WHY_CHARS, false) ?? (overall ? clip(overall, MAX_DECISION_WHY_CHARS) : undefined);
+				if (why === undefined) fail("reasoning is required to ask the owner");
+				const before = ctx.dropped.length;
+				const filed = fileDecision(ctx, raw, label, node.id, { question: node.title, why });
+				// An identical open question already covers it: still park the node.
+				if (filed === undefined && !ctx.dropped[before]?.includes("duplicate of open decision")) {
+					outcome.set(item.id, null);
+					return;
+				}
+				if (filed === undefined) ctx.dropped.length = before;
+				node.status = "blocked";
+				node.rationale = clip(`waiting for the owner: ${why}`, MAX_RATIONALE_CHARS);
+				node.verdictId = ctx.verdictId;
+				node.updatedSeq = seq;
+				if (filed === undefined) ctx.applied.push(`${label}: owner → blocked (decision already open)`);
+				else ctx.applied[ctx.applied.length - 1] = `${label}: owner → blocked, filed owner decision ${filed}`;
+			} else {
+				const notes: string[] = [];
+				const kind = raw.kind === undefined || raw.kind === null ? node.kind : checkKind(raw.kind);
+				const title = lenientString(raw.title, "title", MAX_TITLE_CHARS, false) ?? node.title;
+				const purpose = lenientString(raw.purpose, "purpose", MAX_PURPOSE_CHARS, false) ?? node.purpose;
+				if (purpose === undefined) fail("purpose is required");
+				const acceptance = lenientString(raw.acceptance, "acceptance", MAX_ACCEPTANCE_CHARS, false) ?? node.acceptance;
+				const serves = raw.serves === undefined || raw.serves === null ? node.serves : parseServes(next, raw.serves, notes);
+				const spec: NodeSpec = {
+					title, kind: kind as SmartTodoKind, purpose,
+					...(acceptance !== undefined && { acceptance }), ...(serves && { serves }), ...(node.ownerCheck && { ownerCheck: true }),
+				};
+				const targetParent = parentOverride ?? node.parentId as string;
+				if (targetParent === node.parentId) {
+					Object.assign(node, spec);
+					if (!serves) delete node.serves;
+					node.status = "proposed";
+					node.verdictId = ctx.verdictId;
+					node.updatedSeq = seq;
+					outcome.set(item.id, item.id);
+					ctx.applied.push(`${label}: required → proposed`);
+				} else {
+					if (targetParent === item.id) fail("a node cannot be its own parent");
+					const error = parentError(next, targetParent, ctx.limits, true);
+					if (error) fail(error);
+					roomForNode(ctx);
+					// Ids encode the parent and are never recycled: a re-parented
+					// candidate is re-issued under the new parent, the old id retires.
+					const moved = createNode(next, targetParent, spec, "proposed", node.origin, seq, { sourceNodeId: node.sourceNodeId, verdictId: ctx.verdictId });
+					node.status = "dropped";
+					node.rationale = `moved to ${moved.id} by triage ${ctx.verdictId}`;
+					node.verdictId = ctx.verdictId;
+					node.updatedSeq = seq;
+					outcome.set(item.id, moved.id);
+					ctx.applied.push(`${label}: required → proposed as ${moved.id} under ${targetParent}`);
+				}
+				for (const note of notes) ctx.dropped.push(`${label}: ${note}`);
+				count.required += 1;
+				return;
+			}
+			outcome.set(item.id, null);
+			count[item.verdict as "not_required" | "owner"] += 1;
+		} catch (error) {
+			outcome.set(item.id, null);
+			ctx.dropped.push(`${label}: ${reason(error)}`);
+		}
+	};
+
+	let queue = pending;
+	while (queue.length > 0) {
+		const waiting: Item[] = [];
+		for (const item of queue) {
+			const wanted = item.verdict === "required" && isNonEmptyString(item.raw.parentId) ? item.raw.parentId : undefined;
+			if (wanted === undefined || !mentioned.has(wanted) || wanted === item.id) {
+				applyItem(item, wanted);
+			} else if (outcome.has(wanted)) {
+				const parent = outcome.get(wanted);
+				if (parent) applyItem(item, parent);
+				else {
+					outcome.set(item.id, null);
+					ctx.dropped.push(`triage ${item.id}: parent ${wanted} was skipped or not required`);
+				}
+			} else if (!batch.has(wanted)) {
+				outcome.set(item.id, null);
+				ctx.dropped.push(`triage ${item.id}: parent ${wanted} was skipped`);
+			} else {
+				waiting.push(item);
+			}
+		}
+		if (waiting.length === queue.length) {
+			for (const item of waiting) ctx.dropped.push(`triage ${item.id}: circular parent reference`);
+			break;
+		}
+		queue = waiting;
+	}
+	return `${count.required} required, ${count.not_required} not required, ${count.owner} for the owner`;
+}
+
+function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, subject: string | undefined): string {
+	const { next, seq } = ctx;
+	const node = subject === undefined ? undefined : findNode(next, subject);
+	if (!node) {
+		ctx.dropped.push(`acceptance: unknown node ${subject === undefined ? "(no subject)" : clip(subject, 40)}`);
+		return "not applied: unknown node";
+	}
+	const label = `acceptance ${node.id}`;
+	if (typeof output.achieved !== "boolean") {
+		ctx.dropped.push(`${label}: achieved must be a boolean`);
+		return "not applied: invalid output";
+	}
+	const gaps = Array.isArray(output.gaps) ? output.gaps : [];
+	const owner = isPlainObject(output.owner) ? output.owner : undefined;
+	const method = output.method_ok === false ? "; the method does not measure what the purpose asks" : "";
+	if (output.achieved && gaps.length === 0 && !owner) {
+		const openDescendants = descendantsOf(next, node.id).filter((d) => isOpen(d.status));
+		const refusal =
+			node.id === "t0" ? "the root closes only through goal completion" :
+			isTerminal(node.status) ? `node is already ${node.status}` :
+			isUndecided(node.status) ? `node is ${node.status}, not accepted yet` :
+			openDescendants.length > 0 ? `open descendants ${openDescendants.map((d) => d.id).join(", ")}` :
+			node.ownerCheck ? "the node needs the owner's check, a judge cannot close it" : undefined;
+		if (refusal) {
+			ctx.dropped.push(`${label}: ${refusal}`);
+			return `achieved, not closed: ${refusal}${method}`;
+		}
+		node.status = "completed";
+		node.completedSeq = seq;
+		node.updatedSeq = seq;
+		node.verdictId = ctx.verdictId;
+		const reasoning = overallReasoning(output);
+		if (node.evidence === undefined && reasoning) node.evidence = clip(reasoning, MAX_EVIDENCE_CHARS);
+		ctx.applied.push(`${label}: achieved → completed`);
+		return `achieved${method}`;
+	}
+	if (output.achieved) ctx.dropped.push(`${label}: achieved=true contradicts its own gaps/owner question — node kept open`);
+	const parentId = followUpParent(next, node.id, ctx.limits);
+	let created = 0;
+	gaps.forEach((gap, index) => {
+		if (applyGap(ctx, gap, `${label} gap ${index + 1}`, parentId)) created += 1;
+	});
+	if (owner) fileDecision(ctx, owner, `${label} owner`, node.id);
+	return `not achieved: ${created} gap${created === 1 ? "" : "s"} proposed${owner ? ", owner decision needed" : ""}${method}`;
+}
+
+function applyStop(ctx: VerdictContext, output: Record<string, unknown>): string {
+	const verdict = output.verdict;
+	if (verdict !== "done" && verdict !== "continue" && verdict !== "owner") {
+		ctx.dropped.push("stop: invalid verdict");
+		return "not applied: invalid verdict";
+	}
+	const gaps = Array.isArray(output.gaps) ? output.gaps : [];
+	const decisions = Array.isArray(output.decisions) ? output.decisions : [];
+	let created = 0;
+	let filed = 0;
+	if (verdict === "done") {
+		if (gaps.length > 0) ctx.dropped.push("stop: gaps ignored on verdict done");
+	} else {
+		const parentId = followUpParent(ctx.next, "t0", ctx.limits);
+		gaps.forEach((gap, index) => {
+			if (applyGap(ctx, gap, `stop gap ${index + 1}`, parentId)) created += 1;
+		});
+	}
+	if (verdict === "owner") {
+		decisions.forEach((decision, index) => {
+			if (fileDecision(ctx, decision, `stop decision ${index + 1}`) !== undefined) filed += 1;
+		});
+	} else if (decisions.length > 0) {
+		ctx.dropped.push(`stop: decisions ignored on verdict ${verdict}`);
+	}
+	const step = typeof output.next === "string" && output.next.trim() ? ` — next: ${output.next.trim()}` : "";
+	if (verdict === "done") return `done${step}`;
+	if (verdict === "continue") return `continue: ${created} gap${created === 1 ? "" : "s"} proposed${step}`;
+	return `owner: ${filed} decision${filed === 1 ? "" : "s"} filed${created ? `, ${created} gap${created === 1 ? "" : "s"} proposed` : ""}${step}`;
+}
+
+function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, source: { kind: SmartTodoRequirement["source"]["kind"]; ref?: string }): string {
+	const { next, seq } = ctx;
+	const count = { add: 0, modify: 0, waive: 0, answers: 0 };
+	const each = (key: keyof typeof count, apply: (raw: Record<string, unknown>, quote: string) => string, name: (raw: Record<string, unknown>, index: number) => string) => {
+		const list = Array.isArray(output[key]) ? output[key] as unknown[] : [];
+		list.forEach((raw, index) => {
+			const label = `ledger ${key === "answers" ? "answer" : key} ${isPlainObject(raw) ? name(raw, index) : `#${index + 1}`}`;
+			try {
+				if (!isPlainObject(raw)) fail("not an object");
+				// Whether the quote really is the owner's words is checked upstream.
+				const quote = lenientString(raw.quote, "quote", MAX_REQUIREMENT_QUOTE_CHARS, true);
+				ctx.applied.push(`${label}: ${apply(raw, quote)}`);
+				if (ctx.quotes.length < MAX_VERDICT_QUOTES) ctx.quotes.push(quote);
+				count[key] += 1;
+			} catch (error) {
+				ctx.dropped.push(`${label}: ${reason(error)}`);
+			}
+		});
+	};
+	const byId = (raw: Record<string, unknown>, index: number) => (isNonEmptyString(raw.id) ? clip(raw.id, 20) : `#${index + 1}`);
+	const requirement = (raw: Record<string, unknown>): SmartTodoRequirement => {
+		const found = isNonEmptyString(raw.id) ? next.requirements.find((r) => r.id === raw.id) : undefined;
+		if (!found) fail("unknown requirement");
+		return found;
+	};
+
+	each("add", (raw, quote) => {
+		const text = lenientString(raw.text, "text", MAX_REQUIREMENT_TEXT_CHARS, true);
+		const duplicate = next.requirements.find((r) => normalizeKey(r.text) === normalizeKey(text));
+		if (duplicate) fail(`duplicate of ${duplicate.id}`);
+		if (next.requirements.length >= MAX_REQUIREMENTS) fail(`too many requirements (max ${MAX_REQUIREMENTS})`);
+		let itemSource = source;
+		if (raw.source !== undefined && raw.source !== null) itemSource = parseSource(raw.source);
+		const id = nextSerialId("R", next.requirements);
+		next.requirements.push({
+			id, text, quote, source: { ...itemSource, seq }, origin: "judge", status: "open",
+			...(raw.ownerCheck === true && { ownerCheck: true }),
+		});
+		return `added ${id}`;
+	}, (_raw, index) => `#${index + 1}`);
+	each("modify", (raw, quote) => {
+		const target = requirement(raw);
+		target.text = lenientString(raw.text, "text", MAX_REQUIREMENT_TEXT_CHARS, true);
+		target.quote = quote;
+		target.status = "open";
+		return "restated by the owner";
+	}, byId);
+	each("waive", (raw, quote) => {
+		const target = requirement(raw);
+		target.status = "waived";
+		target.evidence = clip(`waived by the owner: ${quote}`, MAX_EVIDENCE_CHARS);
+		return "waived by the owner";
+	}, byId);
+	each("answers", (raw) => {
+		const decision = isNonEmptyString(raw.decisionId) ? next.decisions.find((d) => d.id === raw.decisionId) : undefined;
+		if (!decision) fail("unknown owner decision");
+		if (decision.status !== "open") fail("decision is already answered");
+		decision.answer = lenientString(raw.answer, "answer", MAX_DECISION_ANSWER_CHARS, true);
+		decision.status = "answered";
+		return "answered";
+	}, (raw, index) => (isNonEmptyString(raw.decisionId) ? clip(raw.decisionId, 20) : `#${index + 1}`));
+	return `${count.add} added, ${count.modify} modified, ${count.waive} waived, ${count.answers} answered`;
+}
+
+/** Apply one judge output item by item. Invalid items (and items that depend
+ *  on them) land in `dropped`; everything else applies; a verdict record is
+ *  always appended. Only a non-object output throws. `meta.subject` is the
+ *  node a triage/acceptance verdict is about; `meta.source` tags ledger adds. */
+export function applyVerdict(
+	prev: SmartTodoState,
+	kind: SmartTodoVerdictKind,
+	output: unknown,
+	meta: { model?: string; subject?: string; source?: { kind: "goal" | "owner_message" | "document"; ref?: string } },
+	limits: Limits,
+): { state: SmartTodoState; applied: string[]; dropped: string[] } {
+	if (prev === undefined) fail("cannot apply a verdict without state");
+	checkLimits(limits);
+	if (!VERDICT_KINDS.includes(kind)) fail(`unknown verdict kind: ${String(kind)}`);
+	if (!isPlainObject(output)) fail("verdict output must be an object");
+	const info = isPlainObject(meta) ? meta : {};
+	const subject = isNonEmptyString(info.subject) ? clip(info.subject, MAX_REF_CHARS) : undefined;
+	const model = isNonEmptyString(info.model) ? clip(info.model, MAX_REF_CHARS) : undefined;
+	let source: { kind: SmartTodoRequirement["source"]["kind"]; ref?: string } = { kind: "owner_message" };
+	if (info.source !== undefined) source = parseSource(info.source);
+
+	const run = (allowCreate: boolean) => {
+		const next = clone(prev);
+		const ctx: VerdictContext = {
+			next, seq: next.seq + 1, verdictId: nextSerialId("v", next.verdicts), limits, allowCreate,
+			applied: [], dropped: [], quotes: [], refs: new Map(), skippedRefs: new Set(),
+		};
+		const conclusion =
+			kind === "ledger" ? applyLedger(ctx, output, source) :
+			kind === "triage" ? applyTriage(ctx, output) :
+			kind === "acceptance" ? applyAcceptance(ctx, output, subject) :
+			applyStop(ctx, output);
+		if (kind === "acceptance" && Array.isArray(output.quotes)) {
+			for (const quote of output.quotes) {
+				if (isNonEmptyString(quote) && ctx.quotes.length < MAX_VERDICT_QUOTES) ctx.quotes.push(clip(quote, MAX_REQUIREMENT_QUOTE_CHARS));
+			}
+		}
+		next.verdicts.push({
+			id: ctx.verdictId, kind, ...(subject !== undefined && { subject }),
+			conclusion: clip(conclusion, MAX_VERDICT_CONCLUSION_CHARS), reasoning: overallReasoning(output),
+			quotes: ctx.quotes, seq: ctx.seq, ...(model !== undefined && { model }),
+		});
+		return { state: commit(next), applied: ctx.applied, dropped: ctx.dropped };
+	};
+	try {
+		return run(true);
+	} catch {
+		// Byte cap: keep every non-growing effect, name the nodes that did not fit.
+		return run(false);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+/** Escape user/judge text for model-facing rendering: Cc/Cf chars become
  *  spaces, markup-significant characters are entity-escaped, and quotes and
  *  backslashes are escaped so the value can be safely delimited. */
 export function escapeData(value: string): string {
@@ -930,185 +1687,335 @@ export function escapeData(value: string): string {
 function quoted(value: string): string {
 	return `"${escapeData(value)}"`;
 }
+/** Delimited and byte-bounded; the cut never leaves a dangling escape. */
+function brief(value: string, bytes: number): string {
+	const escaped = escapeData(value);
+	if (byteLen(escaped) <= bytes) return `"${escaped}"`;
+	return `"${truncateToBytes(escaped, bytes).replace(/\\+$/, "").replace(/&[a-z]*$/, "")}…"`;
+}
+
+type Format = (value: string, bytes: number) => string;
 
 const MARKERS: Record<SmartTodoStatus, string> = {
+	candidate: "?",
+	proposed: "!",
 	pending: "○",
 	in_progress: "▶",
 	blocked: "⏸",
 	completed: "✓",
 	dropped: "✗",
 };
+const REQUIREMENT_MARKERS: Record<SmartTodoRequirement["status"], string> = { open: "○", met: "✓", waived: "–" };
 
 function countSuffix(state: SmartTodoState, node: SmartTodoNode): string {
 	const descendants = descendantsOf(state, node.id);
 	if (descendants.length === 0) return "";
-	const done = descendants.filter((d) => d.status === "completed" || d.status === "dropped").length;
-	return ` ${done}/${descendants.length} done`;
+	const closed = descendants.filter((d) => isTerminal(d.status)).length;
+	const undecided = descendants.filter((d) => isUndecided(d.status)).length;
+	return ` ${closed}/${descendants.length} done${undecided > 0 ? `, ${undecided} undecided` : ""}`;
 }
 
-function renderTreeLines(state: SmartTodoState, includeRationale: boolean): string[] {
+/** Focus branch expanded, the other branches collapsed to their counts. */
+function renderTreeLines(state: SmartTodoState, format: Format, withPurpose: boolean): string[] {
 	const focusPath = new Set<string>();
-	if (state.focus) {
-		let cursor: SmartTodoNode | undefined = findNode(state, state.focus);
-		while (cursor) {
-			focusPath.add(cursor.id);
-			cursor = cursor.parentId ? findNode(state, cursor.parentId) : undefined;
-		}
-	}
+	if (state.focus) for (const node of lineage(state, state.focus)) focusPath.add(node.id);
 	const lines: string[] = [];
 	const walk = (node: SmartTodoNode, depth: number, expanded: boolean) => {
-		let line = `${"  ".repeat(depth)}${MARKERS[node.status]} ${node.id} ${quoted(node.title)}${countSuffix(state, node)}`;
-		if (includeRationale && expanded && node.kind === "subgoal" && node.rationale) {
-			line += `  (subgoal: ${quoted(node.rationale)})`;
-		}
+		let line = `${"  ".repeat(depth)}${MARKERS[node.status]} ${node.id} ${format(node.title, 72)}${countSuffix(state, node)}`;
+		if (withPurpose && expanded && node.kind === "subgoal" && node.purpose) line += `  (purpose: ${format(node.purpose, 72)})`;
 		lines.push(line);
 		const kids = childrenOf(state, node.id);
 		if (kids.length === 0) return;
-		const expandKids = expanded || depth === 0 && !state.focus;
-		if (!expandKids) return; // collapsed branch: the count suffix carries the summary
-		for (const kid of kids) walk(kid, depth + 1, !state.focus || focusPath.has(kid.id) ||
-			state.focus === "t0" || kid.id.startsWith(`${state.focus}.`));
+		if (!(expanded || (depth === 0 && !state.focus))) return;
+		for (const kid of kids) {
+			walk(kid, depth + 1, !state.focus || focusPath.has(kid.id) || state.focus === "t0" || kid.id.startsWith(`${state.focus}.`));
+		}
 	};
-	const root = findNode(state, "t0");
-	if (root) walk(root, 0, true);
+	walk(state.nodes[0], 0, true);
 	return lines;
 }
 
 function nextActionable(state: SmartTodoState): SmartTodoNode[] {
-	// The root is never a Next action; only real child nodes are actionable.
-	const open = state.nodes.filter((n) => n.id !== "t0" && isOpen(n.status));
+	// The root is never a Next action; undecided and blocked nodes are not startable.
+	const open = state.nodes.filter((n) => n.id !== "t0" && (n.status === "pending" || n.status === "in_progress"));
 	const leaves = open.filter((n) => !childrenOf(state, n.id).some((c) => isOpen(c.status)));
 	const rank: Record<string, number> = { now: 0, next: 1, later: 2 };
-	const inFocus = (n: SmartTodoNode): number => {
-		if (!state.focus || n.id === state.focus) return state.focus !== null && n.id === state.focus ? 1 : 0;
-		let cursor: SmartTodoNode | undefined = n;
-		while (cursor?.parentId) {
-			if (cursor.parentId === state.focus) return 1;
-			cursor = findNode(state, cursor.parentId);
-		}
-		return 0;
-	};
+	const inFocus = (n: SmartTodoNode): number => (state.focus && (n.id === state.focus || n.id.startsWith(`${state.focus}.`)) ? 1 : 0);
+	const running = (n: SmartTodoNode): number => (n.status === "in_progress" ? 1 : 0);
 	return [...leaves]
-		.sort((a, b) => inFocus(b) - inFocus(a) || (rank[a.priority ?? "next"] - rank[b.priority ?? "next"]) || a.createdSeq - b.createdSeq)
+		.sort((a, b) => inFocus(b) - inFocus(a) || (rank[a.priority ?? "next"] - rank[b.priority ?? "next"]) || running(b) - running(a) || a.createdSeq - b.createdSeq)
 		.slice(0, 3);
 }
 
-function diffLines(current: SmartTodoState, previous: SmartTodoState): string[] {
+function diffLine(current: SmartTodoState, previous: SmartTodoState, format: Format, compact: boolean): string | undefined {
 	const prevById = new Map(previous.nodes.map((n) => [n.id, n]));
+	const became = (status: SmartTodoStatus) => current.nodes.filter((n) => n.status === status && prevById.has(n.id) && prevById.get(n.id)?.status !== status);
 	const added = current.nodes.filter((n) => !prevById.has(n.id));
-	const completed = current.nodes.filter((n) => n.status === "completed" && prevById.get(n.id)?.status !== "completed");
-	const dropped = current.nodes.filter((n) => n.status === "dropped" && prevById.get(n.id)?.status !== "dropped");
-	const started = current.nodes.filter((n) => n.status === "in_progress" && prevById.get(n.id)?.status !== "in_progress");
-	const prevProposalIds = new Set(previous.proposals.map((p) => p.id));
-	const newProposals = current.proposals.filter((p) => !prevProposalIds.has(p.id));
-	if (added.length === 0 && completed.length === 0 && dropped.length === 0 && started.length === 0 && newProposals.length === 0) return [];
+	const prevRequirements = new Map(previous.requirements.map((r) => [r.id, r.status]));
+	const prevDecisions = new Map(previous.decisions.map((d) => [d.id, d.status]));
+	const nodes = (list: SmartTodoNode[], withEvidence = false) =>
+		list.slice(0, 4).map((n) => (compact ? n.id : `${n.id} ${format(n.title, 60)}${withEvidence && n.evidence ? ` (evidence: ${format(n.evidence, 80)})` : ""}`)).join(", ") +
+		(list.length > 4 ? ` (+${list.length - 4} more)` : "");
+	const ids = (list: string[]) => list.slice(0, 6).join(", ") + (list.length > 6 ? ` (+${list.length - 6} more)` : "");
 	const parts: string[] = [];
-	const fmt = (nodes: SmartTodoNode[]) => nodes.slice(0, 4).map((n) => `${n.id} ${quoted(n.title)}`).join(", ") + (nodes.length > 4 ? ` (+${nodes.length - 4} more)` : "");
-	const fmtCompleted = (nodes: SmartTodoNode[]) =>
-		nodes.slice(0, 4).map((n) => `${n.id} ${quoted(n.title)}${n.evidence ? ` (evidence: ${quoted(n.evidence)})` : ""}`).join(", ") +
-		(nodes.length > 4 ? ` (+${nodes.length - 4} more)` : "");
-	if (added.length > 0) parts.push(`added ${fmt(added)}`);
-	if (completed.length > 0) parts.push(`completed ${fmtCompleted(completed)}`);
-	if (dropped.length > 0) parts.push(`dropped ${fmt(dropped)}`);
-	if (started.length > 0) parts.push(`started ${fmt(started)}`);
-	if (newProposals.length > 0) parts.push(`proposed ${newProposals.map((p) => `${p.id} ${p.op} ${p.nodeId}`).join(", ")}`);
-	return [`Changes: ${parts.join("; ")}`];
+	const push = (label: string, list: SmartTodoNode[], withEvidence = false) => {
+		if (list.length > 0) parts.push(`${label} ${nodes(list, withEvidence)}`);
+	};
+	push("added", added.filter((n) => !isUndecided(n.status)));
+	push("new undecided", added.filter((n) => isUndecided(n.status)));
+	push("proposed", became("proposed"));
+	push("accepted", current.nodes.filter((n) => n.status === "pending" && isUndecided(prevById.get(n.id)?.status ?? "pending")));
+	push("started", became("in_progress"));
+	push("blocked", became("blocked"));
+	push("completed", became("completed"), true);
+	push("dropped", became("dropped"));
+	const newRequirements = current.requirements.filter((r) => !prevRequirements.has(r.id)).map((r) => r.id);
+	const metRequirements = current.requirements.filter((r) => r.status === "met" && prevRequirements.has(r.id) && prevRequirements.get(r.id) !== "met").map((r) => r.id);
+	const waivedRequirements = current.requirements.filter((r) => r.status === "waived" && prevRequirements.has(r.id) && prevRequirements.get(r.id) !== "waived").map((r) => r.id);
+	const reopenedRequirements = current.requirements.filter((r) => r.status === "open" && prevRequirements.has(r.id) && prevRequirements.get(r.id) !== "open").map((r) => r.id);
+	if (newRequirements.length > 0) parts.push(`new requirements ${ids(newRequirements)}`);
+	if (metRequirements.length > 0) parts.push(`requirements met ${ids(metRequirements)}`);
+	if (waivedRequirements.length > 0) parts.push(`requirements waived ${ids(waivedRequirements)}`);
+	if (reopenedRequirements.length > 0) parts.push(`requirements reopened ${ids(reopenedRequirements)}`);
+	const newDecisions = current.decisions.filter((d) => !prevDecisions.has(d.id)).map((d) => d.id);
+	const answered = current.decisions.filter((d) => d.status === "answered" && prevDecisions.get(d.id) === "open").map((d) => d.id);
+	if (newDecisions.length > 0) parts.push(`owner decisions filed ${ids(newDecisions)}`);
+	if (answered.length > 0) parts.push(`owner answered ${ids(answered)}`);
+	return parts.length > 0 ? `Changes: ${parts.join("; ")}` : undefined;
 }
 
-function truncateToBytes(text: string, maxBytes: number): string {
-	if (byteLen(text) <= maxBytes) return text;
-	const bytes = encoder.encode(text);
-	let end = maxBytes;
-	while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
-	return new TextDecoder().decode(bytes.slice(0, end));
-}
-
+/** Model-facing recap, at most MAX_RECAP_BYTES: goal, requirement ledger
+ *  (open first), focus branch expanded with the rest collapsed to counts,
+ *  undecided nodes with their purpose, open owner decisions and the newest
+ *  verdict. Every free-text value is escaped and delimited as data. */
 export function recap(state: SmartTodoState, previous?: SmartTodoState): string {
-	const header = `[Smart TODO rev ${state.revision}]`;
-	const lines: string[] = [header, `Goal: ${quoted(state.goal.text)}`];
-	if (previous && previous !== state) lines.push(...diffLines(state, previous));
-	if (state.lastProgress) lines.push(`Progress: ${state.lastProgress}`);
-	if (state.flag) lines.push(`Flag (${state.flag.kind}, unverified reviewer note): ${quoted(state.flag.note)}`);
+	const full = buildRecap(state, previous, false);
+	return byteLen(full) <= MAX_RECAP_BYTES ? full : truncateToBytes(buildRecap(state, previous, true), MAX_RECAP_BYTES);
+}
 
-	let tree = renderTreeLines(state, true);
-	if (byteLen([...lines, ...tree].join("\n")) > MAX_RECAP_BYTES) tree = renderTreeLines(state, false);
-	lines.push(...tree);
+function buildRecap(state: SmartTodoState, previous: SmartTodoState | undefined, compact: boolean): string {
+	const format: Format = compact ? brief : (value) => quoted(value);
+	const head = [`[Smart TODO rev ${state.revision}]`, `Goal: ${format(state.goal.text, 300)}`];
+	const changes = previous && previous !== state ? diffLine(state, previous, format, compact) : undefined;
+	if (changes) head.push(changes);
+
+	const byStatus = (status: SmartTodoRequirement["status"]) => state.requirements.filter((r) => r.status === status);
+	const requirements = [...byStatus("open"), ...byStatus("met"), ...byStatus("waived")];
+	const requirementHeader = requirements.length > 0
+		? `Requirements (${byStatus("open").length} open, ${byStatus("met").length} met, ${byStatus("waived").length} waived):`
+		: "Requirements: none recorded yet";
+	const requirementRows = requirements.map((r) => ({
+		id: r.id,
+		line: `  ${REQUIREMENT_MARKERS[r.status]} ${r.id} ${r.status} ${format(r.text, 96)}${r.ownerCheck ? " [owner check]" : ""}`,
+	}));
+
+	const tree = renderTreeLines(state, format, !compact);
 
 	const focusNode = state.focus ? findNode(state, state.focus) : undefined;
-	lines.push(focusNode ? `Focus: ${focusNode.id} ${quoted(focusNode.title)}` : "Focus: none");
+	const focusLine = focusNode ? `Focus: ${focusNode.id} ${format(focusNode.title, 120)}` : "Focus: none";
+	const undecided = state.nodes.filter((n) => isUndecided(n.status));
 	const next = nextActionable(state);
-	lines.push(next.length > 0 ? `Next: ${next.map((n) => `${n.id} ${quoted(n.title)}`).join("; ")}` :
+	const nextLine = next.length > 0 ? `Next: ${next.map((n) => `${n.id} ${format(n.title, 60)}`).join("; ")}` :
+		undecided.length > 0 ? "Next: decide the undecided nodes below." :
 		state.nodes.length === 1 ? "Next: use init with items (omit goal) to map the requested outcomes." :
-		"Next: all nodes closed — check evidence before completing the goal.");
-	lines.push(
-		state.proposals.length > 0
-			? `Open proposals: ${state.proposals.slice(0, 3).map((p) => `${p.id} ${p.op} ${p.nodeId}${p.evidence ? ` (evidence: ${quoted(p.evidence)})` : ""}`).join("; ")}${state.proposals.length > 3 ? ` (+${state.proposals.length - 3} more)` : ""}`
-			: "Open proposals: none",
-	);
-	const text = lines.join("\n");
-	if (byteLen(text) <= MAX_RECAP_BYTES) return text;
+		state.nodes.some((n) => n.id !== "t0" && isOpen(n.status)) ? "Next: no startable node — resolve the blocked ones." :
+		"Next: all nodes closed — check every requirement before completing the goal.";
 
-	// Keep delimiters intact even for markup-heavy multilingual objectives.
-	// Reserve space for the focus, evidence and proposals before adding rows.
-	const brief = (value: string, bytes: number) =>
-		`"${truncateToBytes(escapeData(value), bytes).replace(/\\+$/, "")}"`;
-	const compact = [
-		header, `Goal: ${brief(state.goal.text, 240)}`,
-		focusNode ? `Focus: ${focusNode.id} ${brief(focusNode.title, 120)}` : "Focus: none",
-		next.length ? `Next: ${next.map(n => `${n.id} ${brief(n.title, 64)}`).join("; ")}` : lines.at(-2)!,
-		`Open proposals: ${state.proposals.slice(0, 3).map(p => `${p.id} ${p.op} ${p.nodeId}`).join("; ") || "none"}`,
-	];
-	if (state.flag) compact.push(`Flag (${state.flag.kind}, unverified reviewer note): ${brief(state.flag.note, 100)}`);
-	const changed = previous && state.nodes.filter(n => n.updatedSeq > previous.seq);
-	if (changed?.length) {
-		const item = changed.find(n => n.evidence && n.status === "completed") ?? changed.at(-1)!;
-		compact.push(`Changes: ${item.status} ${item.id} ${brief(item.title, 80)}${item.evidence ? ` (evidence: ${brief(item.evidence, 128)})` : ""}`);
+	const undecidedRows = undecided.map((n) => ({
+		id: n.id,
+		line: `  ${MARKERS[n.status]} ${n.id} ${n.status} ${format(n.title, 72)}${n.purpose ? ` — purpose ${format(n.purpose, 84)}` : ""}`,
+	}));
+	const decisionRows = state.decisions.filter((d) => d.status === "open").map((d) => ({
+		id: d.id,
+		line: `  ${d.id} ${format(d.question, 110)}${d.nodeId ? ` (node ${d.nodeId})` : ""}`,
+	}));
+	const verdict = state.verdicts.at(-1);
+	const tail: string[] = [];
+	if (verdict) {
+		tail.push(`Latest verdict: ${verdict.id} ${verdict.kind}${verdict.subject ? ` on ${format(verdict.subject, 24)}` : ""}: ${format(verdict.conclusion, 220)}`);
 	}
-	let remaining = MAX_RECAP_BYTES - byteLen(compact.join("\n"));
-	for (const row of tree.slice(1)) {
+	const undecidedHeader = "Undecided (accept or reject each with decide):";
+	const decisionHeader = "Open owner decisions (only the owner can answer):";
+
+	if (!compact) {
+		return [
+			...head, requirementHeader, ...requirementRows.map((r) => r.line), ...tree, focusLine, nextLine,
+			...(undecidedRows.length > 0 ? [undecidedHeader, ...undecidedRows.map((r) => r.line)] : []),
+			...(decisionRows.length > 0 ? [decisionHeader, ...decisionRows.map((r) => r.line)] : []),
+			...tail,
+		].join("\n");
+	}
+
+	// Budgeted assembly: the fixed lines are bounded by `brief`, sections then
+	// draw on what is left in priority order; ids survive when text does not.
+	const fixed = [...head, requirementHeader, focusLine, nextLine, ...tail];
+	let remaining = MAX_RECAP_BYTES - byteLen(fixed.join("\n")) - 8;
+	const take = (rows: { id: string; line: string }[], header: string | undefined, sectionCap: number): string[] => {
+		if (rows.length === 0) return [];
+		const out: string[] = [];
+		const reserve = 96; // the "(+N more: …)" line
+		let budget = Math.min(sectionCap, remaining) - (header ? byteLen(header) + 1 : 0) - reserve;
+		let used = header ? byteLen(header) + 1 : 0;
+		if (header) out.push(header);
+		let index = 0;
+		for (; index < rows.length; index += 1) {
+			const size = byteLen(rows[index].line) + 1;
+			if (size > budget) break;
+			budget -= size;
+			used += size;
+			out.push(rows[index].line);
+		}
+		if (index < rows.length) {
+			const rest = rows.slice(index).map((r) => r.id);
+			const more = `  (+${rest.length} more: ${rest.slice(0, 8).join(", ")}${rest.length > 8 ? ", …" : ""})`;
+			out.push(more);
+			used += byteLen(more) + 1;
+		}
+		remaining -= used;
+		return out;
+	};
+	const requirementLines = take(requirementRows, undefined, 760);
+	const undecidedLines = take(undecidedRows, undecidedHeader, 700);
+	const decisionLines = take(decisionRows, decisionHeader, 380);
+	const treeLines: string[] = [];
+	let omitted = 0;
+	remaining -= 40; // the omitted-rows line
+	for (const row of tree) {
 		const size = byteLen(row) + 1;
-		if (size > remaining) continue;
+		if (size > remaining) {
+			omitted += 1;
+			continue;
+		}
 		remaining -= size;
-		compact.push(row);
+		treeLines.push(row);
 	}
-	return compact.join("\n");
+	if (omitted > 0) treeLines.push(`  (+${omitted} tree rows omitted)`);
+	return [...head, requirementHeader, ...requirementLines, ...treeLines, focusLine, nextLine, ...undecidedLines, ...decisionLines, ...tail].join("\n");
+}
+
+/** Uncapped render of the whole map for judge materials: ledger with quotes,
+ *  every node with its fields and bounded report, decisions and verdicts. */
+export function renderFull(state: SmartTodoState): string {
+	const lines: string[] = [`[Smart TODO rev ${state.revision}]`, `Goal: ${quoted(state.goal.text)}`];
+	if (state.goal.requestExcerpt) lines.push(`Original request: ${quoted(state.goal.requestExcerpt)}`);
+	lines.push("", `Requirements (${state.requirements.length}):`);
+	if (state.requirements.length === 0) lines.push("  (none recorded)");
+	for (const r of state.requirements) {
+		lines.push(`  ${REQUIREMENT_MARKERS[r.status]} ${r.id} [${r.status}${r.ownerCheck ? ", owner check" : ""}; from ${r.source.kind}, recorded by ${r.origin}] ${quoted(r.text)}`);
+		lines.push(`      quote: ${quoted(r.quote)}`);
+		if (r.evidence) lines.push(`      evidence: ${quoted(r.evidence)}`);
+		if (r.nodes?.length) lines.push(`      delivered by: ${r.nodes.join(", ")}`);
+	}
+	lines.push("", `Tree (${state.nodes.length} nodes, focus ${state.focus ?? "none"}):`);
+	const walk = (node: SmartTodoNode, depth: number) => {
+		const pad = "  ".repeat(depth + 1);
+		const tags = [node.kind, node.status, `by ${node.origin}`];
+		if (node.ownerCheck) tags.push("owner check");
+		if (node.priority) tags.push(node.priority);
+		if (node.verdictId) tags.push(node.verdictId);
+		if (node.sourceNodeId) tags.push(`from ${node.sourceNodeId}`);
+		lines.push(`${pad}${MARKERS[node.status]} ${node.id} [${tags.join(", ")}] ${quoted(node.title)}`);
+		const field = (label: string, value: string | undefined) => {
+			if (value) lines.push(`${pad}    ${label}: ${quoted(value)}`);
+		};
+		field("purpose", node.purpose);
+		field("acceptance", node.acceptance);
+		if (node.serves?.length) lines.push(`${pad}    serves: ${node.serves.join(", ")}`);
+		field("evidence", node.evidence);
+		field("rationale", node.rationale);
+		if (node.report) {
+			field("report result", node.report.result);
+			field("report evidence", node.report.evidence);
+			field("report method", node.report.method);
+			for (const caveat of node.report.caveats) field("report caveat", caveat);
+			for (const discovery of node.report.discoveries) field("report discovery", discovery);
+		}
+		for (const kid of childrenOf(state, node.id)) walk(kid, depth + 1);
+	};
+	walk(state.nodes[0], 0);
+	lines.push("", `Owner decisions (${state.decisions.length}):`);
+	if (state.decisions.length === 0) lines.push("  (none)");
+	for (const d of state.decisions) {
+		lines.push(`  ${d.id} [${d.status}${d.nodeId ? `, node ${d.nodeId}` : ""}] ${quoted(d.question)}`);
+		lines.push(`      why: ${quoted(d.why)}`);
+		if (d.options.length > 0) lines.push(`      options: ${d.options.map(quoted).join(" | ")}`);
+		if (d.recommendation) lines.push(`      recommendation: ${quoted(d.recommendation)}`);
+		if (d.answer) lines.push(`      answer: ${quoted(d.answer)}`);
+	}
+	lines.push("", `Judge verdicts (newest ${state.verdicts.length}):`);
+	if (state.verdicts.length === 0) lines.push("  (none)");
+	for (const v of state.verdicts) {
+		lines.push(`  ${v.id} ${v.kind}${v.subject ? ` on ${quoted(v.subject)}` : ""}: ${quoted(v.conclusion)}`);
+		if (v.reasoning) lines.push(`      reasoning: ${quoted(v.reasoning)}`);
+	}
+	return lines.join("\n");
 }
 
 // ---------------------------------------------------------------------------
 // parameters (JSON Schema for the smart_todo tool)
 // ---------------------------------------------------------------------------
 
+const NODE_PROPERTIES = {
+	title: { type: "string", minLength: 1 },
+	kind: { type: "string", enum: ["subgoal", "task"] },
+	purpose: { type: "string", minLength: 1 },
+	acceptance: { type: "string", minLength: 1 },
+	serves: { type: "array", items: { type: "string" } },
+	parentId: { type: "string", minLength: 1 },
+	ownerCheck: { type: "boolean" },
+	priority: { type: "string", enum: ["now", "next", "later"] },
+} as const;
+
 export const parameters = {
 	type: "object",
 	properties: {
-		op: { type: "string", enum: ["view", "init", "add", "start", "done", "block", "drop", "reopen", "focus", "note", "confirm"] },
+		op: {
+			type: "string",
+			enum: ["view", "init", "add", "start", "reopen", "focus", "done", "block", "drop", "note", "report", "decide", "req_add", "req_met", "owner", "answer"],
+		},
 		goal: { type: "string", minLength: 1 },
 		items: {
 			type: "array",
 			items: {
 				type: "object",
-				properties: {
-					title: { type: "string" },
-					ref: { type: "string" },
-					parentId: { type: "string" },
-					kind: { type: "string", enum: ["subgoal", "task"] },
-					rationale: { type: "string" },
-					priority: { type: "string", enum: ["now", "next", "later"] },
-				},
+				properties: { ref: { type: "string" }, ...NODE_PROPERTIES },
 				required: ["title"],
 				additionalProperties: false,
 			},
 		},
-		title: { type: "string", minLength: 1 },
-		ref: { type: "string", minLength: 1 },
-		parentId: { type: "string", minLength: 1 },
-		kind: { type: "string", enum: ["subgoal", "task"] },
-		rationale: { type: "string", minLength: 1 },
-		evidence: { type: "string", minLength: 1 },
-		text: { type: "string", minLength: 1 },
-		priority: { type: "string", enum: ["now", "next", "later"] },
+		...NODE_PROPERTIES,
 		id: { type: "string", minLength: 1 },
-		accept: { type: "boolean" },
+		evidence: { type: "string", minLength: 1 },
+		rationale: { type: "string", minLength: 1 },
+		text: { type: "string", minLength: 1 },
+		result: { type: "string", minLength: 1 },
+		method: { type: "string", minLength: 1 },
+		caveats: { type: "array", items: { type: "string" } },
+		discoveries: { type: "array", items: { type: "string" } },
+		decisions: {
+			type: "array",
+			items: {
+				type: "object",
+				properties: { id: { type: "string" }, accept: { type: "boolean" }, reason: { type: "string" } },
+				required: ["id", "accept"],
+				additionalProperties: false,
+			},
+		},
+		quote: { type: "string", minLength: 1 },
+		source: {
+			type: "object",
+			properties: { kind: { type: "string", enum: ["goal", "owner_message", "document"] }, ref: { type: "string" } },
+			required: ["kind"],
+			additionalProperties: false,
+		},
+		nodes: { type: "array", items: { type: "string" } },
+		decisionId: { type: "string", minLength: 1 },
+		question: { type: "string", minLength: 1 },
+		why: { type: "string", minLength: 1 },
+		options: { type: "array", items: { type: "string" } },
+		recommendation: { type: "string", minLength: 1 },
+		nodeId: { type: "string", minLength: 1 },
+		answer: { type: "string", minLength: 1 },
 	},
 	required: ["op"],
 	additionalProperties: false,

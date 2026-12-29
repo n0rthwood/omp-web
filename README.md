@@ -106,38 +106,53 @@ Two places surface them:
 
 Session titles follow the same routing: omp-web asks omp to name a session, and omp resolves that through the `tiny` → `commit` → `smol` chain rather than the session's primary model.
 
-## Smart TODO (optional Pi plugin)
+## Smart TODO (built in, off by default)
 
-For work with parallel outcomes, start a Goal in the composer or type
-`/smart-todo goal <objective>` in an idle session. Native Goal owns the budget
-and any continuation (RPC continuation is opt-in); `smart_todo` tracks branches,
-evidence and review proposals. Keep native `todo` for the steps of the current
-task. No Advisor configuration is required.
+Smart TODO keeps a long task honest about its goal. The main conversation holds
+the goal and a **requirements ledger** (what the owner asked for, each with a
+verbatim quote); subagents do the detail work, one tree node each, and return a
+structured report; a **judge** (a focused model call that gets the full material
+for one question and must give its reasoning) decides which reported caveats
+must become tracked work, whether a node's purpose is really achieved, and
+whether stopping is right. When the agent tries to stop with unmet requirements
+that do not need you, the session continues by itself with the judge's
+reasoning; when a decision is genuinely yours, it stops and asks.
 
-Install once per host as the account running omp-web, from the app directory
-(`~/omp/ompweb` on a Debian install):
+It ships with omp-web and loads in every session host, but does nothing until
+it is enabled:
 
-```sh
-omp plugin link "$PWD/plugins/smart-todo"
-omp plugin config set omp-smart-todo reviewModel @smol
-omp plugin config set omp-smart-todo reviewTokenBudget 24000
-```
+- one conversation: type `/smart-todo on` (or `/smart-todo goal <objective>`);
+- every conversation on a host: create `~/.omp/agent/omp-web-smart-todo.json`
+  (another path: env `OMP_WEB_SMART_TODO_FILE`) with `{ "enabled": true }`.
 
-Use `/smart-todo show`, `/smart-todo focus t1` or `/smart-todo off` in a
-conversation. The Plugins panel can disable or remove the package; changes
-apply to **new session hosts**, not a page reload. The no-tools preset skips
-plugins. Fleet config sync does not install them.
+Commands: `/smart-todo show | on | off | goal <objective> | focus <id> |
+waive <R#> <reason> | answer <d#> <text>`. Only you can waive a requirement or
+answer an owner decision; the agent cannot.
 
-The reviewer sends a bounded, redacted digest to the configured model, not
-the full conversation. It skips unresolved or same-model selections by default.
-Set the token budget to `0` for deterministic tracking only. A review is
-skipped if the remaining budget cannot cover a conservative input allowance
-(one token per UTF-8 byte plus message framing) and a minimal reply. This can
-leave some budget unused. Provider-reported usage, including any additional
-thinking tokens, is counted in full in plugin status and snapshots, not the
-SDK cost totals. This is not a provider-side billing cap. An idle update never
-starts a turn; if the event stream has closed its card appears on reload or
-the next prompt.
+Settings (same file; a project's `.omp/plugin-overrides.json` may only lower
+budgets or disable):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | on for every session of this host |
+| `judgeModel` | `"@judge,@slow,@default"` | first model or role that resolves and has credentials |
+| `judgeTokenBudget` | `2000000` | judge input + output tokens per session; `0` = no judge, deterministic tracking only |
+| `judgeMaxOutputTokens` | `4096` | per judge answer |
+| `judgeThinking` | `"auto"` | `"off"` disables model reasoning for judge calls |
+| `judgeTimeoutMs` | `120000` | one background judge question (the stop check waits 25 s at most) |
+| `maxStopContinues` | `6` | how often one prompt may be continued automatically |
+| `maxNodes` / `maxDepth` | `96` / `5` | size of the task tree |
+| `reminders` | `true` | deliver judge verdict cards to the running agent |
+
+Judge usage is provider-reported and shown in the Smart TODO status line; it is
+not a provider-side billing cap. Set `SMART_TODO_TRACE_DIR=<dir>` in the
+service environment to append one JSON line per judge call (redacted request,
+raw answer, usage, timing) to `<dir>/<sessionId>.jsonl`.
+
+The package in `plugins/smart-todo` can also be linked into a plain omp install
+(`omp plugin link "$PWD/plugins/smart-todo"`), where it is enabled by default;
+inside omp-web the built-in copy is the one that runs. Changes apply to **new
+session hosts**, not a page reload. The no-tools preset loads no extension.
 
 ## HTTP Proxy
 

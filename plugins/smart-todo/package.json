@@ -1,20 +1,23 @@
 {
   "name": "omp-smart-todo",
-  "version": "1.0.0",
-  "description": "Track branching outcomes and review progress against the session goal.",
+  "version": "2.0.0",
+  "description": "Goal map with a requirements ledger, bound subagent dispatch and a focused judge for triage, acceptance and stopping.",
   "license": "MIT",
   "type": "module",
   "files": ["src"],
   "omp": {
     "extensions": ["./src/index.ts"],
     "settings": {
-      "reviewModel": { "type": "string", "default": "@smol", "description": "Reviewer model or role (global only)" },
-      "allowSameModel": { "type": "boolean", "default": false, "description": "Allow review on the primary model (global only)" },
-      "reviewEveryTurns": { "type": "number", "default": 1, "min": 1, "max": 100 },
-      "reviewTokenBudget": { "type": "number", "default": 24000, "min": 0, "description": "Per-session input + output tokens; 0 disables review" },
-      "maxNodes": { "type": "number", "default": 64, "min": 1, "max": 64 },
-      "maxDepth": { "type": "number", "default": 4, "min": 1, "max": 8 },
-      "reminders": { "type": "boolean", "default": true }
+      "enabled": { "type": "boolean", "default": true, "description": "Activate Smart TODO in every session (the omp-web built-in defaults to false; /smart-todo on enables one session)" },
+      "judgeModel": { "type": "string", "default": "@judge,@slow,@default", "description": "Comma-separated judge models or roles; the first that resolves and has credentials is used (global only)" },
+      "judgeMaxOutputTokens": { "type": "number", "default": 4096, "min": 256, "max": 32768 },
+      "judgeThinking": { "type": "enum", "values": ["auto", "off"], "default": "auto", "description": "off disables model reasoning for judge calls (global only)" },
+      "judgeTimeoutMs": { "type": "number", "default": 120000, "min": 1000, "max": 600000, "description": "Timeout of one asynchronous judge question; the stop hook always uses 25 s" },
+      "judgeTokenBudget": { "type": "number", "default": 2000000, "min": 0, "description": "Per-session judge input + output tokens; 0 turns the judge off" },
+      "maxStopContinues": { "type": "number", "default": 6, "min": 0, "max": 8, "description": "How often one prompt may be continued by the stop hook" },
+      "maxNodes": { "type": "number", "default": 96, "min": 1, "max": 256 },
+      "maxDepth": { "type": "number", "default": 5, "min": 1, "max": 8 },
+      "reminders": { "type": "boolean", "default": true, "description": "Deliver verdict cards to the running agent" }
     }
   }
 }
