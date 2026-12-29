@@ -97,6 +97,22 @@ function clone<T>(v: T): T {
 function stateBytes(s: SmartTodoState): number {
 	return byteLen(JSON.stringify(s));
 }
+// Baseline serialization length of the reserved fields at zero/empty. The
+// 1 KiB between the working and absolute caps is headroom for growth of
+// these review-booked fields, not for tree content.
+const RESERVED_SPEND_BYTES = byteLen(JSON.stringify({ reviews: 0, inputTokens: 0, outputTokens: 0 }));
+
+function reservedOverhead(s: SmartTodoState): number {
+	return byteLen(JSON.stringify(s.rollingSummary)) - 2
+		+ byteLen(JSON.stringify(s.spend)) - RESERVED_SPEND_BYTES
+		+ byteLen(String(s.lastReviewSeq)) - 1;
+}
+
+function measureState(s: SmartTodoState): { total: number; working: number } {
+	const total = stateBytes(s);
+	return { total, working: total - reservedOverhead(s) };
+}
+
 function fail(message: string): never {
 	throw new Error(`smart_todo: ${message}`);
 }
@@ -209,8 +225,12 @@ function redactExcerpt(text: string): string {
 		.replace(/\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,})\b/g, "[redacted]")
 		.slice(0, MAX_EXCERPT_CHARS);
 }
-function ensureFits(state: SmartTodoState, limit: number): void {
-	if (stateBytes(state) > limit) fail(`state would exceed ${limit} bytes`);
+/** Enforce the working ceiling on tree content (excluding reserved-field
+ *  growth) and always the absolute serialized cap, in one measurement. */
+function ensureFits(state: SmartTodoState): void {
+	const { total, working } = measureState(state);
+	if (working > MAX_STATE_WORKING_BYTES) fail(`state would exceed ${MAX_STATE_WORKING_BYTES} bytes`);
+	if (total > MAX_STATE_BYTES) fail(`state would exceed ${MAX_STATE_BYTES} bytes`);
 }
 /** Bump seq/revision, mark pending, enforce the working byte budget. */
 function commit(next: SmartTodoState): SmartTodoState {
@@ -225,7 +245,7 @@ function commit(next: SmartTodoState): SmartTodoState {
 	next.seq += 1;
 	next.revision += 1;
 	next.pendingContext = true;
-	ensureFits(next, MAX_STATE_WORKING_BYTES);
+	ensureFits(next);
 	return next;
 }
 /** Deep-equality on the change-bearing slices, ignoring counters/pendingContext. */
@@ -446,8 +466,13 @@ export function syncGoal(
 		}
 		state.nodes = [makeRoot(objective, "user", seq, targetStatus)];
 		state.pendingContext = true;
-		while (state.goalHistory.length > 1 && stateBytes(state) > MAX_STATE_WORKING_BYTES) state.goalHistory.shift();
-		ensureFits(state, MAX_STATE_WORKING_BYTES);
+		let measure = measureState(state);
+		while (state.goalHistory.length > 1 && measure.working > MAX_STATE_WORKING_BYTES) {
+			state.goalHistory.shift();
+			measure = measureState(state);
+		}
+		if (measure.working > MAX_STATE_WORKING_BYTES) fail(`state would exceed ${MAX_STATE_WORKING_BYTES} bytes`);
+		if (measure.total > MAX_STATE_BYTES) fail(`state would exceed ${MAX_STATE_BYTES} bytes`);
 		return state;
 	}
 	const root = findNode(prev, "t0");
@@ -557,7 +582,7 @@ function mutateInit(
 		state.nodes = [makeRoot(goalText, origin, seq, "in_progress")];
 		if (items.length > 0) appendBatch(state, items, origin, limits, seq);
 		state.pendingContext = true;
-		if (stateBytes(state) > MAX_STATE_WORKING_BYTES) fail("initial state would exceed state budget");
+		ensureFits(state);
 		return state;
 	}
 
@@ -576,7 +601,7 @@ function mutateInit(
 		state.nodes = [makeRoot(goalText, origin, seq, "in_progress")];
 		if (items.length > 0) appendBatch(state, items, origin, limits, seq);
 		state.pendingContext = true;
-		if (stateBytes(state) > MAX_STATE_WORKING_BYTES) fail("initial state would exceed state budget");
+		ensureFits(state);
 		return state;
 	}
 	if (goalText !== undefined && prev.goal.source === "native" && goalText !== prev.goal.text) {
@@ -690,6 +715,8 @@ function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op:
 			return commit(next);
 		}
 		case "block": {
+			// `start` refuses the root, so a blocked root could never resume.
+			if (node.id === "t0") fail("cannot block the root: it follows the native/plugin goal");
 			if (isTerminal(node.status)) fail(`cannot block ${node.id}: node is ${node.status}`);
 			if (node.status === "blocked" && params.evidence === undefined && params.rationale === undefined && params.priority === undefined) return prev;
 			const next = clone(prev);

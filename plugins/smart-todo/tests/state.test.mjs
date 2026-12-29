@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	MAX_RECAP_BYTES,
+	MAX_STATE_BYTES,
+	MAX_STATE_WORKING_BYTES,
 	applyReview as applyRawReview,
 	escapeData,
 	isState,
@@ -501,6 +503,86 @@ test("escapeData neutralizes markup and format characters", () => {
 	assert.equal(escapeData("<script>&\"x\""), "&lt;script&gt;&amp;\\\"x\\\"");
 	assert.equal(escapeData("a​b"), "a b");
 	assert.equal(escapeData("a\ufeffb"), "a b");
+});
+
+// Working ceiling measures tree content only: growth of the review-booked
+// rollingSummary / spend / lastReviewSeq is charged to the 1 KiB reserve
+// between MAX_STATE_WORKING_BYTES and MAX_STATE_BYTES.
+function workingBytesOf(state) {
+	// Tree-content size: reserved fields reset to their zero/empty baseline.
+	return bytes(JSON.stringify({
+		...state,
+		rollingSummary: "",
+		spend: { reviews: 0, inputTokens: 0, outputTokens: 0 },
+		lastReviewSeq: 0,
+	}));
+}
+
+// Leave enough space for a completion record but less than a full summary.
+function nearFullTree() {
+	let state = mutate(undefined, { op: "init", goal: "Near full" }, LIMITS, "user");
+	while (bytes(snapshot(state)) < MAX_STATE_WORKING_BYTES - 300) {
+		state = mutate(state, { op: "add", title: `Node ${state.nodes.length} ` + "x".repeat(48) }, LIMITS, "agent");
+	}
+	assert.ok(bytes(snapshot(state)) <= MAX_STATE_WORKING_BYTES - 64);
+	return state;
+}
+
+test("a large node cannot spend the space reserved for review bookkeeping", () => {
+	const state = nearFullTree();
+	assert.ok(isState(state));
+	assert.throws(() => mutate(state, { op: "add", title: "检".repeat(100) }, LIMITS, "agent"), /exceed 11264 bytes/);
+});
+
+test("focus and completion succeed on a near-full tree with a legitimately booked summary", () => {
+	const booked = nearFullTree();
+	// Normal case: a full 320-byte rolling summary (reviewer cap) must be
+	// funded from the reserve, not from tree budget.
+	booked.rollingSummary = "s".repeat(320);
+	assert.ok(bytes(booked.rollingSummary) >= 300 && bytes(booked.rollingSummary) <= 320);
+	booked.spend = { reviews: 3, inputTokens: 123456, outputTokens: 7890 };
+	booked.lastReviewSeq = booked.seq;
+	const before = snapshot(booked);
+	assert.ok(workingBytesOf(booked) <= MAX_STATE_WORKING_BYTES);
+	assert.ok(bytes(before) > MAX_STATE_WORKING_BYTES, "booked fields spend the reserve");
+	assert.ok(bytes(before) <= MAX_STATE_BYTES);
+	assert.ok(isState(booked));
+	const focused = mutate(booked, { op: "focus", id: "t1" }, LIMITS, "agent");
+	assert.equal(focused.focus, "t1");
+	assert.equal(focused.rollingSummary, booked.rollingSummary);
+	assert.deepEqual(focused.spend, booked.spend);
+	const completed = mutate(booked, { op: "done", id: "t1", evidence: "measured" }, LIMITS, "agent");
+	assert.equal(node(completed, "t1").status, "completed");
+	assert.equal(completed.rollingSummary, booked.rollingSummary);
+	assert.ok(isState(focused));
+	assert.ok(isState(completed));
+	assert.equal(snapshot(booked), before);
+});
+
+test("absolute cap still rejects mutations when reserved-field growth overflows 12288", () => {
+	const overbooked = nearFullTree();
+	overbooked.rollingSummary = "s".repeat(1400);
+	const before = snapshot(overbooked);
+	assert.ok(workingBytesOf(overbooked) <= MAX_STATE_WORKING_BYTES);
+	assert.ok(bytes(before) > MAX_STATE_BYTES);
+	assert.equal(isState(overbooked), false);
+	assert.throws(() => mutate(overbooked, { op: "focus", id: "t1" }, LIMITS, "agent"), /exceed 12288 bytes/);
+	assert.equal(snapshot(overbooked), before);
+});
+
+test("block on t0 is rejected for plugin roots and stays read-only for native roots", () => {
+	const plugin = mutate(undefined, { op: "init", goal: "Plugin goal", items: [{ title: "Step" }] }, LIMITS, "user");
+	const pluginBefore = snapshot(plugin);
+	assert.throws(() => mutate(plugin, { op: "block", id: "t0" }, LIMITS, "agent"), /cannot block the root/);
+	assert.equal(node(plugin, "t0").status, "in_progress");
+	assert.equal(snapshot(plugin), pluginBefore);
+	assert.equal(mutate(plugin, { op: "note", id: "t0", text: "still editable" }, LIMITS, "agent").nodes[0].evidence, "still editable");
+	const native = jetsonSeed();
+	const nativeBefore = snapshot(native);
+	assert.throws(() => mutate(native, { op: "block", id: "t0" }, LIMITS, "agent"), /read-only/);
+	assert.throws(() => mutate(native, { op: "start", id: "t0" }, LIMITS, "agent"), /read-only/);
+	assert.equal(node(native, "t0").status, "in_progress");
+	assert.equal(snapshot(native), nativeBefore);
 });
 
 test("native idempotence keeps room for a real tree after a long objective and honors mode exit", () => {
