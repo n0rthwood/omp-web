@@ -99,7 +99,7 @@ test("judge error with open work: deterministic continue", async () => {
   assert.match(out.additionalContext, /The judge was not available \(invalid output\); this is the deterministic check\./);
   assert.match(out.additionalContext, /Open nodes: t1 \(pending\)/);
   assert.match(out.additionalContext, /Delegate detail work with `task`/);
-  assert.equal(f.state().spend.calls >= 2, true, "the failed call is still charged");
+  assert.equal(f.spend().calls >= 2, true, "the failed call is still charged");
 });
 
 test("judge error without open work: the session settles", async () => {

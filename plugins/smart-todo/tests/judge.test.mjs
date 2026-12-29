@@ -30,7 +30,7 @@ test("redact strips common secret shapes and keeps prose", () => {
 	assert.match(redact("https://user:hunter2@example.com/path"), /https:\/\/\[REDACTED\]@example\.com/);
 	assert.match(redact("key " + String.fromCharCode(65, 75, 73, 65) + "IOSFODNN7EXAMPLE"), /\[REDACTED\]/);
 	assert.match(redact("token " + "xox" + "b-1234567890-abcdef"), /\[REDACTED\]/);
-	assert.match(redact("long opaque token abcdefghijklmnopqrstuvwxyz0123456789"), /\[REDACTED\]/);
+	assert.equal(redact("long opaque token Zx9Qw3Er7Ty1Ui5Op2As6Df8Gh4Jk0LzXc9Vb3Nm"), "long opaque token [REDACTED]");
 	assert.equal(redact("Migrate joysort2026 from x86 to arm64/Jetson"), "Migrate joysort2026 from x86 to arm64/Jetson");
 	assert.equal(redact(undefined), "");
 });

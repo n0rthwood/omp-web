@@ -11,6 +11,7 @@ import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { assertIsolatedAgentDir } from "../../lib/live-verification/harness-support.mjs";
 import { createSmartTodo } from "../../plugins/smart-todo/src/index.ts";
 import { resolveBuiltinExtensionOptions } from "./builtin-extensions.ts";
+import { withExtensionTools } from "./web-compat.ts";
 
 const agentDir = getAgentDir();
 assertIsolatedAgentDir(agentDir);
@@ -57,7 +58,14 @@ async function observe(label, options) {
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(errors, [], `${label}: extension errors`);
 
+  // review#5: the browser's tool picker re-applies a preset mid-session
+  // (web-compat `set_tools`), exactly as the host does at creation.
+  await session.setActiveToolsByName(withExtensionTools(session, before.active));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const activeAfterPreset = session.getActiveToolNames();
+
   const result = {
+    activeAfterPreset,
     activeBefore: before.active,
     enabledBefore: before.enabled,
     activeAfter: session.getActiveToolNames(),
@@ -81,13 +89,44 @@ const builtin = (restricted) => resolveBuiltinExtensionOptions({
   discoveredExtensionPaths: [],
 });
 
+// review#5, the other half: once Smart TODO is switched on for the session, a
+// preset change keeps its tool; switched off again, a preset change does not
+// bring it back.
+async function switched() {
+  const errors = [];
+  const settings = await Settings.loadIsolated({ cwd, agentDir, inMemory: true });
+  const { session } = await createAgentSession({
+    cwd, agentDir, settings, sessionManager: SessionManager.inMemory(cwd), enableMCP: false, enableLsp: false, ...builtin(false),
+  });
+  await initializeExtensions(session, {
+    mode: "rpc", trackExtensionSend: () => {},
+    reportRuntimeError: (error) => errors.push(error), reportSendError: (_, error) => errors.push(String(error)),
+  });
+  const preset = session.getActiveToolNames();
+  const runner = session.extensionRunner;
+  const command = runner.getCommand("smart-todo");
+  await command.handler("on", runner.createContext());
+  const on = session.getActiveToolNames().includes("smart_todo");
+  await session.setActiveToolsByName(withExtensionTools(session, preset));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const onAfterPreset = session.getActiveToolNames().includes("smart_todo");
+  await command.handler("off", runner.createContext());
+  const off = session.getActiveToolNames().includes("smart_todo");
+  await session.setActiveToolsByName(withExtensionTools(session, preset));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const offAfterPreset = session.getActiveToolNames().includes("smart_todo");
+  await session.dispose();
+  assert.deepEqual(errors, [], "switched: extension errors");
+  return { presetHasTool: preset.includes("smart_todo"), on, onAfterPreset, off, offAfterPreset };
+}
+
 const baseline = await observe("baseline", {});
 const withBuiltin = await observe("builtin", builtin(false));
 const restrictedOptions = builtin(true);
 const restricted = await observe("restricted", { toolNames: [], restrictToolNames: true, ...restrictedOptions });
 
 await Bun.write(process.argv[2], JSON.stringify({
-  baseline, withBuiltin, restricted,
+  baseline, withBuiltin, restricted, switched: await switched(),
   builtinOptionKeys: Object.keys(builtin(false)),
   restrictedOptionKeys: Object.keys(restrictedOptions),
 }));

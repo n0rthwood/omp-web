@@ -4,7 +4,9 @@ import { useI18n } from "@/hooks/useI18n";
 
 // #205 / #209: bounded, plain-text preview of the Smart TODO working state.
 //
-// Exact SmartTodoState in tool-result / custom-message `details` (not nested),
+// A SmartTodoState-shaped snapshot in tool-result / custom-message `details`
+// (not nested): the full state in older journals, the plugin's compact
+// `uiProjection` since the #209 review (same field names, fewer of them),
 // validated structurally without importing the plugin. Version 2 (#209) adds
 // the requirements ledger, judge verdicts, owner decisions and the candidate /
 // proposed statuses; version 1 snapshots in older journals still parse and
@@ -107,7 +109,7 @@ export interface SmartTodoPreview {
   truncatedNodes: number; // valid nodes dropped by the caps
 }
 
-export const SMART_TODO_MAX_NODES = 96; // plugin maxNodes default (v2)
+export const SMART_TODO_MAX_NODES = 96; // render cap (the plugin allows 64 open nodes by default, plus closed ones)
 export const SMART_TODO_MAX_DEPTH = 8; // above the plugin maxDepth default
 export const SMART_TODO_MAX_REQUIREMENTS = 48;
 export const SMART_TODO_MAX_DECISIONS = 8;

@@ -9,7 +9,7 @@ const { loadSettings, settingsFor, userSettingsPath, USER_FILE_ENV } = await imp
 
 const DEFAULTS = {
   enabled: true, judgeModel: ["@judge", "@slow", "@default"], judgeThinking: "auto", reminders: true,
-  judgeMaxOutputTokens: 4096, judgeTimeoutMs: 120000, judgeTokenBudget: 2000000, maxStopContinues: 6, maxNodes: 96, maxDepth: 5,
+  judgeMaxOutputTokens: 4096, judgeTimeoutMs: 120000, judgeTokenBudget: 2000000, maxStopContinues: 6, maxNodes: 64, maxDepth: 5,
 };
 
 test("defaults: enabled as a plugin, disabled as the omp-web built-in", () => {

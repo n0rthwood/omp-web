@@ -195,11 +195,22 @@ const EXTENSION_GATED_TYPES: Record<string, true> = {
   execute_slash_command: true,
 };
 
+/**
+ * A web tool preset names coding tools only; extension tools ride along.
+ * A `defaultInactive` extension tool (Smart TODO's `smart_todo`, #209) is the
+ * exception: it is switched on by its own extension, so a preset change keeps
+ * it only when it is active right now and never activates it.
+ */
 export function withExtensionTools(session: AgentSession, toolNames: string[]): string[] {
   if (toolNames.length === 0) return [];
+  const active = new Set(session.getActiveToolNames());
   const extensionToolNames = session
     .getAllToolNames()
-    .filter((name) => CODING_TOOL_NAMES[name] !== true);
+    .filter((name) => CODING_TOOL_NAMES[name] !== true)
+    .filter((name) => {
+      const tool = session.getToolByName(name) as { defaultInactive?: boolean; hidden?: boolean } | undefined;
+      return active.has(name) || !(tool?.defaultInactive === true || tool?.hidden === true);
+    });
   return [...new Set([...toolNames, ...extensionToolNames])];
 }
 

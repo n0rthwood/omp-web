@@ -19,6 +19,10 @@ export interface SmartTodoReport {
 	discoveries: string[];
 	ref?: string; // toolCallId
 	agentId?: string;
+	/** Only the head of the report was delivered (a preview, or cut): sections
+	 *  may be missing. No candidates are harvested and no judge accepts on it
+	 *  until the full report is filed with `report`. */
+	incomplete?: boolean;
 }
 
 export interface SmartTodoNode {
@@ -40,6 +44,9 @@ export interface SmartTodoNode {
 	sourceNodeId?: string;
 	verdictId?: string;
 	priority?: SmartTodoPriority;
+	/** Closed leaf children compacted away under size pressure (review#1).
+	 *  `last` is the highest child ordinal ever issued, so ids are never reused. */
+	archived?: { completed: number; dropped: number; last?: number };
 	createdSeq: number;
 	updatedSeq: number;
 	completedSeq?: number;
@@ -102,6 +109,10 @@ export interface SmartTodoState {
 }
 
 export interface Limits {
+	/** Cap on OPEN nodes (candidate, proposed, pending, in_progress, blocked),
+	 *  the root included. Completed and dropped nodes do not count: closing or
+	 *  rejecting work frees room. Closed leaves are archived into a per-parent
+	 *  counter when the snapshot grows large (see `archiveClosed`). */
 	maxNodes: number;
 	maxDepth: number;
 }
@@ -115,7 +126,7 @@ export interface SmartTodoOpenWork {
 
 export const MAX_STATE_BYTES = 49152; // 48 KiB hard cap on serialized state
 export const MAX_RECAP_BYTES = 3072; // 3 KiB model-facing recap
-export const DEFAULT_LIMITS: Limits = { maxNodes: 96, maxDepth: 5 };
+export const DEFAULT_LIMITS: Limits = { maxNodes: 64, maxDepth: 5 };
 export const MAX_TITLE_CHARS = 100;
 export const MAX_PURPOSE_CHARS = 300;
 export const MAX_ACCEPTANCE_CHARS = 300;
@@ -144,6 +155,14 @@ export const TRUNCATION_MARKER = "…[cut]";
 export const USER_ONLY_OPS: readonly string[] = ["answer", "req_waive", "req_edit"];
 
 const HARD_MAX_NODES = 256;
+/** Archive closed leaves once the snapshot passes this size … */
+const ARCHIVE_AT_BYTES = Math.floor(MAX_STATE_BYTES * 0.8);
+/** … down to this size. */
+const ARCHIVE_TO_BYTES = Math.floor(MAX_STATE_BYTES * 0.6);
+/** The newest closed nodes are never archived. */
+const ARCHIVE_KEEP_RECENT = 12;
+/** Room kept under HARD_MAX_NODES for one operation's new nodes. */
+const ARCHIVE_NODE_MARGIN = 24;
 const STATUSES: readonly string[] = ["candidate", "proposed", "pending", "in_progress", "blocked", "completed", "dropped"];
 const KINDS: readonly string[] = ["goal", "subgoal", "task"];
 const PRIORITIES: readonly string[] = ["now", "next", "later"];
@@ -213,10 +232,16 @@ function descendantsOf(state: SmartTodoState, id: string): SmartTodoNode[] {
 	walk(id);
 	return out;
 }
+function openCount(state: SmartTodoState): number {
+	let count = 0;
+	for (const node of state.nodes) if (isOpen(node.status)) count += 1;
+	return count;
+}
 function nextChildId(state: SmartTodoState, parentId: string): string {
-	// Closed nodes stay in the snapshot. Their ids can never be recycled.
+	// Ids are never recycled: closed nodes stay in the snapshot, and archived
+	// ones leave their highest ordinal on the parent.
 	const prefix = parentId === "t0" ? "t" : `${parentId}.`;
-	let max = 0;
+	let max = findNode(state, parentId)?.archived?.last ?? 0;
 	for (const child of state.nodes) {
 		if (child.parentId === parentId) max = Math.max(max, Number(child.id.slice(prefix.length)));
 	}
@@ -311,17 +336,66 @@ function truncateToBytes(text: string, maxBytes: number): string {
 	return new TextDecoder().decode(bytes.slice(0, end));
 }
 
-/** Verdicts are the only expendable content: trim the oldest first, keep the
- *  newest (it anchors the id sequence), then give up. */
-function ensureFits(state: SmartTodoState): void {
+/** Compact closed LEAF nodes into `archived` counters on their parent, oldest
+ *  first, until the snapshot is back under the targets. Never archives the
+ *  root, the newest ARCHIVE_KEEP_RECENT closed nodes, or a node referenced by
+ *  a requirement's `nodes`, an owner decision, a kept verdict or another
+ *  node's `sourceNodeId`. A parent whose children are all archived becomes a
+ *  leaf and can follow; its counters roll up. */
+function archiveClosed(state: SmartTodoState, maxTotal: number): void {
+	let bytes = stateBytes(state);
+	if (bytes <= ARCHIVE_AT_BYTES && state.nodes.length <= maxTotal) return;
+	const closed = state.nodes.filter((n) => n.id !== "t0" && isTerminal(n.status)).sort((a, b) => b.updatedSeq - a.updatedSeq);
+	const keep = new Set<string>(closed.slice(0, ARCHIVE_KEEP_RECENT).map((n) => n.id));
+	for (const r of state.requirements) for (const id of r.nodes ?? []) keep.add(id);
+	for (const d of state.decisions) if (d.nodeId) keep.add(d.nodeId);
+	for (const v of state.verdicts.slice(-MAX_VERDICTS)) if (v.subject) keep.add(v.subject);
+	const done = () => bytes <= ARCHIVE_TO_BYTES && state.nodes.length <= maxTotal;
+	for (let pass = 0; pass < 8 && !done(); pass += 1) {
+		const parents = new Set<string>();
+		const sources = new Set<string>();
+		for (const n of state.nodes) {
+			if (n.parentId) parents.add(n.parentId);
+			if (n.sourceNodeId) sources.add(n.sourceNodeId);
+		}
+		const gone = new Set<string>();
+		const oldest = state.nodes
+			.filter((n) => n.id !== "t0" && isTerminal(n.status) && !keep.has(n.id) && !parents.has(n.id) && !sources.has(n.id))
+			.sort((a, b) => a.updatedSeq - b.updatedSeq);
+		for (const node of oldest) {
+			if (done()) break;
+			const parent = findNode(state, node.parentId as string);
+			if (!parent) continue;
+			const sum = parent.archived ?? { completed: 0, dropped: 0 };
+			const own = node.archived ?? { completed: 0, dropped: 0 };
+			const before = byteLen(JSON.stringify(parent));
+			parent.archived = {
+				completed: sum.completed + own.completed + (node.status === "completed" ? 1 : 0),
+				dropped: sum.dropped + own.dropped + (node.status === "dropped" ? 1 : 0),
+				last: Math.max(sum.last ?? 0, Number(node.id.slice(node.id.lastIndexOf(".") + 1).replace(/^t/, ""))),
+			};
+			bytes += byteLen(JSON.stringify(parent)) - before - byteLen(JSON.stringify(node)) - 1;
+			gone.add(node.id);
+		}
+		if (gone.size === 0) break;
+		state.nodes = state.nodes.filter((n) => !gone.has(n.id));
+		bytes = stateBytes(state);
+	}
+}
+
+/** Archive closed leaves first; verdicts are the next expendable content:
+ *  trim the oldest, keep the newest (it anchors the id sequence), then give up. */
+function ensureFits(state: SmartTodoState, limits?: Limits): void {
 	if (state.verdicts.length > MAX_VERDICTS) state.verdicts = state.verdicts.slice(-MAX_VERDICTS);
+	archiveClosed(state, Math.min(HARD_MAX_NODES - ARCHIVE_NODE_MARGIN, 4 * (limits?.maxNodes ?? DEFAULT_LIMITS.maxNodes)));
+	if (state.nodes.length > HARD_MAX_NODES) fail(`map is full (${state.nodes.length} nodes): close or reject finished and undecided work`);
 	while (stateBytes(state) > MAX_STATE_BYTES) {
 		if (state.verdicts.length <= 1) fail(`map is full (state would exceed ${MAX_STATE_BYTES} bytes): drop finished branches or shorten text`);
 		state.verdicts.shift();
 	}
 }
 /** Re-establish derived invariants, bump seq/revision, enforce the byte cap. */
-function commit(next: SmartTodoState): SmartTodoState {
+function commit(next: SmartTodoState, limits?: Limits): SmartTodoState {
 	if (next.focus) {
 		const focus = findNode(next, next.focus);
 		if (!focus || isTerminal(focus.status)) next.focus = null;
@@ -334,7 +408,7 @@ function commit(next: SmartTodoState): SmartTodoState {
 	next.seq += 1;
 	next.revision += 1;
 	next.pendingContext = true;
-	ensureFits(next);
+	ensureFits(next, limits);
 	return next;
 }
 /** Equality on the change-bearing slices, ignoring counters and timestamps. */
@@ -456,7 +530,7 @@ function createNode(
 
 /** `next` is a private draft. A bad reference discards the whole draft. */
 function appendBatch(next: SmartTodoState, items: readonly NodeSpec[], origin: SmartTodoOrigin, limits: Limits, seq: number): void {
-	if (next.nodes.length + items.length > limits.maxNodes) fail(`batch would exceed maxNodes ${limits.maxNodes}`);
+	if (openCount(next) + items.length > limits.maxNodes) fail(`batch would exceed maxNodes ${limits.maxNodes} open nodes (close, drop or reject open work to make room)`);
 	const refs = new Map<string, string>();
 	for (const item of items) {
 		if (item.ref && refs.has(item.ref)) fail(`duplicate ref: ${item.ref}`);
@@ -516,7 +590,8 @@ function isReport(value: unknown): boolean {
 		boundedString(value.method, MAX_REPORT_FIELD_CHARS, true) &&
 		stringList(value.caveats, MAX_REPORT_ITEMS, MAX_REPORT_ITEM_CHARS) &&
 		stringList(value.discoveries, MAX_REPORT_ITEMS, MAX_REPORT_ITEM_CHARS) &&
-		optionalString(value.ref, MAX_REF_CHARS) && optionalString(value.agentId, MAX_REF_CHARS);
+		optionalString(value.ref, MAX_REF_CHARS) && optionalString(value.agentId, MAX_REF_CHARS) &&
+		(value.incomplete === undefined || typeof value.incomplete === "boolean");
 }
 
 export function isState(data: unknown): data is SmartTodoState {
@@ -565,6 +640,8 @@ export function isState(data: unknown): data is SmartTodoState {
 		if (!optionalString(raw.sourceNodeId, MAX_REF_CHARS)) return false;
 		if (!counter(raw.createdSeq) || !counter(raw.updatedSeq)) return false;
 		if (raw.completedSeq !== undefined && !counter(raw.completedSeq)) return false;
+		if (raw.archived !== undefined && (!isPlainObject(raw.archived) || !counter(raw.archived.completed) || !counter(raw.archived.dropped) ||
+			(raw.archived.last !== undefined && !counter(raw.archived.last)))) return false;
 		if (raw.id !== "t0" && raw.purpose === undefined && (raw.kind === "subgoal" || raw.origin === "judge" || raw.origin === "report")) return false;
 	}
 	const root = byId.get("t0");
@@ -777,7 +854,7 @@ export function mutate(
 			const item = parseSpec(state, params, "add", { allowed: ["op", ...NODE_FIELDS] });
 			const next = clone(state);
 			appendBatch(next, [item], origin, limits, next.seq + 1);
-			return commit(next);
+			return commit(next, limits);
 		}
 		case "done":
 		case "drop":
@@ -866,7 +943,7 @@ function mutateInit(
 		const items = parseItems(state);
 		if (items.length > 0) appendBatch(state, items, origin, limits, seq);
 		state.pendingContext = true;
-		ensureFits(state);
+		ensureFits(state, limits);
 		return state;
 	}
 
@@ -1186,10 +1263,11 @@ function normalizeReport(raw: Record<string, unknown>): SmartTodoReport {
 		result: field(raw.result), evidence: field(raw.evidence), method: field(raw.method),
 		caveats: list(raw.caveats), discoveries: list(raw.discoveries),
 		...(ref !== undefined && { ref }), ...(agentId !== undefined && { agentId }),
+		...(raw.incomplete === true && { incomplete: true }),
 	};
 }
 
-function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoReport, limits: Limits): { state: SmartTodoState; candidates: string[] } {
+function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoReport, limits: Limits): { state: SmartTodoState; candidates: string[]; skipped: number } {
 	const draft = clone(prev);
 	const seq = draft.seq + 1;
 	const node = findNode(draft, nodeId) as SmartTodoNode;
@@ -1198,16 +1276,25 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 	// Caveats and discoveries are tracked work until someone judges them away.
 	const parentId = followUpParent(draft, nodeId, limits);
 	const created: string[] = [];
-	if (parentId !== undefined) {
+	let skipped = 0;
+	// An incomplete (head-only) report is stored as it is: its follow-up work
+	// is harvested when the full report is filed.
+	if (parentId === undefined && !report.incomplete) skipped = report.caveats.length + report.discoveries.length;
+	if (parentId !== undefined && !report.incomplete) {
 		const titles = new Set(draft.nodes.map((n) => normalizeKey(n.title)));
 		const items = [
 			...report.caveats.map((text) => ({ text, label: "caveat" })),
 			...report.discoveries.map((text) => ({ text, label: "discovery" })),
 		];
+		let open = openCount(draft);
 		for (const item of items) {
-			if (draft.nodes.length >= limits.maxNodes) break;
 			const title = clip(item.text, MAX_TITLE_CHARS);
 			if (titles.has(normalizeKey(title))) continue;
+			if (open >= limits.maxNodes) {
+				skipped += 1;
+				continue;
+			}
+			open += 1;
 			titles.add(normalizeKey(title));
 			const spec: NodeSpec = { title, kind: "task", purpose: clip(`${item.label} reported by ${nodeId}: ${item.text}`, MAX_PURPOSE_CHARS) };
 			created.push(createNode(draft, parentId, spec, "candidate", "report", seq, { sourceNodeId: nodeId }).id);
@@ -1216,10 +1303,11 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 	// Under byte pressure the report outranks its candidates: shed the newest.
 	for (;;) {
 		try {
-			return { state: commit(clone(draft)), candidates: created };
+			return { state: commit(clone(draft), limits), candidates: created, skipped };
 		} catch (error) {
 			const last = created.pop();
 			if (last === undefined) throw error;
+			skipped += 1;
 			draft.nodes = draft.nodes.filter((n) => n.id !== last);
 		}
 	}
@@ -1227,8 +1315,9 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 
 /** Store a (subagent or main) report on a node and harvest its caveats and
  *  discoveries as de-duplicated `candidate` nodes. Bounds, never rejects, an
- *  over-long report; keeps as many candidates as the node cap allows. */
-export function applyReport(prev: SmartTodoState, nodeId: string, report: unknown, limits: Limits): { state: SmartTodoState; candidates: string[] } {
+ *  over-long report; keeps as many candidates as the open-node cap allows and
+ *  stores the report even when none fits (`skipped` counts those left out). */
+export function applyReport(prev: SmartTodoState, nodeId: string, report: unknown, limits: Limits): { state: SmartTodoState; candidates: string[]; skipped: number } {
 	if (prev === undefined) fail("cannot apply a report without state");
 	checkLimits(limits);
 	if (!isPlainObject(report)) fail("report must be an object");
@@ -1244,7 +1333,7 @@ export function registerDispatch(prev: SmartTodoState, dispatch: { title: string
 	if (prev === undefined) fail("cannot register a dispatch without state");
 	checkLimits(limits);
 	if (!isPlainObject(dispatch) || !isNonEmptyString(dispatch.title)) fail("dispatch title is required");
-	if (prev.nodes.length >= limits.maxNodes) fail(`map is full (maxNodes ${limits.maxNodes})`);
+	if (openCount(prev) >= limits.maxNodes) fail(`map is full (${limits.maxNodes} open nodes)`);
 	const next = clone(prev);
 	const seq = next.seq + 1;
 	let parentId: string | undefined;
@@ -1259,7 +1348,7 @@ export function registerDispatch(prev: SmartTodoState, dispatch: { title: string
 	}
 	if (parentId === undefined) fail(parentError(next, "t0", limits) ?? "no open parent for the dispatch");
 	const node = createNode(next, parentId, { title: clip(dispatch.title.replace(/\s+/gu, " "), MAX_TITLE_CHARS), kind: "task" }, "in_progress", "agent", seq);
-	return { state: commit(next), nodeId: node.id };
+	return { state: commit(next, limits), nodeId: node.id };
 }
 
 // ---------------------------------------------------------------------------
@@ -1284,7 +1373,7 @@ function overallReasoning(output: Record<string, unknown>): string {
 }
 function roomForNode(ctx: VerdictContext): void {
 	if (!ctx.allowCreate) fail("map is full (state byte cap)");
-	if (ctx.next.nodes.length >= ctx.limits.maxNodes) fail(`map is full (maxNodes ${ctx.limits.maxNodes})`);
+	if (openCount(ctx.next) >= ctx.limits.maxNodes) fail(`map is full (maxNodes ${ctx.limits.maxNodes} open nodes)`);
 }
 
 function fileDecision(ctx: VerdictContext, raw: unknown, label: string, nodeId?: string, fallback: { question?: string; why?: string } = {}): string | undefined {
@@ -1656,7 +1745,7 @@ export function applyVerdict(
 			conclusion: clip(conclusion, MAX_VERDICT_CONCLUSION_CHARS), reasoning: overallReasoning(output),
 			quotes: ctx.quotes, seq: ctx.seq, ...(model !== undefined && { model }),
 		});
-		return { state: commit(next), applied: ctx.applied, dropped: ctx.dropped };
+		return { state: commit(next, limits), applied: ctx.applied, dropped: ctx.dropped };
 	};
 	try {
 		return run(true);
@@ -1709,10 +1798,12 @@ const REQUIREMENT_MARKERS: Record<SmartTodoRequirement["status"], string> = { op
 
 function countSuffix(state: SmartTodoState, node: SmartTodoNode): string {
 	const descendants = descendantsOf(state, node.id);
-	if (descendants.length === 0) return "";
-	const closed = descendants.filter((d) => isTerminal(d.status)).length;
+	let archived = 0;
+	for (const n of [node, ...descendants]) archived += (n.archived?.completed ?? 0) + (n.archived?.dropped ?? 0);
+	if (descendants.length + archived === 0) return "";
+	const closed = descendants.filter((d) => isTerminal(d.status)).length + archived;
 	const undecided = descendants.filter((d) => isUndecided(d.status)).length;
-	return ` ${closed}/${descendants.length} done${undecided > 0 ? `, ${undecided} undecided` : ""}`;
+	return ` ${closed}/${descendants.length + archived} done${undecided > 0 ? `, ${undecided} undecided` : ""}${archived > 0 ? ` (${archived} archived)` : ""}`;
 }
 
 /** Focus branch expanded, the other branches collapsed to their counts. */
@@ -1817,7 +1908,7 @@ function buildRecap(state: SmartTodoState, previous: SmartTodoState | undefined,
 	const next = nextActionable(state);
 	const nextLine = next.length > 0 ? `Next: ${next.map((n) => `${n.id} ${format(n.title, 60)}`).join("; ")}` :
 		undecided.length > 0 ? "Next: decide the undecided nodes below." :
-		state.nodes.length === 1 ? "Next: use init with items (omit goal) to map the requested outcomes." :
+		state.nodes.length === 1 && !state.nodes[0].archived ? "Next: use init with items (omit goal) to map the requested outcomes." :
 		state.nodes.some((n) => n.id !== "t0" && isOpen(n.status)) ? "Next: no startable node — resolve the blocked ones." :
 		"Next: all nodes closed — check every requirement before completing the goal.";
 
@@ -1923,6 +2014,8 @@ export function renderFull(state: SmartTodoState): string {
 		if (node.serves?.length) lines.push(`${pad}    serves: ${node.serves.join(", ")}`);
 		field("evidence", node.evidence);
 		field("rationale", node.rationale);
+		if (node.archived) lines.push(`${pad}    archived closed children: ${node.archived.completed} completed, ${node.archived.dropped} dropped`);
+		if (node.report?.incomplete) lines.push(`${pad}    report INCOMPLETE: only its head was delivered; not judged`);
 		if (node.report) {
 			field("report result", node.report.result);
 			field("report evidence", node.report.evidence);
@@ -1949,6 +2042,58 @@ export function renderFull(state: SmartTodoState): string {
 		if (v.reasoning) lines.push(`      reasoning: ${quoted(v.reasoning)}`);
 	}
 	return lines.join("\n");
+}
+
+/**
+ * The compact snapshot attached as `details` to tool results and cards
+ * (review#7). It keeps the state's shape, so the UI parses it like a state,
+ * but only what the UI renders: goal, ledger, open owner decisions, the tree
+ * (status / purpose / acceptance / ownerCheck, bounded notes), the newest
+ * verdict and the spend. The authoritative state is the journal entry; this
+ * is never read back.
+ */
+export function uiProjection(state: SmartTodoState): Record<string, unknown> {
+	const short = (value: string | undefined, max: number) => (value === undefined ? undefined : clip(value, max));
+	const verdict = state.verdicts.at(-1);
+	return {
+		version: 2,
+		goal: {
+			source: state.goal.source, text: clip(state.goal.text, 320),
+			...(state.goal.nativeGoalId !== undefined && { nativeGoalId: state.goal.nativeGoalId }),
+			...(state.goal.requestExcerpt !== undefined && { requestExcerpt: clip(state.goal.requestExcerpt, 400) }),
+		},
+		focus: state.focus,
+		revision: state.revision,
+		spend: state.spend,
+		...(state.disabled !== undefined && { disabled: state.disabled }),
+		requirements: state.requirements.map((r) => ({
+			id: r.id, text: r.text, quote: short(r.quote, 200), status: r.status,
+			...(r.evidence !== undefined && { evidence: short(r.evidence, 160) }), ...(r.ownerCheck && { ownerCheck: true }),
+		})),
+		decisions: state.decisions.filter((d) => d.status === "open").map((d) => ({
+			id: d.id, question: d.question, why: d.why, options: d.options, status: d.status,
+			...(d.recommendation !== undefined && { recommendation: d.recommendation }), ...(d.nodeId !== undefined && { nodeId: d.nodeId }),
+		})),
+		verdicts: verdict ? [verdict] : [],
+		nodes: state.nodes.map((n) => {
+			const open = isOpen(n.status);
+			// A harvested candidate's purpose restates its title: keep the provenance only.
+			const purpose = n.origin === "report" && n.purpose?.endsWith(n.title) ? n.purpose.slice(0, -n.title.length).replace(/[:\s]+$/, "") : n.purpose;
+			return {
+				id: n.id, parentId: n.parentId, title: n.title, kind: n.kind, status: n.status, origin: n.origin,
+				...(open && purpose && { purpose: short(purpose, 160) }),
+				...(open && n.acceptance !== undefined && { acceptance: short(n.acceptance, 160) }),
+				...(n.serves && { serves: n.serves }),
+				...(n.ownerCheck && { ownerCheck: true }),
+				...(n.priority && { priority: n.priority }),
+				...(n.evidence !== undefined && { evidence: short(n.evidence, 160) }),
+				...(n.rationale !== undefined && { rationale: short(n.rationale, 160) }),
+				...(n.report && { report: { result: short(n.report.result, 160), ...(n.report.incomplete && { incomplete: true }) } }),
+				...(n.verdictId !== undefined && { verdictId: n.verdictId }),
+				...(n.archived && { archived: { completed: n.archived.completed, dropped: n.archived.dropped } }),
+			};
+		}),
+	};
 }
 
 // ---------------------------------------------------------------------------

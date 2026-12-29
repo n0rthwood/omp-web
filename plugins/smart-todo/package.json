@@ -15,7 +15,7 @@
       "judgeTimeoutMs": { "type": "number", "default": 120000, "min": 1000, "max": 600000, "description": "Timeout of one asynchronous judge question; the stop hook always uses 25 s" },
       "judgeTokenBudget": { "type": "number", "default": 2000000, "min": 0, "description": "Per-session judge input + output tokens; 0 turns the judge off" },
       "maxStopContinues": { "type": "number", "default": 6, "min": 0, "max": 8, "description": "How often one prompt may be continued by the stop hook" },
-      "maxNodes": { "type": "number", "default": 96, "min": 1, "max": 256 },
+      "maxNodes": { "type": "number", "default": 64, "min": 1, "max": 256, "description": "Open nodes (candidate, proposed, pending, in progress, blocked) the map may hold; completed and dropped nodes do not count and are archived into per-parent counters when the map grows large" },
       "maxDepth": { "type": "number", "default": 5, "min": 1, "max": 8 },
       "reminders": { "type": "boolean", "default": true, "description": "Deliver verdict cards to the running agent" }
     }

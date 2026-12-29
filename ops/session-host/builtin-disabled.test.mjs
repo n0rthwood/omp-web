@@ -10,7 +10,7 @@ import { buildIsolatedHome, runHarness } from "../../lib/live-verification/harne
 // event sequence, same journal entries, nothing smart-todo anywhere. Real
 // AgentSessions in a child process under a throwaway HOME — the real
 // ~/.omp/agent is never read or written.
-test("the disabled Smart TODO built-in leaves a fresh session unchanged", { timeout: 60000 }, async () => {
+test("the disabled Smart TODO built-in leaves a fresh session unchanged (review#5: also across a tool-preset change)", { timeout: 60000 }, async () => {
   const home = buildIsolatedHome("builtin209") // label lands in the cwd path, so it must not contain "smart-todo";
   try {
     const { exitCode, stderr, result } = await runHarness(join(import.meta.dir, "builtin-disabled-harness.mjs"), {
@@ -42,6 +42,14 @@ test("the disabled Smart TODO built-in leaves a fresh session unchanged", { time
     assert.deepEqual(withBuiltin.mounted, baseline.mounted);
     assert.equal(withBuiltin.activeAfter.includes("smart_todo"), false);
     assert.equal(withBuiltin.mounted.includes("smart_todo"), false);
+
+    // review#5: a tool-preset change (the host's `withExtensionTools`) must not
+    // activate the default-inactive tool of a disabled built-in …
+    assert.deepEqual(withBuiltin.activeAfterPreset, baseline.activeAfterPreset);
+    assert.equal(withBuiltin.activeAfterPreset.includes("smart_todo"), false);
+    // … keeps it once the owner switched Smart TODO on, and does not bring it
+    // back after it was switched off again.
+    assert.deepEqual(result.switched, { presetHasTool: false, on: true, onAfterPreset: true, off: false, offAfterPreset: false });
 
     // The model is offered the same tools and sees no smart-todo text.
     assert.deepEqual(withBuiltin.providerCalls, baseline.providerCalls);

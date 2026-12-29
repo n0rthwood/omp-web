@@ -95,6 +95,8 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
     active: () => active, setActiveTools: names => { active = names; },
     setIdle: value => { idle = value; },
     state: () => stateEntries().at(-1)?.data,
+    /** Judge usage as a reload would restore it: the newest account entry or state entry. */
+    spend: () => entries.filter(e => e.customType === "smart-todo-spend" || e.customType === "smart-todo-state").map(e => (e.customType === "smart-todo-spend" ? e.data : e.data.spend)).at(-1),
     emit: (type, event = {}) => events[type]?.({ type, ...event }, ctx),
     has: type => typeof events[type] === "function",
     tool: input => tool.execute("id", input, undefined, undefined, ctx),

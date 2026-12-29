@@ -393,6 +393,36 @@ test("a v1 payload from an older journal still renders (tree, flag, proposals)",
   assert.doesNotMatch(html, /smartTodo\./);
 });
 
+test("review#7: the compact snapshot the plugin attaches as details parses and renders like the full state", async () => {
+  const { mutate, applyReport, applyVerdict, uiProjection, isState } = await jiti.import("../plugins/smart-todo/src/state.ts");
+  const limits = { maxNodes: 64, maxDepth: 5 };
+  let full = mutate(undefined, { op: "init", goal: "Make the detector run on the Jetson", items: [
+    { title: "Port the pipeline", kind: "subgoal", purpose: "The detector must run on the board", ownerCheck: true },
+    { title: "Benchmark on the board", purpose: "Know whether it is fast enough", acceptance: "fps measured on the board" },
+  ] }, limits, "agent", "Please make it run on the Jetson.");
+  full = mutate(full, { op: "req_add", text: "Runs on the Jetson", quote: "run on the Jetson", source: { kind: "goal" } }, limits, "agent");
+  full = mutate(full, { op: "start", id: "t2" }, limits, "agent");
+  full = applyReport(full, "t2", { result: "9.8 fps on the board", evidence: "bench.log", method: "timed", caveats: ["Only tested for 60 s"], discoveries: [] }, limits).state;
+  full = applyVerdict(full, "stop", { verdict: "owner", reasoning: "Only the owner can pick.", gaps: [], decisions: [{ question: "Buy the Orin module?", why: "cost", options: ["yes", "no"] }] }, { model: "stub/judge" }, limits).state;
+  full = mutate(full, { op: "focus", id: "t2" }, limits, "agent");
+  full = { ...full, spend: { calls: 3, inputTokens: 1200, outputTokens: 90 } };
+  assert.equal(isState(full), true);
+  const compact = uiProjection(full);
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length);
+  assert.equal(compact.goalHistory, undefined);
+  const fromFull = parseSmartTodoState(full);
+  const fromCompact = parseSmartTodoState(compact);
+  assert.ok(fromCompact);
+  // Everything the card shows is the same from either payload, bar the harvested candidate's redundant purpose text.
+  const strip = (preview) => JSON.parse(JSON.stringify(preview, (key, value) => (key === "purpose" ? undefined : value)));
+  assert.deepEqual(strip(fromCompact), strip(fromFull));
+  const html = render(fromCompact);
+  for (const text of ["Make the detector run on the Jetson", "Runs on the Jetson", "Benchmark on the board", "Only tested for 60 s", "Buy the Orin module?", "Only the owner can pick.", "9.8 fps on the board"]) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.match(html, /data-smart-todo-node-id="t2"/);
+});
+
 test("both locales define every Smart TODO key the preview uses", () => {
   const en = Object.keys(enLocale.messages).filter((key) => key.startsWith("smartTodo.")).sort();
   const zh = Object.keys(zhCNLocale.messages).filter((key) => key.startsWith("smartTodo.")).sort();

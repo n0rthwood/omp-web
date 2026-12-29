@@ -830,7 +830,7 @@ test("verdict gaps respect the node cap and a closed goal per item", () => {
 	const gaps = [{ title: "g1", purpose: "p" }, { title: "g2", purpose: "p" }];
 	const capped = verdict(base, "stop", { verdict: "continue", reasoning: "r", gaps }, {}, { maxNodes: 6, maxDepth: 5 });
 	assert.deepEqual(capped.applied, ["stop gap 1: proposed t3 under t0"]);
-	assert.deepEqual(capped.dropped, ["stop gap 2: map is full (maxNodes 6)"]);
+	assert.deepEqual(capped.dropped, ["stop gap 2: map is full (maxNodes 6 open nodes)"]);
 	const closed = syncGoal(base, { id: "goal-1", objective: base.goal.text, status: "complete" });
 	const late = verdict(closed, "stop", { verdict: "continue", reasoning: "r", gaps });
 	assert.deepEqual(late.dropped, ["stop gap 1: the goal is closed", "stop gap 2: the goal is closed"]);

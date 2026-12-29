@@ -126,9 +126,31 @@ export function redact(text: string): string {
 	out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]");
 	out = out.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED]");
 	out = out.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b/g, "[REDACTED]");
-	// A single unbroken token of 24+ characters is opaque material, not prose.
-	out = out.replace(/\b[A-Za-z0-9][A-Za-z0-9_-]{23,}\b/g, "[REDACTED]");
+	// Unlabelled key material. Ordinary evidence must survive (commit hashes,
+	// UUIDs, model ids, file names, identifiers), so a long token is redacted
+	// only when it LOOKS like a key: see `looksLikeKey`.
+	out = out.replace(/\b[A-Za-z0-9][A-Za-z0-9_-]{31,}\b/g, (token) => (looksLikeKey(token) ? "[REDACTED]" : token));
 	return out;
+}
+
+/**
+ * A 32+ character token is treated as key material only when it mixes upper
+ * case, lower case and digits with many distinct characters, and is none of:
+ * pure hex (a hash), a UUID, three or more word-like segments joined by `-` /
+ * `_` (a model id or file name), or mostly lower-case words (an identifier).
+ */
+function looksLikeKey(token: string): boolean {
+	if (token.length < 32) return false;
+	if (!/[A-Z]/.test(token) || !/[a-z]/.test(token) || !/\d/.test(token)) return false;
+	if (/^[0-9a-fA-F]+$/.test(token)) return false;
+	if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(token)) return false;
+	const segments = token.split(/[-_]+/).filter(Boolean);
+	const wordLike = (segment: string) => segment.length <= 16 && (/[a-z]{3,}/.test(segment) || !(/[A-Z]/.test(segment) && /[a-z]/.test(segment) && /\d/.test(segment)));
+	if (segments.length >= 3 && segments.every(wordLike)) return false;
+	if (new Set(token).size < 16) return false;
+	let inWords = 0;
+	for (const run of token.match(/[a-z]{3,}/g) ?? []) inWords += run.length;
+	return inWords < token.length * 0.6;
 }
 
 // ---------------------------------------------------------------------------

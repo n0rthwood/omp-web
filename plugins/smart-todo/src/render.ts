@@ -64,6 +64,7 @@ function reportText(n: SmartTodoNode, full?: string): string {
 	const r = n.report;
 	if (!r) return "(no report)";
 	return [
+		...(r.incomplete ? ["(INCOMPLETE: only the beginning of this report was delivered; missing sections are unknown, not empty)"] : []),
 		`## Result\n${r.result || "(empty)"}`,
 		`## Evidence\n${r.evidence || "(empty)"}`,
 		`## Method\n${r.method || "(empty)"}`,
@@ -176,6 +177,14 @@ function unmet(state: SmartTodoState): string[] {
 	const open = state.requirements.filter((r) => r.status === "open");
 	if (open.length === 0) return [state.requirements.length > 0 ? "Unmet requirements: none recorded as open." : "Unmet requirements: the ledger is empty — record what the owner asked for with req_add (verbatim quote)."];
 	return ["Unmet requirements:", ...open.slice(0, 12).map((r) => `- ${r.id} ${q(r.text, 300)}${r.ownerCheck ? " [needs the owner's check]" : ""}`), ...(open.length > 12 ? [`- (+${open.length - 12} more: ${open.slice(12).map((r) => r.id).join(", ")})`] : [])];
+}
+
+/** One line for a run start whose map the model already holds (review#11). */
+export function positionLine(state: SmartTodoState): string {
+	const focus = state.focus ? node(state, state.focus) : undefined;
+	const work = actionable(state);
+	const open = state.requirements.filter((r) => r.status === "open").length;
+	return `[Smart TODO rev ${state.revision}] Map unchanged since your last recap (smart_todo view shows it). Focus: ${focus ? `${focus.id} ${q(focus.title, 80)}` : "none"} · ${open} requirement${open === 1 ? "" : "s"} open · ${work.undecided.length} undecided · ${work.nodes.length} open node${work.nodes.length === 1 ? "" : "s"}.`;
 }
 
 export type ContinueReason =

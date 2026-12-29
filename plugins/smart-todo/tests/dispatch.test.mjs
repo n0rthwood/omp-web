@@ -83,7 +83,7 @@ test("task envelopes and ask forms are reduced to their text", () => {
   const text = `<task-result id="Ada" agent="task" status="completed" duration="3s">\n<output>\n## Result\nok\n</output>\n</task-result>\n<task-result id="Bo" agent="task" status="failed (exit 1)" duration="1s">\n<preview full-output="agent://Bo">\nhead only\n</preview>\n</task-result>`;
   assert.deepEqual(parseEnvelopes(text), [
     { id: "Ada", status: "completed", output: "## Result\nok" },
-    { id: "Bo", status: "failed (exit 1)", output: "head only" },
+    { id: "Bo", status: "failed (exit 1)", output: "head only", preview: true, fullOutput: "agent://Bo" },
   ]);
   assert.equal(htmlToText('<form><p>Ship on <b>x86</b> or Jetson?</p><label><input type="radio" name="a" value="x86">x86</label></form>'), "Ship on x86 or Jetson?\nx86");
   assert.equal(findMarker("Port the detector (node:t1.2)."), "t1.2");

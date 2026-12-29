@@ -173,7 +173,9 @@ const view = await reopened.getToolByName("smart_todo").execute("view", { op: "v
 assert.equal(view.isError, undefined, JSON.stringify(view.content));
 assert.equal(view.details.goal.text, GOAL);
 assert.deepEqual(view.details.requirements.map(r => r.id), ["R1", "R2"]);
-assert.deepEqual(view.details.verdicts.map(v => v.id), state.verdicts.map(v => v.id));
+// `details` is the compact UI snapshot (review#7): the newest verdict only. The full state is the journal entry.
+assert.deepEqual(view.details.verdicts.map(v => v.id), [state.verdicts.at(-1).id]);
+assert.deepEqual(reopened.sessionManager.getBranch().filter(e => e.customType === "smart-todo-state").at(-1).data.verdicts.map(v => v.id), state.verdicts.map(v => v.id));
 assert.deepEqual(view.details.spend, spend);
 const added = await reopened.getToolByName("smart_todo").execute("add", { op: "add", title: "Run the detector on the board", serves: ["R1"] });
 assert.equal(added.isError, undefined, JSON.stringify(added.content));
