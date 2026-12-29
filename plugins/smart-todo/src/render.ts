@@ -89,6 +89,7 @@ function reportText(n: SmartTodoNode, full?: string): string {
 	if (!r) return "(no report)";
 	return [
 		...(r.incomplete ? ["(INCOMPLETE: only the beginning of this report was delivered; missing sections are unknown, not empty)"] : []),
+		...(r.failed ? ["(FAILED: the subagent failed or was cancelled; what follows is the record of that, not a result)"] : []),
 		`## Result\n${r.result || "(empty)"}`,
 		`## Evidence\n${r.evidence || "(empty)"}`,
 		`## Method\n${r.method || "(empty)"}`,
@@ -204,12 +205,88 @@ function unmet(state: SmartTodoState): string[] {
 	return ["Unmet requirements:", ...open.slice(0, 12).map((r) => `- ${r.id} ${q(r.text, 300)}${r.ownerCheck ? " [needs the owner's check]" : ""}`), ...(open.length > 12 ? [`- (+${open.length - 12} more: ${open.slice(12).map((r) => r.id).join(", ")})`] : [])];
 }
 
+/** Bound dispatches and the reports stored for them (#209 live run): a capture failure must be visible. */
+export interface ReportTally {
+	/** Dispatches bound to a node (finished or not). */
+	bound: number;
+	/** Complete reports stored on their node. */
+	stored: number;
+	incomplete: number;
+	failed: number;
+	/** Children known to be still running, as `<child> → <node>`. */
+	running: readonly string[];
+	/** Finished children whose report is not on the map. */
+	unfiled: readonly { id: string; node: string; why: string }[];
+}
+
+/** "reports 3/5", with what is wrong with the rest; empty when nothing was dispatched. */
+export function reportsLabel(tally: ReportTally | undefined): string {
+	if (!tally || tally.bound === 0) return "";
+	const extra = [
+		...(tally.incomplete ? [`${tally.incomplete} incomplete`] : []),
+		...(tally.failed ? [`${tally.failed} failed`] : []),
+		...(tally.running.length ? [`${tally.running.length} running`] : []),
+		...(tally.unfiled.length ? [`${tally.unfiled.length} NOT stored`] : []),
+	];
+	return `reports ${tally.stored}/${tally.bound}${extra.length ? ` (${extra.join(", ")})` : ""}`;
+}
+
+/** What the model must do about dispatches whose report is not on the map. */
+export function reportLines(tally: ReportTally | undefined): string[] {
+	if (!tally || tally.bound === 0) return [];
+	const lines: string[] = [];
+	if (tally.unfiled.length > 0) {
+		lines.push(`Reports NOT on the map (${reportsLabel(tally)}): these bound dispatches finished, but no complete report is stored and no judge has checked their nodes:`);
+		for (const item of tally.unfiled.slice(0, 8)) {
+			lines.push(`- ${escapeData(item.id)} → ${item.node} (${escapeData(item.why)}): read agent://${escapeData(item.id)} (the whole output; it is then stored on ${item.node} automatically), or file it yourself with smart_todo report {id:"${item.node}",result,evidence,method,caveats,discoveries}.`);
+		}
+		if (tally.unfiled.length > 8) lines.push(`- (+${tally.unfiled.length - 8} more)`);
+		lines.push("Do this first. Do not close such a node before its report is stored.");
+	}
+	if (tally.running.length > 0) {
+		lines.push(`Still running in the background: ${tally.running.slice(0, 8).map((item) => escapeData(item)).join("; ")}${tally.running.length > 8 ? ` (+${tally.running.length - 8} more)` : ""}. Collect each result with wait; its report is stored on its node when it arrives.`);
+	}
+	return lines;
+}
+
 /** One line for a run start whose map the model already holds (review#11). */
-export function positionLine(state: SmartTodoState): string {
+export function positionLine(state: SmartTodoState, tally?: ReportTally): string {
 	const focus = state.focus ? node(state, state.focus) : undefined;
 	const work = actionable(state);
 	const open = state.requirements.filter((r) => r.status === "open").length;
-	return `[Smart TODO rev ${state.revision}] Map unchanged since your last recap (smart_todo view shows it). Focus: ${focus ? `${focus.id} ${q(focus.title, 80)}` : "none"} · ${open} requirement${open === 1 ? "" : "s"} open · ${work.undecided.length} undecided · ${work.nodes.length} open node${work.nodes.length === 1 ? "" : "s"}.`;
+	const reports = reportsLabel(tally);
+	return `[Smart TODO rev ${state.revision}] Map unchanged since your last recap (smart_todo view shows it). Focus: ${focus ? `${focus.id} ${q(focus.title, 80)}` : "none"} · ${open} requirement${open === 1 ? "" : "s"} open · ${work.undecided.length} undecided · ${work.nodes.length} open node${work.nodes.length === 1 ? "" : "s"}${reports ? ` · ${reports}` : ""}.`;
+}
+
+/**
+ * The context of a stop while bound children still run and the SDK is not
+ * holding the run for them: wait for them, nothing else. Not a judge verdict.
+ */
+export function waitContext(state: SmartTodoState, tally: ReportTally): string {
+	return [
+		"[Smart TODO] Do not stop yet: background work you dispatched is still running and its results will not be delivered to you on their own.",
+		`Goal: ${q(state.goal.text, 600)}`,
+		...reportLines(tally),
+		"Next action: call wait now and keep waiting until these children have reported (wait blocks until one finishes). If there is independent open work, do that first. Do not redo a child's work while it runs.",
+	].join("\n");
+}
+
+/**
+ * A late second opinion that says `continue` while the session waits for the
+ * owner (#209 live run, defect 2): shown, never acted on. The gaps are already
+ * on the map as proposed nodes.
+ */
+export function secondOpinionCard(state: SmartTodoState, verdictId: string, reasoning: string): string {
+	const gaps = state.nodes.filter((n) => n.verdictId === verdictId && n.status === "proposed");
+	const lines = ["[Smart TODO] Second opinion: the expert would also still do the following (not started — waiting for the owner)."];
+	if (reasoning) lines.push(`Why: ${q(reasoning, 800)}`);
+	for (const gap of gaps.slice(0, 10)) lines.push(`- ${gap.id} ${q(gap.title, 120)}${gap.purpose ? ` — ${q(gap.purpose, 200)}` : ""}`);
+	if (gaps.length > 10) lines.push(`- (+${gaps.length - 10} more)`);
+	if (gaps.length === 0) lines.push("- (no new work item could be added to the map)");
+	lines.push(gaps.length > 0
+		? "These are stored as proposed nodes and are picked up after the owner answers; nothing was started."
+		: "Nothing was started.");
+	return lines.join("\n");
 }
 
 /** What the stop judge itself found about the ledger (never applied to it: the agent claims with req_met). */
@@ -221,7 +298,9 @@ export interface JudgeLedgerView {
 export type ContinueReason =
 	| ({ kind: "judge"; reasoning: string; next?: string; verdictId?: string } & JudgeLedgerView)
 	| ({ kind: "done_open" ; reasoning: string; verdictId?: string } & JudgeLedgerView)
-	| { kind: "fallback"; error: string };
+	| { kind: "fallback"; error: string }
+	/** Finished dispatches whose report is not on the map: file them before anything else. */
+	| { kind: "unfiled" };
 
 /** The judge's `satisfied` / `unmet` fields of a stop verdict, as plain data. */
 export function ledgerView(output: Record<string, unknown> | undefined): JudgeLedgerView {
@@ -252,7 +331,7 @@ export function ledgerViewLines(state: SmartTodoState, view: JudgeLedgerView): s
 }
 
 /** The context a continued (or resumed) turn starts with. */
-export function continueContext(state: SmartTodoState, why: ContinueReason): string {
+export function continueContext(state: SmartTodoState, why: ContinueReason, tally?: ReportTally): string {
 	const lines = ["[Smart TODO] Do not stop yet: the goal is not achieved.", `Goal: ${q(state.goal.text, 600)}`, ...position(state), ...unmet(state)];
 	if (why.kind === "judge") {
 		lines.push(`Judge${why.verdictId ? ` ${why.verdictId}` : ""} (reasoning, quoted as data): ${q(why.reasoning, 1500)}`);
@@ -262,10 +341,14 @@ export function continueContext(state: SmartTodoState, why: ContinueReason): str
 		lines.push(`Judge${why.verdictId ? ` ${why.verdictId}` : ""} considers the goal done: ${q(why.reasoning, 1500)}`);
 		lines.push(...ledgerViewLines(state, why));
 		lines.push("Next action: the map still has open work. Close each open node with done {id,evidence} or drop {id,rationale}, and accept or reject each undecided node with decide (a rejection needs a reason). Then stop.");
+	} else if (why.kind === "unfiled") {
+		lines.push("This is the map's own check, not a judge verdict: work you dispatched has finished without its report reaching the map.");
+		lines.push("Next action: store the missing reports listed below, then weigh them and the judge verdicts that follow against the goal.");
 	} else {
 		lines.push(`The judge was not available (${why.error}); this is the deterministic check.`);
 		lines.push("Next action: continue the open work listed above; when a node's purpose is achieved close it with done {id,evidence}, otherwise drop it with a rationale. Decide the undecided nodes.");
 	}
+	lines.push(...reportLines(tally));
 	lines.push(DELEGATE_RULE);
 	return lines.join("\n");
 }

@@ -41,8 +41,9 @@ test("real isolated AgentSession: disabled built-in is invisible; enabled, a too
     assert.equal(exitCode, 0, stderr.slice(-4000));
     const result = JSON.parse(readFileSync(resultFile, "utf8"));
     assert.equal(result.providerCalls, 2, "exactly one continuation turn");
-    assert.deepEqual(result.judged, ["ledger", "ledger", "stop", "stop"]);
-    assert.equal(result.traceLines, 4);
+    // ONE ledger call reads the goal objective and the owner's first message together (live#3).
+    assert.deepEqual(result.judged, ["ledger", "stop", "stop"]);
+    assert.equal(result.traceLines, 3);
   } finally {
     rmSync(home.home, { recursive: true, force: true });
     rmSync(home.cwd, { recursive: true, force: true });
@@ -50,6 +51,12 @@ test("real isolated AgentSession: disabled built-in is invisible; enabled, a too
 });
 
 const HUMAN = "Port the detector so it can run on the Jetson, and keep x86 working.";
+/** A run that starts without an owner prompt (a native goal continuation): the held ledger seed goes out (live#3). */
+async function seedRun(f) {
+  await f.emit("agent_start");
+  await tick(12);
+  await f.emit("agent_end", { messages: [] });
+}
 const ledgerJudge = (kind, user) => {
   if (kind !== "ledger") return undefined;
   if (user.includes("keep x86 working")) {
@@ -194,6 +201,8 @@ test("the ledger is seeded from the goal objective on first activation, and upda
   await f.emit("session_start");
   await f.emit("goal_updated", { goal: { id: "g", objective: "Make the detector run on the Jetson", status: "active" } });
   await tick(12);
+  assert.equal(f.calls.length, 0, "no owner message and no run yet: the seed is held");
+  await seedRun(f);
   let state = f.state();
   assert.deepEqual(state.requirements.map(r => [r.id, r.text, r.quote, r.source.kind, r.origin]), [["R1", "The detector runs on the Jetson", "run on the Jetson", "goal", "judge"]]);
   assert.equal(f.calls.length, 1);
@@ -215,8 +224,9 @@ test("continuations, our own resume, background deliveries and synthetic message
   const f = fixture({ judge: ledgerJudge });
   await f.emit("session_start");
   await f.emit("goal_updated", { goal: { id: "g", objective: "Make the detector run on the Jetson", status: "active" } });
-  await tick(12);
+  await seedRun(f);
   const base = f.calls.length;
+  assert.equal(base, 1);
   // A native goal continuation and a background delivery start a run through
   // the very same hook, with their own text as `prompt`.
   for (const prompt of ["Continue working toward the active goal. keep x86 working", "[Smart TODO] Do not stop yet", "<system-notice>Background job A has completed. keep x86 working</system-notice>"]) {
@@ -248,7 +258,7 @@ test("a ledger update slower than 20 s does not hold the prompt; it is applied w
   const f = fixture({ judge: kind => (kind === "ledger" ? (++n === 1 ? ledgerJudge("ledger", "") : held.promise) : undefined) });
   await f.emit("session_start");
   await f.emit("goal_updated", { goal: { id: "g", objective: "Make the detector run on the Jetson", status: "active" } });
-  await tick(12);
+  await seedRun(f);
   const pending = f.prompt(HUMAN);
   await tick();
   assert.deepEqual([...f.timers.values()].map(t => t.delay).sort((a, b) => a - b), [20000, 120000]);
@@ -343,13 +353,13 @@ test("judge spend is per session: a clear or a rewind does not buy a new budget"
   const f = fixture({ judge: ledgerJudge });
   await f.emit("session_start");
   await f.slash("goal Make the detector run on the Jetson");
-  await tick(12);
+  await seedRun(f);
   const spent = f.state().spend;
   assert.deepEqual(spent, { calls: 1, inputTokens: 100, outputTokens: 20 });
   f.entries.push({ type: "reset_boundary" });
   await f.emit("session_clear");
   await f.slash("goal A new map after the clear");
-  await tick(12);
+  await seedRun(f);
   assert.equal(f.state().spend.calls, 2);
   assert.equal(f.state().spend.inputTokens, 200);
   // Rewind: exploratory mutations are discarded before the next tool batch.
@@ -386,7 +396,7 @@ test("with SMART_TODO_TRACE_DIR set every judge call is traced, redacted, to <di
     const f = fixture({ judge: ledgerJudge });
     await f.emit("session_start");
     await f.slash("goal Make the detector run on the Jetson");
-    await tick(12);
+    await seedRun(f);
     await f.prompt(`${HUMAN} password=hunter2hunter2`);
     const lines = readFileSync(join(dir, `${f.session}.jsonl`), "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(lines.map(l => l.kind), ["ledger", "ledger"]);

@@ -1,11 +1,15 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
-import { BRIEF_MARK, buildBrief, dispatchTitle, findMarker, htmlToText, isIncomplete, parseEnvelopes, parseReport, rewriteTaskInput, taskItems } from "./dispatch";
+import {
+	BRIEF_MARK, agentReadDelivery, buildBrief, dispatchTitle, findMarker, fingerprint, htmlToText, isIncomplete, jobDeliveries, parseEnvelopes, parseReport,
+	procTarget, rewriteTaskInput, taskItems, textDeliveries, type ChildDelivery, type ChildStatus,
+} from "./dispatch";
 import { callJudge, fileTracer, redact, resolveJudgeModel, type JudgeDeps, type JudgeKind, type JudgeMaterials, type JudgeResult } from "./judge";
 import { judgeQueue, type JudgeTier, type JudgeJob, type JudgeOutcome, type JudgeQueue } from "./judge-queue";
 import {
-	acceptanceMaterials, actionable, continueContext, ledgerMaterials, ledgerView, ownerCard, ownerPending, positionLine, stopMaterials, triageMaterials, verdictCard,
-	MAX_OWNER_MESSAGES_BYTES, type ContinueReason,
+	acceptanceMaterials, actionable, continueContext, ledgerMaterials, ledgerView, ownerCard, ownerPending, positionLine, reportLines, reportsLabel, secondOpinionCard,
+	stopMaterials, triageMaterials, verdictCard, waitContext,
+	MAX_OWNER_MESSAGES_BYTES, type ContinueReason, type ReportTally,
 } from "./render";
 import { loadSettings, settingsFor, type Settings } from "./settings";
 import {
@@ -40,7 +44,23 @@ interface StopMark {
 	continued: boolean;
 	/** The fast judge already showed the owner card for this stop. */
 	ownerShown?: boolean;
+	/**
+	 * The session settled to wait for the owner (the fast verdict was `owner`,
+	 * or the fallback found an open owner decision or an owner question): the
+	 * deep second opinion may add to the map but never resumes the run.
+	 */
+	owner?: boolean;
 }
+/** How a bound child's result is held on the map. */
+type ReportState = "stored" | "incomplete" | "failed";
+interface Delivered {
+	node: string;
+	state: ReportState;
+	/** Fingerprint of the copy that was stored. */
+	hash: string;
+}
+/** Stops answered with "wait for your children" in a row, before the session is left to settle. */
+const MAX_WAIT_NUDGES = 4;
 const LEDGER_WAIT_MS = 20_000;
 const INPUT_MATCH_MS = 120_000;
 const MAX_FULL_REPORTS = 16;
@@ -149,6 +169,7 @@ function snapshot(ctx: ExtensionContext) {
 	let reset = false;
 	let switched: boolean | undefined;
 	let jobs: Record<string, string> | undefined;
+	let done: Record<string, Delivered> | undefined;
 	const human: string[] = [];
 	let humanBytes = 0;
 	let plan: boolean | undefined;
@@ -164,6 +185,12 @@ function snapshot(ctx: ExtensionContext) {
 		if (!reset && !jobs && entry.type === "custom" && entry.customType === DISPATCH && isRecord(entry.data) && isRecord(entry.data.jobs)) {
 			jobs = {};
 			for (const [id, nodeId] of Object.entries(entry.data.jobs)) if (typeof nodeId === "string") jobs[id] = nodeId;
+			done = {};
+			for (const [id, row] of Object.entries(isRecord(entry.data.done) ? entry.data.done : {})) {
+				if (isRecord(row) && typeof row.node === "string" && typeof row.hash === "string" && (row.state === "stored" || row.state === "incomplete" || row.state === "failed")) {
+					done[id] = { node: row.node, state: row.state, hash: row.hash };
+				}
+			}
 		}
 		if (!reset && entry.type === "message" && isHumanMessage(entry.message) && humanBytes < MAX_OWNER_MESSAGES_BYTES) {
 			const text = textOf(entry.message).trim();
@@ -181,7 +208,7 @@ function snapshot(ctx: ExtensionContext) {
 				["active", "paused", "budget-limited"].includes(value.status) ? value : null;
 		}
 	}
-	return { state, goal, switched, jobs: jobs ?? {}, human, plan: plan === true };
+	return { state, goal, switched, jobs: jobs ?? {}, done: done ?? {}, human, plan: plan === true };
 }
 
 /** Plan mode per the journal: the newest `mode_change` entry of the branch (`key` tells entries apart). */
@@ -239,6 +266,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		let pendingInput: { text: string; at: number } | undefined;
 		let ledgerHandled: string | undefined;
 		let seededFor: string | undefined;
+		/** A run started from a prompt nobody announced: the seed waits for its message (it may be the owner's). */
+		let seedDeferred = false;
 		/** The text of the last continuation / resume this extension started a run with. */
 		let ownStart: string | undefined;
 
@@ -255,13 +284,24 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		/** A late owner verdict to hand to a run that the fallback continued (review#3). */
 		let ownerStop: string | undefined;
 
-		// Dispatch bookkeeping.
+		// Dispatch bookkeeping (journalled as one `smart-todo-dispatch` entry).
+		// `jobs`: bound children whose report is not on the map yet (child id → node).
+		// `done`: bound children whose result was captured, and how.
 		let jobs: Record<string, string> = {};
+		let captured: Record<string, Delivered> = {};
+		/** Pending children a result named as finished without carrying their output. */
+		const finishedSeen = new Map<string, ChildStatus>();
+		/** `child:fingerprint` of copies the map could not store: said once. */
+		const lostSeen = new Set<string>();
 		const fullReports = new Map<string, string>();
 
 		// Stop hook.
 		let stopContinues = 0;
 		let stopSerial = 0;
+		/** Stops in a row answered with "wait for your children" (never charged as a continue). */
+		let waitNudges = 0;
+		/** The set of unfiled children the model was last sent to file. */
+		let unfiledAsked: string | undefined;
 
 		const on = () => switched ?? settings.enabled;
 		const enabled = () => !closed && !inert && on() && pi.getActiveTools().includes(TOOL);
@@ -295,10 +335,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				const decisions = state.decisions.filter((d) => d.status === "open").length;
 				const used = spend.inputTokens + spend.outputTokens;
 				const note = settings.judgeTokenBudget === 0 ? "judge off" : used >= settings.judgeTokenBudget ? "judge budget reached" : judgeNote;
-				label = `Smart TODO ${done}/${total} · ${focus ?? "t0"} · R ${met}/${state.requirements.length} · ${spend.calls} judge calls / ${used} tok${judgeModel ? ` · ${judgeModel}` : ""}${note ? ` · ${note}` : ""}`;
+				const reports = reportsLabel(tally(ctx));
+				label = `Smart TODO ${done}/${total} · ${focus ?? "t0"} · R ${met}/${state.requirements.length}${reports ? ` · ${reports}` : ""} · ${spend.calls} judge calls / ${used} tok${judgeModel ? ` · ${judgeModel}` : ""}${note ? ` · ${note}` : ""}`;
 				lines = lineage(state, focus ?? "t0").map((n) => `${n.id}  ${n.title.slice(0, 100).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")}`);
 				if (lines.length > 5) lines.splice(1, lines.length - 5);
-				lines.push(`${done}/${total} closed · ${undecided} undecided · ${state.requirements.length - met} requirements open${decisions ? ` · ${decisions} owner decision${decisions === 1 ? "" : "s"}` : ""}`);
+				lines.push(`${done}/${total} closed · ${undecided} undecided · ${state.requirements.length - met} requirements open${decisions ? ` · ${decisions} owner decision${decisions === 1 ? "" : "s"}` : ""}${reports ? ` · ${reports}` : ""}`);
 			}
 			if (status !== label) ctx.ui.setStatus(KEY, label);
 			status = label;
@@ -308,6 +349,71 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		}
 
 		const spendKey = (value: Spend) => `${value.calls}/${value.inputTokens}/${value.outputTokens}`;
+
+		// -----------------------------------------------------------------
+		// Bound dispatches and their reports
+		// -----------------------------------------------------------------
+
+		const nodeOpen = (id: string) => {
+			const node = state?.nodes.find((n) => n.id === id);
+			return node !== undefined && isOpen(node);
+		};
+
+		/** What the host's job list says about our children; undefined when the host has none. */
+		function hostJobs(ctx: ExtensionContext): { running: Set<string>; recent: Map<string, string> } | undefined {
+			try {
+				const snap = ctx.getAsyncJobSnapshot?.();
+				if (!snap) return undefined;
+				const running = new Set<string>();
+				const recent = new Map<string, string>();
+				for (const job of snap.running) for (const id of [job.id, job.agentId]) if (id) running.add(id);
+				for (const job of snap.recent) for (const id of [job.id, job.agentId]) if (id && !running.has(id)) recent.set(id, job.status);
+				return { running, recent };
+			} catch {
+				return undefined;
+			}
+		}
+
+		/** Bound dispatches against the reports stored for them. Closed nodes ask for nothing. */
+		function tally(ctx: ExtensionContext): ReportTally {
+			const held = Object.values(captured);
+			const out = {
+				bound: Object.keys(jobs).length + held.length,
+				stored: held.filter((d) => d.state === "stored").length,
+				incomplete: held.filter((d) => d.state === "incomplete").length,
+				failed: held.filter((d) => d.state === "failed").length,
+				running: [] as string[],
+				unfiled: [] as { id: string; node: string; why: string }[],
+			};
+			if (out.bound === 0) return out;
+			const host = hostJobs(ctx);
+			for (const [id, node] of Object.entries(jobs)) {
+				if (host?.running.has(id)) out.running.push(`${id} → ${node}`);
+				else if (!nodeOpen(node)) continue;
+				else if (finishedSeen.has(id)) out.unfiled.push({ id, node, why: `${finishedSeen.get(id)}, its result was delivered without the output` });
+				else if (host?.recent.has(id)) out.unfiled.push({ id, node, why: `${host.recent.get(id)}, its result never reached the map` });
+				// Known to the map, unknown to the host's job list: the job is over and its result expired.
+				else if (host) out.unfiled.push({ id, node, why: "no longer running, its result never reached the map" });
+			}
+			for (const [id, row] of Object.entries(captured)) {
+				if (row.state === "incomplete" && nodeOpen(row.node)) out.unfiled.push({ id, node: row.node, why: "only the beginning of its report was delivered" });
+			}
+			return out;
+		}
+
+		function persistDispatch(ctx: ExtensionContext) {
+			for (const record of [jobs, captured]) {
+				const ids = Object.keys(record);
+				for (const id of ids.slice(0, Math.max(0, ids.length - MAX_JOBS))) delete record[id];
+			}
+			// A copy: an in-memory journal keeps the object it is given.
+			pi.appendEntry(DISPATCH, { jobs: { ...jobs }, done: Object.fromEntries(Object.entries(captured).map(([id, row]) => [id, { ...row }])) });
+			try {
+				decorate(ctx);
+			} catch {
+				// A missing UI surface must not lose the bookkeeping.
+			}
+		}
 
 		// The journal holds ONE full state entry per revision. What changes
 		// without a revision (judge usage, the pendingContext flag) is either a
@@ -520,17 +626,29 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			announce(ctx, verdictCard(state, landed.verdictId, landed.applied, landed.dropped));
 		}
 
-		function ledgerJob(ctx: ExtensionContext, owner: Parameters<typeof ledgerMaterials>[1]): JudgeJob & { source: { kind: "goal" | "owner_message" } } {
+		function ledgerJob(ctx: ExtensionContext, owner: Parameters<typeof ledgerMaterials>[1]): JudgeJob & { source: { kind: "goal" | "owner_message" }; tag(result: JudgeResult): JudgeResult } {
 			const born = epoch;
 			const key = state ? goalKey(state) : "";
 			const source = { kind: owner.messages?.length || owner.answer ? "owner_message" as const : "goal" as const };
+			const goalText = owner.goal && state ? state.goal.text : "";
+			const said = [...(owner.messages ?? []), owner.answer ?? ""];
+			// One call can read the goal objective and an owner message together:
+			// a requirement quoted from the objective alone keeps `goal` as its source.
+			const tag = (result: JudgeResult): JudgeResult => {
+				const adds = result.output?.add;
+				if (!goalText || source.kind === "goal" || !result.output || !Array.isArray(adds)) return result;
+				const add = adds.map((item: unknown) => (isRecord(item) && item.source === undefined && typeof item.quote === "string" && item.quote.trim() !== "" &&
+					goalText.includes(item.quote.trim()) && !said.some((text) => text.includes((item.quote as string).trim())) ? { ...item, source: { kind: "goal" } } : item));
+				return { ...result, output: { ...result.output, add } };
+			};
 			const job = {
 				kind: "ledger" as const,
 				timeoutMs: settings.judgeTimeoutMs,
 				source,
+				tag,
 				materials: () => (state && running() ? ledgerMaterials(state, owner) : undefined),
 				fresh: () => born === epoch && state !== undefined && goalKey(state) === key && enabled(),
-				apply: (result: JudgeResult) => landAndAnnounce(cx ?? ctx, "ledger", result, { source }),
+				apply: (result: JudgeResult) => landAndAnnounce(cx ?? ctx, "ledger", tag(result), { source }),
 			};
 			return job;
 		}
@@ -541,8 +659,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				!state.verdicts.some((v) => v.kind === "ledger") && seededFor !== goalKey(state);
 		}
 
-		function seedLedger(ctx: ExtensionContext) {
+		// The goal objective and the owner's first message usually say the same
+		// thing (#209 live run, defect 3): the ledger is seeded from both in ONE
+		// call. Outside a run, with no owner message yet, the seed is held until
+		// the first owner message or the first run start, whichever comes first.
+		function seedLedger(ctx: ExtensionContext, runStart = false) {
 			if (!needsSeed() || !state || !enabled()) return;
+			if (!runStart && !active && human.length === 0) return;
 			seededFor = goalKey(state);
 			void judging.queue.enqueue(ledgerJob(ctx, { goal: true, messages: human.slice() }));
 		}
@@ -550,7 +673,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		function enqueueReportJudges(ctx: ExtensionContext, nodeId: string, candidates: string[]) {
 			if (!state || !judgeOn() || !enabled()) return;
 			// A head-only report is not judged: the judge would accept or triage on the head alone.
-			if (state.nodes.find((n) => n.id === nodeId)?.report?.incomplete) return;
+			// Neither is the record of a failed or cancelled run.
+			const held = state.nodes.find((n) => n.id === nodeId)?.report;
+			if (held?.incomplete || held?.failed) return;
 			const born = epoch;
 			const full = () => fullReports.get(nodeId);
 			if (candidates.length > 0) {
@@ -619,6 +744,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const id = input.id;
 					// The filed report replaces whatever a subagent delivered for this node.
 					fullReports.delete(id);
+					markFiled(ctx, id);
 					const fresh = state.nodes.filter((n) => n.sourceNodeId === id && n.status === "candidate" && !old?.nodes.some((o) => o.id === n.id)).map((n) => n.id);
 					enqueueReportJudges(ctx, id, fresh);
 				}
@@ -780,6 +906,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				pendingInput = ledgerHandled = ownStart = undefined;
 				ownerStop = undefined;
 				fullReports.clear();
+				finishedSeen.clear();
+				lostSeen.clear();
+				seedDeferred = false;
+				waitNudges = 0;
+				unfiledAsked = undefined;
 				judgeModel = undefined;
 			}
 			// A rebuild (reload, branch switch, compaction) loses the map from the
@@ -795,6 +926,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			state = restored.state;
 			persistedRevision = restored.state?.revision;
 			jobs = restored.jobs;
+			captured = restored.done;
 			human = restored.human;
 			planMode = restored.plan;
 			planSeen = planEntry(ctx)?.key;
@@ -912,6 +1044,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				pendingInput = undefined;
 				humanSerial++;
 				stopContinues = 0;
+				waitNudges = 0;
+				unfiledAsked = undefined;
 				ledgerHandled = squash(prompt);
 			}
 			if (!state || !running()) return;
@@ -922,12 +1056,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				const job = ledgerJob(ctx, { goal: seed, messages: [prompt] });
 				const pending = judging.queue.call(job);
 				const settle = (outcome: JudgeOutcome) => {
-					if (outcome.status === "ok") landAndAnnounce(cx ?? ctx, "ledger", outcome.result, { source: job.source });
+					if (outcome.status === "ok") landAndAnnounce(cx ?? ctx, "ledger", job.tag(outcome.result), { source: job.source });
 				};
 				const first = await race(ctx, pending, LEDGER_WAIT_MS);
 				if (first === "timeout" || first === "aborted") void pending.then(settle, () => {});
-				else if (first.status === "ok") land(ctx, "ledger", first.result, { source: job.source });
-			} else seedLedger(ctx);
+				else if (first.status === "ok") land(ctx, "ledger", job.tag(first.result), { source: job.source });
+			} else if (event.reason === "prompt" && prompt !== "" && !ours) {
+				// A prompt the host did not announce may still be the owner's: its
+				// message_end decides, and takes the goal objective into the same call.
+				seedDeferred = true;
+			} else seedLedger(ctx, true);
 			if (!state || !running()) return;
 			// RPC gives extensions the same prompt hook for a native continuation
 			// and for a human prompt. Keep active goals anchored in both cases.
@@ -938,7 +1076,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const full = state.pendingContext || recapRevision !== state.revision;
 			if (state.pendingContext) save(ctx, { ...state, pendingContext: false });
 			recapRevision = state.revision;
-			return { message: { customType: "smart-todo:context", display: false, content: full ? `${RULES}\n${recap(state)}` : positionLine(state) } };
+			const reports = tally(ctx);
+			const content = full
+				? [RULES, recap(state), ...(reports.bound > 0 ? [`Dispatch ${reportsLabel(reports)}.`] : []), ...reportLines(reports)].join("\n")
+				: [positionLine(state, reports), ...reportLines(reports)].join("\n");
+			return { message: { customType: "smart-todo:context", display: false, content } };
 		}));
 
 		pi.on("mode_changed", quiet((event, ctx) => {
@@ -948,7 +1090,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		}));
 
 		pi.on("agent_start", quiet((_, ctx) => {
-			if (mine(ctx)) active = true;
+			if (!mine(ctx)) return;
+			active = true;
+			// A run that started without a prompt of its own still seeds the ledger.
+			if (!seedDeferred) seedLedger(ctx, true);
 		}));
 		pi.on("turn_start", quiet(async (_, ctx) => {
 			if (!mine(ctx) || !enabled()) return;
@@ -963,6 +1108,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		pi.on("assistant_message", quiet(({ message }, ctx) => {
 			if (!mine(ctx)) return;
 			batchMutatesMap = message.content.some((b) => b.type === "toolCall" && b.name === TOOL && b.arguments.op !== "view");
+			// The model answered and no owner message came with this run: seed from the goal alone.
+			if (seedDeferred) {
+				seedDeferred = false;
+				if (enabled()) seedLedger(ctx, true);
+			}
 			return undefined;
 		}));
 
@@ -980,10 +1130,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				while (human.length > 1 && bytes > MAX_OWNER_MESSAGES_BYTES) bytes -= (human.shift() as string).length;
 				const handled = ledgerHandled !== undefined && (ledgerHandled.includes(squash(text)) || squash(text).includes(ledgerHandled));
 				ledgerHandled = undefined;
+				seedDeferred = false;
 				if (handled) return;
 				// A steer, a follow-up or a prompt the host did not announce.
 				humanSerial++;
 				stopContinues = 0;
+				waitNudges = 0;
+				unfiledAsked = undefined;
 				if (state && running() && judgeOn()) {
 					const seed = needsSeed();
 					if (seed) seededFor = goalKey(state);
@@ -991,19 +1144,32 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				}
 				return;
 			}
-			// A background `task` spawn delivers its result later, as a custom
-			// message holding one <task-result id=…> envelope per finished job.
-			if (isRecord(raw) && raw.role === "custom" && raw.customType === "async-result" && state && running()) {
-				let changed = false;
-				for (const envelope of parseEnvelopes(textOf(raw))) {
-					const nodeId = jobs[envelope.id];
-					if (!nodeId) continue;
-					delete jobs[envelope.id];
-					changed = true;
-					const stored = storeChildReport(ctx, nodeId, envelope.output, { agentId: envelope.id }, envelope);
-					announce(ctx, stored.note, stored.must);
+			// A background child's result delivered as a message: the SDK's
+			// `async-result` follow-up (one <task-result id=…> envelope per
+			// finished job, `details.jobs` naming job id / agent id / status), or
+			// any other harness message that carries an envelope (the wake-turn
+			// relay `irc:incoming`). Our own messages are never read back.
+			if (isRecord(raw) && raw.role === "custom" && typeof raw.customType === "string" && !raw.customType.startsWith("smart-todo") && state && running()) {
+				const text = textOf(raw);
+				if (raw.customType !== "async-result" && !text.includes("<task-result")) return;
+				const deliveries = textDeliveries(text);
+				if (raw.customType === "async-result" && isRecord(raw.details) && Array.isArray(raw.details.jobs)) {
+					for (const row of raw.details.jobs.filter(isRecord)) {
+						if (row.type !== undefined && row.type !== "task") continue;
+						const ids = [row.jobId, row.agentId].filter((id): id is string => typeof id === "string" && id !== "");
+						const known = deliveries.find((d) => d.ids.some((id) => ids.includes(id)));
+						if (known) {
+							known.ids = [...new Set([...known.ids, ...ids])];
+							if (row.status === "failed" || row.status === "cancelled") known.status = row.status;
+						} else if (ids.length > 0 && (row.status === "failed" || row.status === "cancelled" || row.status === "completed")) {
+							deliveries.push({ ids, status: row.status });
+						}
+					}
 				}
-				if (changed) pi.appendEntry(DISPATCH, { jobs });
+				for (const delivery of deliveries) {
+					const captured = captureChild(ctx, delivery);
+					if (captured) announce(ctx, captured.note, captured.must);
+				}
 			}
 		}));
 
@@ -1020,8 +1186,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 */
 		function storeChildReport(
 			ctx: ExtensionContext, nodeId: string, text: string, ids: { ref?: string; agentId?: string },
-			delivery: { preview?: boolean; fullOutput?: string } = {},
-		): { note: string; candidates: string[]; stored: boolean; must: boolean } {
+			delivery: { preview?: boolean; fullOutput?: string; failed?: Exclude<ChildStatus, "completed">; error?: string } = {},
+		): { note: string; candidates: string[]; stored: boolean; must: boolean; kind?: ReportState } {
 			const from = ids.agentId ? ` from ${escapeData(ids.agentId)}` : "";
 			const lost = (why: string) => ({
 				note: `[Smart TODO] The report${from} for ${nodeId} was NOT recorded on the map: ${why}. No judge has checked it. Record it yourself with smart_todo report {id,result,evidence,method,caveats,discoveries} once it can be stored.`,
@@ -1029,19 +1195,36 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			});
 			if (!state) return lost("there is no map");
 			if (!state.nodes.some((n) => n.id === nodeId)) return lost(`node ${nodeId} is no longer on the map (archived or replaced) — add a node for it first`);
-			if (!text.trim()) return lost("the subagent returned no output");
+			if (!text.trim() && !delivery.failed) return lost("the subagent returned no output");
 			const parsed = parseReport(text);
-			const incomplete = isIncomplete(parsed, text, delivery.preview === true);
+			const incomplete = !delivery.failed && isIncomplete(parsed, text, delivery.preview === true);
+			// A failed or cancelled run is recorded as that: what it wrote before it stopped is not a result.
+			const reason = delivery.error ? squash(delivery.error).slice(0, 300) : "";
+			const outcome = delivery.failed === "cancelled" ? "was cancelled" : "failed";
+			const failedLine = delivery.failed ? `The subagent ${outcome}${reason ? `: ${reason}` : ""}.` : "";
 			let out: ReturnType<typeof applyReport>;
 			try {
 				out = applyReport(state, nodeId, {
-					result: parsed.result, evidence: parsed.evidence, method: parsed.method, caveats: parsed.caveats, discoveries: parsed.discoveries,
+					result: failedLine ? `${failedLine}${parsed.result ? ` Output before it stopped: ${parsed.result}` : ""}` : parsed.result,
+					evidence: parsed.evidence, method: parsed.method, caveats: parsed.caveats, discoveries: parsed.discoveries,
 					...(ids.ref ? { ref: ids.ref } : {}), ...(ids.agentId ? { agentId: ids.agentId } : {}), ...(incomplete ? { incomplete: true } : {}),
+					...(failedLine ? { failed: true } : {}),
 				}, limits());
 			} catch (failure) {
 				return lost(`${failure instanceof Error ? failure.message.replace(/^smart_todo: /, "") : "the map rejected it"}. ${roomHint()}`);
 			}
 			save(ctx, out.state);
+			if (failedLine) {
+				fullReports.delete(nodeId);
+				return {
+					note: [
+						`[Smart TODO] The subagent${from} bound to ${nodeId} ${outcome === "failed" ? "FAILED" : "was CANCELLED"}${reason ? `: "${escapeData(reason)}"` : ""}.`,
+						`This is recorded on ${nodeId} as a failed report: ${nodeId} is NOT accepted, nothing was taken from its output and no judge has checked it.`,
+						`Do now: dispatch the work again with task (name node:${nodeId} in the assignment), or do it yourself and file smart_todo report {id:"${nodeId}",result,evidence,method,caveats,discoveries}, or close ${nodeId} with block or drop {id,rationale}. Do not mark ${nodeId} done on this.`,
+					].join("\n"),
+					candidates: [], stored: true, must: true, kind: "failed",
+				};
+			}
 			if (incomplete) {
 				// The head is not the report: keep no "full" text and ask no judge.
 				fullReports.delete(nodeId);
@@ -1052,7 +1235,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						`It is stored as incomplete: no candidate was created from its caveats or discoveries and the judge has NOT checked ${nodeId}.`,
 						`Do now: read the full output${where ? ` (${escapeData(where)})` : ""} and file it with smart_todo report {id:"${nodeId}",result,evidence,method,caveats,discoveries}. Do not close ${nodeId} before that.`,
 					].join("\n"),
-					candidates: [], stored: true, must: true,
+					candidates: [], stored: true, must: true, kind: "incomplete",
 				};
 			}
 			if (fullReports.size >= MAX_FULL_REPORTS && !fullReports.has(nodeId)) fullReports.delete(fullReports.keys().next().value as string);
@@ -1066,7 +1249,100 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			lines.push(judgeOn()
 				? `The judge is checking whether the PURPOSE of ${nodeId} is achieved${titles.length > 0 ? " and which candidates are required" : ""}; its verdict follows. Do not close ${nodeId} because the task finished.`
 				: `Check yourself whether the PURPOSE of ${nodeId} is achieved before done {id,evidence}; do not close it because the task finished.`);
-			return { note: lines.join("\n"), candidates: out.candidates, stored: true, must: out.skipped > 0 };
+			return { note: lines.join("\n"), candidates: out.candidates, stored: true, must: out.skipped > 0, kind: "stored" };
+		}
+
+		/**
+		 * One copy of a bound child's result, whatever carried it (`wait`, a
+		 * `read` of `agent://` / `proc://`, an async delivery, a cancel report).
+		 * The report lands on the bound node exactly once: a copy of something
+		 * already stored is dropped, and a later copy replaces an earlier one
+		 * only when the earlier one was incomplete or failed and this one is
+		 * whole. Returns the note for the main model, or undefined when the copy
+		 * changed nothing.
+		 */
+		function captureChild(ctx: ExtensionContext, delivery: ChildDelivery, ref?: string): { note: string; must: boolean } | undefined {
+			if (!state || !running()) return undefined;
+			const id = delivery.ids.find((key) => jobs[key] !== undefined || captured[key] !== undefined);
+			if (id === undefined) return undefined;
+			const prior = captured[id];
+			const nodeId = jobs[id] ?? prior?.node;
+			if (nodeId === undefined) return undefined;
+			const failed = delivery.status === "completed" ? undefined : delivery.status;
+			const body = delivery.output?.trim() ?? "";
+			if (!body && !failed) {
+				// Finished, but this copy carries no output (it was consumed elsewhere).
+				if (!prior) finishedSeen.set(id, delivery.status);
+				return undefined;
+			}
+			if (prior?.state === "stored") return undefined;
+			const hash = fingerprint(`${delivery.status}\n${body}\n${failed ? delivery.error ?? "" : ""}`);
+			if (prior?.hash === hash) return undefined;
+			const whole = !failed && !isIncomplete(parseReport(body), body, delivery.preview === true);
+			// An incomplete or failed record gives way to the whole report only.
+			if (prior && !whole) return undefined;
+			const mark = `${id}:${hash}`;
+			if (lostSeen.has(mark)) return undefined;
+			const stored = storeChildReport(ctx, nodeId, body, { ...(ref ? { ref } : {}), agentId: id }, {
+				...(delivery.preview ? { preview: true } : {}), ...(delivery.fullOutput ? { fullOutput: delivery.fullOutput } : {}),
+				...(failed ? { failed } : {}), ...(delivery.error ? { error: delivery.error } : {}),
+			});
+			if (!stored.stored || !stored.kind) {
+				// Still pending: the stop check keeps asking for it. Say why once.
+				if (lostSeen.size >= MAX_JOBS) lostSeen.clear();
+				lostSeen.add(mark);
+				finishedSeen.set(id, delivery.status);
+				return { note: stored.note, must: true };
+			}
+			delete jobs[id];
+			finishedSeen.delete(id);
+			captured[id] = { node: nodeId, state: stored.kind, hash };
+			waitNudges = 0;
+			persistDispatch(ctx);
+			return { note: stored.note, must: stored.must };
+		}
+
+		/** The model filed a report on a node itself: its finished children are settled by it. */
+		function markFiled(ctx: ExtensionContext, nodeId: string) {
+			const host = hostJobs(ctx);
+			let changed = false;
+			for (const [id, node] of Object.entries(jobs)) {
+				if (node !== nodeId || host?.running.has(id)) continue;
+				delete jobs[id];
+				finishedSeen.delete(id);
+				captured[id] = { node, state: "stored", hash: "filed" };
+				changed = true;
+			}
+			for (const row of Object.values(captured)) {
+				if (row.node !== nodeId || row.state === "stored") continue;
+				row.state = "stored";
+				row.hash = "filed";
+				changed = true;
+			}
+			if (changed) persistDispatch(ctx);
+		}
+
+		/** Every delivery a tool result carries for a bound child, by the result's own structure first. */
+		function onChildResult(ctx: ExtensionContext, event: { toolName: string; toolCallId: string; input: unknown; content: unknown; details?: unknown }) {
+			if (!state || !running() || Object.keys(jobs).length + Object.keys(captured).length === 0) return undefined;
+			const text = textOf({ content: event.content });
+			const details = isRecord(event.details) ? event.details : {};
+			const path = isRecord(event.input) ? event.input.path : undefined;
+			let found: { deliveries: ChildDelivery[]; running: string[] } = { deliveries: [], running: [] };
+			if (event.toolName === "wait" && Array.isArray(details.jobs)) found = jobDeliveries(details);
+			else if ((event.toolName === "read" || event.toolName === "write") && procTarget(path) !== undefined && isRecord(details.proc)) found = jobDeliveries(details.proc);
+			else if (event.toolName === "read") {
+				const whole = agentReadDelivery(path, text, details);
+				if (whole) found.deliveries.push(whole);
+			}
+			// No structure to read (an older or a different carrier): the envelopes and job rows of the text.
+			if (found.deliveries.length === 0 && found.running.length === 0 && (text.includes("<task-result") || event.toolName === "wait")) found.deliveries = textDeliveries(text);
+			const notes: string[] = [];
+			for (const delivery of found.deliveries) {
+				const out = captureChild(ctx, delivery, event.toolCallId);
+				if (out) notes.push(out.note);
+			}
+			return notes.length > 0 ? { additionalContext: notes.join("\n\n") } : undefined;
 		}
 
 		/** node id per spawn index, read from the (rewritten) assignment texts. */
@@ -1123,27 +1399,45 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (bound.size === 0) return notes.length > 0 ? { additionalContext: notes.join("\n\n") } : undefined;
 			const details = isRecord(event.details) ? event.details : {};
 			const results = Array.isArray(details.results) ? details.results.filter(isRecord) : [];
-			const outputs: { index: number; text: string; agentId?: string; preview?: boolean; fullOutput?: string }[] = results.map((r, order) => ({
+			const outputs: { index: number; text: string; agentId?: string; preview?: boolean; fullOutput?: string; failed?: Exclude<ChildStatus, "completed">; error?: string }[] = results.map((r, order) => ({
 				index: typeof r.index === "number" ? r.index : order,
 				text: typeof r.output === "string" ? r.output : "",
 				...(typeof r.id === "string" ? { agentId: r.id } : {}),
 				// `truncated` keeps the TAIL of an oversized output: its head is gone.
 				...(r.truncated === true ? { preview: true } : {}),
+				...(r.aborted === true ? { failed: "cancelled" as const } : typeof r.exitCode === "number" && r.exitCode !== 0 ? { failed: "failed" as const } : {}),
+				...(typeof r.abortReason === "string" && r.abortReason.trim() ? { error: r.abortReason } : typeof r.error === "string" && r.error.trim() ? { error: r.error } : {}),
 			}));
 			if (outputs.length === 0 && !isRecord(details.async)) {
 				// No details: read the <task-result> envelopes of the content, in spawn order.
 				const order = [...bound.keys()].sort((a, b) => a - b);
 				parseEnvelopes(textOf({ content: event.content })).forEach((envelope, i) => {
+					const failed = envelope.status === "cancelled" ? "cancelled" as const : envelope.status?.startsWith("failed") ? "failed" as const : undefined;
 					if (order[i] !== undefined) outputs.push({
 						index: order[i], text: envelope.output, agentId: envelope.id,
 						...(envelope.preview ? { preview: true, ...(envelope.fullOutput ? { fullOutput: envelope.fullOutput } : {}) } : {}),
+						...(failed ? { failed } : {}), ...(envelope.error ? { error: envelope.error } : {}),
 					});
 				});
 			}
+			let recorded = false;
 			for (const output of outputs) {
 				const nodeId = bound.get(output.index);
 				if (!nodeId) continue;
-				notes.push(storeChildReport(ctx, nodeId, output.text, { ref: event.toolCallId, agentId: output.agentId }, output).note);
+				const stored = storeChildReport(ctx, nodeId, output.text, { ref: event.toolCallId, agentId: output.agentId }, output);
+				notes.push(stored.note);
+				// An inline result is a bound dispatch too: it counts, and a later copy of it changes nothing.
+				const key = output.agentId ?? `${event.toolCallId}#${output.index}`;
+				if (stored.stored && stored.kind) {
+					delete jobs[key];
+					captured[key] = { node: nodeId, state: stored.kind, hash: fingerprint(`${output.failed ?? "completed"}\n${output.text.trim()}\n${output.failed ? output.error ?? "" : ""}`) };
+					recorded = true;
+				} else if (output.agentId) {
+					// Not stored (the map was full, the node is gone): it stays owed.
+					jobs[key] = nodeId;
+					finishedSeen.set(key, output.failed ?? "completed");
+					recorded = true;
+				}
 			}
 			if (isRecord(details.async)) {
 				// Background spawns: remember agent id → node until the delivery arrives.
@@ -1153,21 +1447,26 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				for (const row of progress) {
 					const nodeId = typeof row.index === "number" && !reported.has(row.index) ? bound.get(row.index) : undefined;
 					if (nodeId && typeof row.id === "string") {
+						// A child dispatched again under the same name starts over.
+						delete captured[row.id];
+						finishedSeen.delete(row.id);
 						jobs[row.id] = nodeId;
 						added = true;
 					}
 				}
 				if (!added && typeof details.async.jobId === "string" && bound.size === 1) {
+					delete captured[details.async.jobId];
+					finishedSeen.delete(details.async.jobId);
 					jobs[details.async.jobId] = [...bound.values()][0];
 					added = true;
 				}
 				if (added) {
-					const ids = Object.keys(jobs);
-					for (const id of ids.slice(0, Math.max(0, ids.length - MAX_JOBS))) delete jobs[id];
-					pi.appendEntry(DISPATCH, { jobs });
-					notes.push(`[Smart TODO] Background work is bound to ${[...new Set(Object.values(jobs))].join(", ")}; each report is stored on its node when it is delivered.`);
+					recorded = true;
+					waitNudges = 0;
+					notes.push(`[Smart TODO] Background work is bound to ${[...new Set(Object.values(jobs))].join(", ")}; each report is stored on its node when its result reaches you (through wait, a read of agent://<id> or proc://<id>, or a delivered result). The map shows "reports stored/dispatched": if a child finished and its report is not counted, file it with smart_todo report.`);
 				}
 			}
+			if (recorded) persistDispatch(ctx);
 			return notes.length > 0 ? { additionalContext: notes.join("\n\n") } : undefined;
 		}
 
@@ -1237,6 +1536,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 			if (!state || !enabled()) return undefined;
 			if (event.toolName === "task") return onTaskResult(ctx, event);
+			// Every other tool may carry a background child's result: `wait`,
+			// a `read` of agent:// or proc://, a cancel through proc://<id>/kill.
+			if (event.toolName !== TOOL && event.toolName !== "ask") return onChildResult(ctx, event);
 			if (event.toolName === "ask") {
 				const call = asked.get(event.toolCallId);
 				asked.delete(event.toolCallId);
@@ -1272,7 +1574,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		function proceed(why: ContinueReason): { continue: true; additionalContext: string } | undefined {
 			if (!state) return undefined;
 			stopContinues++;
-			ownStart = continueContext(state, why);
+			ownStart = continueContext(state, why, cx ? tally(cx) : undefined);
 			// The continuation restates position and open work: the next run start needs no full recap.
 			return { continue: true, additionalContext: ownStart };
 		}
@@ -1354,13 +1656,25 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (!landed || !result.output || !state) return;
 			const reasoning = typeof result.output.reasoning === "string" ? result.output.reasoning : "";
 			const view = ledgerView(result.output);
+			// The late fast verdict is the stop decision itself: it also says whether the owner is waited for.
+			if (!second && result.output.verdict === "owner") at.owner = true;
+			// The session settled to wait for the owner (#209 live run, defect 2):
+			// the deep judge says `continue` even where stopping for the owner is
+			// right, so its `continue` never resumes that session. `land` already
+			// put its gaps on the map as proposed nodes; the owner sees them, and
+			// they are picked up once the owner has answered.
+			if (second && at.owner && !at.continued && result.output.verdict === "continue") {
+				if (at.stop !== stopSerial || at.human !== humanSerial) return;
+				pi.sendMessage({ customType: "smart-todo:second-opinion", display: true, ...cardDetails(), content: secondOpinionCard(state, landed.verdictId, reasoning), excludeFromContext: true });
+				return;
+			}
 			const safe = result.output.verdict === "continue" && !at.continued && at.stop === stopSerial && at.human === humanSerial &&
 				enabled() && running() && !active && ctx.isIdle() && stopContinues < settings.maxStopContinues && !planning(ctx);
 			if (safe) {
 				// One late resume per stop: the other late verdict of this stop finds the mark set.
 				at.continued = true;
 				stopContinues++;
-				const content = continueContext(state, { kind: "judge", reasoning, verdictId: landed.verdictId, ...view, ...(typeof result.output.next === "string" ? { next: result.output.next } : {}) });
+				const content = continueContext(state, { kind: "judge", reasoning, verdictId: landed.verdictId, ...view, ...(typeof result.output.next === "string" ? { next: result.output.next } : {}) }, tally(ctx));
 				ownStart = content;
 				pi.sendMessage({ customType: "smart-todo:resume", content, display: true, ...cardDetails() }, { triggerTurn: true });
 				return;
@@ -1421,9 +1735,33 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const last = textOf(event.last_assistant_message);
 			// d. Never block the human: the agent is asking and a decision is open.
 			if (state.decisions.some((d) => d.status === "open") && /[?？]/.test(last.slice(-800))) return undefined;
+			// Bound dispatches first (#209 live run, defect 1). The SDK does not
+			// emit `session_stop` at all while a background job holds the run
+			// (agent-session.ts: `if (this.#wakeSources()) { endLoop(); return; }`
+			// ahead of the stop hooks), so a stop that still finds a bound child
+			// running is one whose result will NOT wake the session.
+			const reports = tally(ctx);
+			if (reports.unfiled.length > 0) {
+				// Finished, but the report is not on the map: say so once per set, before any judge reads the map.
+				const key = reports.unfiled.map((u) => u.id).sort().join("\u0000");
+				if (key !== unfiledAsked) {
+					unfiledAsked = key;
+					return proceed({ kind: "unfiled" });
+				}
+			}
+			if (reports.running.length > 0) {
+				// Only waiting for children: no judge call, no continue charged.
+				// A bounded number of "wait for them" turns, then the session settles.
+				if (waitNudges >= MAX_WAIT_NUDGES) return undefined;
+				waitNudges++;
+				ownStart = waitContext(state, reports);
+				return { continue: true, additionalContext: ownStart };
+			}
 			if (!judgeOn()) return deterministic(ctx, "judge off", last);
 			const born = epoch;
 			const at: StopMark = { stop: ++stopSerial, human: humanSerial, continued: false };
+			/** The session settles and the owner is who it waits for. */
+			const ownerWaits = () => state !== undefined && (ownerPending(state) || ownerQuestion(last) !== undefined);
 			const owners = human.slice();
 			let asked: JudgeMaterials | undefined;
 			// The call keeps its own, longer timeout: past the hook's budget it
@@ -1445,6 +1783,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (first === "timeout") {
 				const fallback = deterministic(ctx, "judge timed out", last);
 				at.continued = fallback !== undefined;
+				at.owner = fallback === undefined && ownerWaits();
 				void pending.then((outcome) => {
 					try {
 						lateStop(cx ?? ctx, outcome, at);
@@ -1461,6 +1800,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (first.status === "ok" && first.result.output?.verdict !== "continue") {
 				at.continued = decision !== undefined;
 				at.ownerShown = first.result.output?.verdict === "owner";
+				// `owner` from the fast judge, or no verdict and the fallback settled on an owner question.
+				at.owner = at.ownerShown || (first.result.output?.verdict !== "done" && decision === undefined && ownerWaits());
 				secondOpinion(ctx, asked, at, born, first.result.model);
 			}
 			return decision;

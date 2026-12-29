@@ -34,7 +34,9 @@ async function session({ fast, deep, items = [], settings = {}, models = TWO_TIE
 	const f = await started({ judge, settings, models }, GOAL, items);
 	await tick(12);
 	f.setIdle(false);
+	// The ledger is seeded at the first run start (held until then, see live#3).
 	await f.emit("agent_start");
+	await tick(12);
 	await f.emit("turn_start");
 	return f;
 }
@@ -103,7 +105,7 @@ test("fast done → deep done: nothing happens", async () => {
 	assert.equal(f.spend().calls >= 3, true, "and charged");
 });
 
-test("fast owner → deep continue: the owner card is shown first, then the session resumes", async () => {
+test("live#2 fast owner → deep continue: the session keeps waiting for the owner; the gaps are shown and stored as proposed nodes, no resume", async () => {
 	const held = Promise.withResolvers();
 	const f = await session({ fast: OWNER, deep: () => held.promise });
 	const before = f.sent.length;
@@ -111,9 +113,64 @@ test("fast owner → deep continue: the owner card is shown first, then the sess
 	assert.equal(f.sent.slice(before).filter((s) => s.payload.customType === "smart-todo:owner").length, 1);
 	await settle(f);
 	await tick(12);
+	const shown = f.sent.length;
+	held.resolve(CONTINUE);
+	await tick(12);
+	assert.equal(resumes(f, before).length, 0, "a deep `continue` never overrides an owner hand-off");
+	const cards = f.sent.slice(shown);
+	assert.deepEqual(cards.map((s) => s.payload.customType), ["smart-todo:second-opinion"]);
+	assert.equal(cards[0].payload.display, true);
+	assert.equal(cards[0].payload.excludeFromContext, true);
+	assert.equal(cards[0].options, undefined, "never starts a turn");
+	assert.match(cards[0].payload.content, /Second opinion: the expert would also still do the following \(not started — waiting for the owner\)/);
+	assert.match(cards[0].payload.content, /t1 "Compare the results on both boards"/);
+	const gap = f.state().nodes.find((n) => n.title === "Compare the results on both boards");
+	assert.equal(gap.status, "proposed", "picked up after the owner answers");
+	assert.deepEqual(f.state().decisions.map((d) => d.status), ["open"], "the owner decision stays open");
+	assert.equal(f.state().verdicts.filter((v) => v.kind === "stop").length, 2, "the second opinion is on the record");
+});
+
+test("live#2 fast call failed and the fallback settled on an owner question → deep continue does not resume", async () => {
+	const held = Promise.withResolvers();
+	const f = await session({ fast: "this is not JSON", deep: () => held.promise, items: [{ title: "Benchmark on the board", purpose: "Know whether it is fast enough" }] });
+	const before = f.sent.length;
+	assert.equal(await f.emit("session_stop", stopEvent("I measured it. Which board revision do you want me to target?")), undefined);
+	assert.deepEqual(f.state().decisions.map((d) => d.status), ["open"], "the fallback put the question on the record");
+	await settle(f);
+	await tick(12);
+	held.resolve(CONTINUE);
+	await tick(12);
+	assert.equal(resumes(f, before).length, 0);
+	assert.equal(f.sent.slice(before).filter((s) => s.payload.customType === "smart-todo:second-opinion").length, 1);
+	assert.equal(f.state().nodes.find((n) => n.title === "Compare the results on both boards").status, "proposed");
+});
+
+test("live#2 fast call failed and the fallback found no owner question → deep continue may resume once", async () => {
+	const held = Promise.withResolvers();
+	const f = await session({ fast: "this is not JSON", deep: () => held.promise });
+	const before = f.sent.length;
+	assert.equal(await f.emit("session_stop", stopEvent("Stopping here.")), undefined, "no open work: the fallback settles");
+	await settle(f);
+	await tick(12);
 	held.resolve(CONTINUE);
 	await tick(12);
 	assert.equal(resumes(f, before).length, 1);
+	assert.equal(f.sent.slice(before).filter((s) => s.payload.customType === "smart-todo:second-opinion").length, 0);
+});
+
+test("live#2 an owner question after the human answered: a stale second opinion shows nothing", async () => {
+	const held = Promise.withResolvers();
+	const f = await session({ fast: OWNER, deep: () => held.promise });
+	assert.equal(await f.emit("session_stop", stopEvent("Here is where we are.")), undefined);
+	await settle(f);
+	await tick(12);
+	await f.prompt("Buy the faster module.");
+	await tick(12);
+	const before = f.sent.length;
+	held.resolve(CONTINUE);
+	await tick(12);
+	assert.equal(resumes(f, before).length, 0);
+	assert.equal(f.sent.slice(before).filter((s) => s.payload.customType === "smart-todo:second-opinion").length, 0);
 });
 
 test("fast done → deep owner: the decisions are filed and the owner card is shown, no resume", async () => {

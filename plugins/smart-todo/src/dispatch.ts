@@ -289,10 +289,12 @@ export interface TaskEnvelope {
 	id: string;
 	status?: string;
 	output: string;
-	/** The envelope holds a `<preview>`: only the head of the output. */
+	/** The envelope holds a `<preview>` (or was cut before it closed): only the head of the output. */
 	preview?: boolean;
 	/** Where the whole output can be read (`agent://<id>`), as the envelope names it. */
 	fullOutput?: string;
+	/** `<error>` or `<abort-reason>` of a run that failed or was cancelled. */
+	error?: string;
 }
 
 /**
@@ -305,23 +307,181 @@ export function isIncomplete(parsed: ParsedReport, text: string, preview: boolea
 	return cut && (parsed.missing.length > 0 || (preview && !parsed.closed));
 }
 
-/** `<task-result id=…>` envelopes of a tool result or an async delivery. */
+/**
+ * `<task-result id=…>` envelopes of a tool result or a delivered message
+ * (SDK prompts/tools/task-summary.md). Tolerant: an envelope whose closing
+ * tag is missing (the carrying text was cut) is read up to the next envelope
+ * or the end of the text and marked as a preview.
+ */
 export function parseEnvelopes(text: string): TaskEnvelope[] {
 	const out: TaskEnvelope[] = [];
-	if (typeof text !== "string") return out;
-	for (const match of text.matchAll(/<task-result\b([^>]*)>([\s\S]*?)<\/task-result>/g)) {
+	if (typeof text !== "string" || !text.includes("<task-result")) return out;
+	const opens = [...text.matchAll(/<task-result\b([^>]*)>/g)];
+	opens.forEach((match, index) => {
 		const id = /\bid="([^"]*)"/.exec(match[1])?.[1];
-		if (!id) continue;
+		if (!id) return;
+		const from = (match.index ?? 0) + match[0].length;
+		const limit = opens[index + 1]?.index ?? text.length;
+		const close = text.indexOf("</task-result>", from);
+		const cut = close === -1 || close > limit;
+		const body = text.slice(from, cut ? limit : close);
 		const status = /\bstatus="([^"]*)"/.exec(match[1])?.[1];
-		const whole = /<output>\n?([\s\S]*?)\n?<\/output>/.exec(match[2]);
-		const head = whole ? null : /<preview\b([^>]*)>\n?([\s\S]*?)\n?<\/preview>/.exec(match[2]);
+		const whole = /<output>\n?([\s\S]*?)\n?<\/output>/.exec(body);
+		const head = whole ? null : /<preview\b([^>]*)>\n?([\s\S]*?)(?:\n?<\/preview>|$)/.exec(body);
+		// An `<output>` that never closes: the carrier cut it.
+		const open = whole || head ? null : /<output>\n?([\s\S]*)$/.exec(body);
 		const full = head ? /\bfull-output="([^"]*)"/.exec(head[1])?.[1] : undefined;
+		const error = (/<error>([\s\S]*?)<\/error>/.exec(body)?.[1] ?? /<abort-reason>([\s\S]*?)<\/abort-reason>/.exec(body)?.[1])?.trim();
+		const preview = head !== null || open !== null || (cut && !whole);
 		out.push({
-			id, ...(status ? { status } : {}), output: (whole?.[1] ?? head?.[2] ?? "").trim(),
-			...(head ? { preview: true, fullOutput: full || `agent://${id}` } : {}),
+			id, ...(status ? { status } : {}), output: (whole?.[1] ?? head?.[2] ?? open?.[1] ?? "").trim(),
+			...(preview ? { preview: true, fullOutput: full || `agent://${id}` } : {}),
+			...(error ? { error } : {}),
 		});
+	});
+	return out;
+}
+
+// ---------------------------------------------------------------------------
+// Child deliveries: every way a background child's result reaches the parent
+// ---------------------------------------------------------------------------
+//
+// SDK 19.8.6 paths (file under @oh-my-pi/pi-coding-agent/src):
+//  - `task` tool result, inline spawn: details.results[] (task/index.ts).
+//  - `async-result` custom message (session/async-job-delivery.ts): text holds
+//    one envelope per task job, details.jobs[] names job id / agent id / status.
+//  - `wait` tool result (async/job-control.ts buildJobResult): details.jobs[]
+//    are JobSnapshot rows whose `resultText` is the envelope; the text repeats
+//    them under "## Completed".
+//  - `read proc://<id>` (internal-urls/proc-protocol.ts): details.proc.job is
+//    the same JobSnapshot; `write proc://<id>/kill` returns details.proc as a
+//    cancel report with `jobs`.
+//  - `read agent://<id>` (internal-urls/agent-protocol.ts): the published
+//    output itself, no envelope; a progress view while the child runs.
+//  - `irc:incoming` custom message of a wake-turn relay (session/irc-bridge.ts):
+//    the body is an envelope.
+
+export type ChildStatus = "completed" | "failed" | "cancelled";
+
+/** One copy of one child's result, whatever carried it. */
+export interface ChildDelivery {
+	/** Every id the carrier names the child by (job id, agent id). */
+	ids: string[];
+	status: ChildStatus;
+	/** Undefined: this copy says the child finished but carries no output. */
+	output?: string;
+	preview?: boolean;
+	fullOutput?: string;
+	error?: string;
+}
+
+function childStatus(raw: unknown): ChildStatus {
+	const text = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+	if (text === "cancelled" || text === "canceled" || text === "aborted") return "cancelled";
+	// "merge failed" is a completed run whose worktree merge failed: the report is real.
+	if (text.startsWith("failed")) return "failed";
+	return "completed";
+}
+
+function unique(ids: unknown[]): string[] {
+	return [...new Set(ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0))];
+}
+
+function fromEnvelope(envelope: TaskEnvelope, ids: unknown[] = [], status?: ChildStatus, error?: string): ChildDelivery {
+	const state = status && status !== "completed" ? status : childStatus(envelope.status);
+	const why = envelope.error ?? error;
+	return {
+		ids: unique([...ids, envelope.id]), status: state, output: envelope.output,
+		...(envelope.preview ? { preview: true, ...(envelope.fullOutput ? { fullOutput: envelope.fullOutput } : {}) } : {}),
+		...(why ? { error: why } : {}),
+	};
+}
+
+/**
+ * JobSnapshot rows of a `wait` / cancel / `proc://` result (`details.jobs`,
+ * `details.job`): finished task jobs as deliveries, running ones by id.
+ */
+export function jobDeliveries(details: unknown): { deliveries: ChildDelivery[]; running: string[] } {
+	const deliveries: ChildDelivery[] = [];
+	const running: string[] = [];
+	if (!isRecord(details)) return { deliveries, running };
+	const rows = [...(Array.isArray(details.jobs) ? details.jobs : []), details.job].filter(isRecord);
+	for (const row of rows) {
+		if (row.type !== undefined && row.type !== "task") continue;
+		const ids = unique([row.id, row.agentUrlId, row.agentId]);
+		if (ids.length === 0) continue;
+		if (row.status === "running") {
+			running.push(...ids);
+			continue;
+		}
+		const status = childStatus(row.status);
+		const error = typeof row.errorText === "string" && row.errorText.trim() ? row.errorText.trim() : undefined;
+		const text = typeof row.resultText === "string" ? row.resultText : "";
+		const envelopes = parseEnvelopes(text);
+		const envelope = envelopes.find((e) => ids.includes(e.id)) ?? envelopes[0];
+		if (envelope) deliveries.push(fromEnvelope(envelope, ids, status, error));
+		else deliveries.push({ ids, status, ...(text.trim() ? { output: text.trim() } : {}), ...(error ? { error } : {}) });
+	}
+	return { deliveries, running };
+}
+
+/**
+ * Deliveries read from text alone (no usable details): every envelope, plus
+ * the `### <id> [task] — <status>` rows of a job report that carry none.
+ */
+export function textDeliveries(text: string): ChildDelivery[] {
+	if (typeof text !== "string") return [];
+	const out = parseEnvelopes(text).map((envelope) => fromEnvelope(envelope));
+	const seen = new Set(out.flatMap((d) => d.ids));
+	for (const row of text.matchAll(/^###\s+(\S+)\s+\[task\]\s+[—-]\s+(completed|failed|cancelled)\b/gm)) {
+		if (seen.has(row[1])) continue;
+		seen.add(row[1]);
+		const tail = text.slice((row.index ?? 0) + row[0].length).split(/^###\s/m)[0];
+		const error = /^Error:\s*(.+)$/m.exec(tail)?.[1]?.trim();
+		out.push({ ids: [row[1]], status: childStatus(row[2]), ...(error ? { error } : {}) });
 	}
 	return out;
+}
+
+/**
+ * A `read` of `agent://<id>`: the child's published output. Undefined for
+ * anything that is not the whole output of a finished run (a progress view,
+ * a superseded output, a field extraction, a line selection).
+ */
+export function agentReadDelivery(path: unknown, text: string, details: unknown): ChildDelivery | undefined {
+	const source = isRecord(details) && isRecord(details.meta) && isRecord(details.meta.source) ? details.meta.source.value : undefined;
+	const url = typeof path === "string" && path.trim() ? path.trim() : typeof source === "string" ? source.trim() : "";
+	const match = /^agent:\/\/([^/?#:\s]+)\/?$/.exec(url);
+	if (!match || typeof text !== "string" || !text.trim()) return undefined;
+	let id = match[1];
+	try {
+		id = decodeURIComponent(id);
+	} catch {
+		// Keep the raw id.
+	}
+	// SDK prompts/tools/agent-url-progress.md and agent-url-superseded.md.
+	if (/^#\s+\S+\s+\([^)\n]*\)\s*\n\s*\n(?:No final output yet|Published output is empty|A main agent publishes no output)/.test(text)) return undefined;
+	if (/^>\s*`[^`\n]+` is running a newer turn\./.test(text)) return undefined;
+	if (/^\S+ published an empty output\./.test(text.trim())) return undefined;
+	if (isRecord(details) && details.rowPrefixes === true) return undefined;
+	const cut = isRecord(details) && isRecord(details.truncation);
+	return { ids: [id], status: "completed", output: text.trim(), ...(cut ? { preview: true, fullOutput: `agent://${id}` } : {}) };
+}
+
+/** `proc://<id>` named by a `read` / `write` path (`proc://<id>/kill` included), or undefined. */
+export function procTarget(path: unknown): string | undefined {
+	return typeof path === "string" ? /^proc:\/\/([^/?#:\s]+)/.exec(path.trim())?.[1] : undefined;
+}
+
+/** A short, stable fingerprint of a delivered text: whitespace-insensitive. */
+export function fingerprint(text: string): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < flat.length; i++) {
+		hash ^= flat.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	return `${flat.length.toString(36)}-${hash.toString(36)}`;
 }
 
 /** An `ask` form reduced to plain text. */

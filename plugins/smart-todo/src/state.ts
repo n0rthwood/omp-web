@@ -23,6 +23,9 @@ export interface SmartTodoReport {
 	 *  may be missing. No candidates are harvested and no judge accepts on it
 	 *  until the full report is filed with `report`. */
 	incomplete?: boolean;
+	/** The subagent failed or was cancelled: this is the record of that, not a
+	 *  result. Nothing is harvested from it and no judge accepts on it. */
+	failed?: boolean;
 }
 
 export interface SmartTodoNode {
@@ -256,6 +259,10 @@ function nextSerialId(prefix: string, items: readonly { id: string }[]): string 
 }
 function normalizeKey(text: string): string {
 	return text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
+/** `normalizeKey` without punctuation: "Run on the Jetson." equals "run on the jetson". */
+function looseKey(text: string): string {
+	return normalizeKey(text).replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/gu, " ").trim();
 }
 /** Bound free text: over-long values are cut and marked, never rejected. */
 function clip(value: string, maxChars: number): string {
@@ -591,7 +598,8 @@ function isReport(value: unknown): boolean {
 		stringList(value.caveats, MAX_REPORT_ITEMS, MAX_REPORT_ITEM_CHARS) &&
 		stringList(value.discoveries, MAX_REPORT_ITEMS, MAX_REPORT_ITEM_CHARS) &&
 		optionalString(value.ref, MAX_REF_CHARS) && optionalString(value.agentId, MAX_REF_CHARS) &&
-		(value.incomplete === undefined || typeof value.incomplete === "boolean");
+		(value.incomplete === undefined || typeof value.incomplete === "boolean") &&
+		(value.failed === undefined || typeof value.failed === "boolean");
 }
 
 export function isState(data: unknown): data is SmartTodoState {
@@ -1264,6 +1272,7 @@ function normalizeReport(raw: Record<string, unknown>): SmartTodoReport {
 		caveats: list(raw.caveats), discoveries: list(raw.discoveries),
 		...(ref !== undefined && { ref }), ...(agentId !== undefined && { agentId }),
 		...(raw.incomplete === true && { incomplete: true }),
+		...(raw.failed === true && { failed: true }),
 	};
 }
 
@@ -1279,8 +1288,10 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 	let skipped = 0;
 	// An incomplete (head-only) report is stored as it is: its follow-up work
 	// is harvested when the full report is filed.
-	if (parentId === undefined && !report.incomplete) skipped = report.caveats.length + report.discoveries.length;
-	if (parentId !== undefined && !report.incomplete) {
+	// Neither is the output of a failed or cancelled run.
+	const harvest = !report.incomplete && !report.failed;
+	if (parentId === undefined && harvest) skipped = report.caveats.length + report.discoveries.length;
+	if (parentId !== undefined && harvest) {
 		const titles = new Set(draft.nodes.map((n) => normalizeKey(n.title)));
 		const items = [
 			...report.caveats.map((text) => ({ text, label: "caveat" })),
@@ -1665,10 +1676,17 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 		return found;
 	};
 
+	// Mechanical guard against restated requirements (#209 live run, defect 3).
+	// The quote rule compares against requirements that existed BEFORE this
+	// verdict: two demands of one sentence may share its quote in one pass.
+	const existing = next.requirements.map((r) => ({ id: r.id, quote: looseKey(r.quote) }));
 	each("add", (raw, quote) => {
 		const text = lenientString(raw.text, "text", MAX_REQUIREMENT_TEXT_CHARS, true);
-		const duplicate = next.requirements.find((r) => normalizeKey(r.text) === normalizeKey(text));
+		const duplicate = next.requirements.find((r) => looseKey(r.text) === looseKey(text));
 		if (duplicate) fail(`duplicate of ${duplicate.id}`);
+		const quoted = looseKey(quote);
+		const sameQuote = quoted ? existing.find((r) => r.quote === quoted) : undefined;
+		if (sameQuote) fail(`restates ${sameQuote.id} (same owner quote)`);
 		if (next.requirements.length >= MAX_REQUIREMENTS) fail(`too many requirements (max ${MAX_REQUIREMENTS})`);
 		let itemSource = source;
 		if (raw.source !== undefined && raw.source !== null) itemSource = parseSource(raw.source);
@@ -1814,6 +1832,9 @@ function renderTreeLines(state: SmartTodoState, format: Format, withPurpose: boo
 	const walk = (node: SmartTodoNode, depth: number, expanded: boolean) => {
 		let line = `${"  ".repeat(depth)}${MARKERS[node.status]} ${node.id} ${format(node.title, 72)}${countSuffix(state, node)}`;
 		if (withPurpose && expanded && node.kind === "subgoal" && node.purpose) line += `  (purpose: ${format(node.purpose, 72)})`;
+		// A node whose only report is a failure or a head must not read as reported.
+		if (isOpen(node.status) && node.report?.failed) line += "  [report FAILED: not a result]";
+		else if (isOpen(node.status) && node.report?.incomplete) line += "  [report INCOMPLETE]";
 		lines.push(line);
 		const kids = childrenOf(state, node.id);
 		if (kids.length === 0) return;
@@ -2016,6 +2037,7 @@ export function renderFull(state: SmartTodoState): string {
 		field("rationale", node.rationale);
 		if (node.archived) lines.push(`${pad}    archived closed children: ${node.archived.completed} completed, ${node.archived.dropped} dropped`);
 		if (node.report?.incomplete) lines.push(`${pad}    report INCOMPLETE: only its head was delivered; not judged`);
+		if (node.report?.failed) lines.push(`${pad}    report FAILED: the subagent failed or was cancelled; this is not a result and it was not judged`);
 		if (node.report) {
 			field("report result", node.report.result);
 			field("report evidence", node.report.evidence);
@@ -2088,7 +2110,7 @@ export function uiProjection(state: SmartTodoState): Record<string, unknown> {
 				...(n.priority && { priority: n.priority }),
 				...(n.evidence !== undefined && { evidence: short(n.evidence, 160) }),
 				...(n.rationale !== undefined && { rationale: short(n.rationale, 160) }),
-				...(n.report && { report: { result: short(n.report.result, 160), ...(n.report.incomplete && { incomplete: true }) } }),
+				...(n.report && { report: { result: short(n.report.result, 160), ...(n.report.incomplete && { incomplete: true }), ...(n.report.failed && { failed: true }) } }),
 				...(n.verdictId !== undefined && { verdictId: n.verdictId }),
 				...(n.archived && { archived: { completed: n.archived.completed, dropped: n.archived.dropped } }),
 			};

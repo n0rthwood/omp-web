@@ -34,9 +34,10 @@ async function complete(_model, context) {
   judged.push({ kind, user });
   let output = { reasoning: "nothing" };
   if (kind === "ledger") {
-    output = user.includes("keep x86 working")
-      ? { reasoning: "The owner added a constraint.", add: [{ text: "x86 must keep working", quote: "keep x86 working" }], modify: [], waive: [], answers: [] }
-      : { reasoning: "The objective states the outcome.", add: [{ text: "The detector runs on the Jetson", quote: "run on the Jetson" }], modify: [], waive: [], answers: [] };
+    const add = [];
+    if (user.includes("Goal objective (the owner's words)")) add.push({ text: "The detector runs on the Jetson", quote: "run on the Jetson" });
+    if (user.includes("keep x86 working")) add.push({ text: "x86 must keep working", quote: "keep x86 working" });
+    output = { reasoning: "What the owner asked for.", add, modify: [], waive: [], answers: [] };
   }
   if (kind === "stop") {
     const first = judged.filter(j => j.kind === "stop").length === 1;
@@ -120,9 +121,11 @@ const runner = session.extensionRunner;
 const action = runner.getCommand("smart-todo");
 assert.ok(action);
 await action.handler(`goal ${GOAL}`, runner.createContext());
-await until(() => latest(session)?.requirements.length === 1, "the ledger seeded from the goal objective");
-assert.equal(latest(session).requirements[0].quote, "run on the Jetson");
-assert.equal(latest(session).requirements[0].source.kind, "goal");
+// No owner message and no run yet: the ledger seed is held, so the goal
+// objective and the first prompt are read in ONE ledger call (live#3).
+await Bun.sleep(150);
+assert.equal(judged.length, 0, "the goal-only seed is held");
+assert.equal(latest(session).requirements.length, 0);
 
 // 3. A prompt whose reply has no tool call reaches session_stop; the handler
 //    continues once with context rendered from state, the judge then says
@@ -133,7 +136,8 @@ session.subscribe(event => { if (event.type === "agent_end") ends++; });
 await session.prompt(PROMPT);
 await session.waitForIdle();
 await Promise.all(sends);
-await until(() => latest(session)?.requirements.length === 2, "the ledger update from the human prompt");
+await until(() => latest(session)?.requirements.length === 2, "the ledger seeded from the goal objective and the human prompt");
+assert.equal(judged.filter(j => j.kind === "ledger").length, 1, "one ledger call for the goal objective and the first owner message");
 assert.equal(calls.length, 2, `provider calls: ${calls.length}`);
 assert.equal(calls[0].some(m => m.includes("Do not stop yet")), false);
 const continued = calls[1].find(m => m.includes("Do not stop yet"));
@@ -151,13 +155,13 @@ assert.ok(judged.find(j => j.kind === "stop").user.includes("Inspection noted.")
 assert.equal(session.sessionManager.getBranch().some(e => e.customType === "session-stop-continuation"), true);
 assert.equal(session.isStreaming, false);
 const spend = state.spend;
-assert.equal(spend.calls, 4);
+assert.equal(spend.calls, 3);
 
 // 4. The trace: one JSON line per judge call, for this session.
 const traceFile = join(process.env.SMART_TODO_TRACE_DIR, `${session.sessionId}.jsonl`);
 assert.ok(existsSync(traceFile), traceFile);
 const trace = readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
-assert.deepEqual(trace.map(t => t.kind).sort(), ["ledger", "ledger", "stop", "stop"]);
+assert.deepEqual(trace.map(t => t.kind).sort(), ["ledger", "stop", "stop"]);
 assert.ok(trace.every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1));
 
 // 5. Reload: a new process-level session over the same journal rebuilds the

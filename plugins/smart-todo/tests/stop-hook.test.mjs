@@ -15,7 +15,9 @@ async function session(stop, { items = [{ title: "Benchmark on the board", purpo
   const f = await started({ judge: script(stop), settings }, GOAL, items);
   await tick(12);
   f.setIdle(false);
+  // The ledger is seeded at the first run start (held until then, see live#3).
   await f.emit("agent_start");
+  await tick(12);
   await f.emit("turn_start");
   return f;
 }

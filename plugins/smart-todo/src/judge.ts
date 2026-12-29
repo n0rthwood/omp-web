@@ -236,8 +236,10 @@ const KIND_PROMPTS: Record<JudgeKind, string> = {
 
 Judgement rules:
 - A requirement is something the owner states or clearly implies must hold for the goal to count as achieved: an outcome, a constraint, a quality bar, a condition of acceptance. Questions, small talk, and descriptions of how the agent should phrase things are not requirements.
-- "add" a requirement only when no current requirement already covers it. One requirement per independent demand.
-- "modify" a current requirement when the owner changes or sharpens it. "waive" one only when the owner explicitly withdraws or relaxes it.
+- The current requirements are listed under "Current requirements". Do not add a requirement that restates an existing one, in the same or in other words: the goal objective and the owner's first message often say the same thing, and that is ONE requirement. One requirement per independent demand.
+- When an owner statement adds detail to an existing requirement, add only the new, independently checkable part as its own requirement; leave the existing one as it is.
+- Use "modify" only for an owner change: the owner now wants something different from what the requirement says. "waive" one only when the owner explicitly withdraws or relaxes it.
+- Several sources given together (the goal objective and an owner message) are read as one statement: each demand becomes one requirement, quoted from wherever it is said best.
 - "answers": when the message answers an open owner decision, record the answer under that decision's id.
 - Every "quote" must be copied VERBATIM from the owner's message or document: the exact words that carry the demand, short but sufficient. An entry whose quote is not found there is discarded.
 - "text" is your normalized one-sentence statement of the requirement. Set "ownerCheck": true when only a human can judge that it is met (look and feel, sign-off, a business decision).
