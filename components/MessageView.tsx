@@ -2161,6 +2161,19 @@ export function SystemPromptMessageView({ prompt, cwd }: { prompt: TranscriptSys
   );
 }
 
+// The structured card already renders the recap (goal, tree, focus, proposals)
+// from `details`, so the raw body must not be printed again underneath it.
+// Only the text before the recap itself is unique: the `smart-todo:context`
+// safety rules. A bare `rev N` prefix on reminders duplicates the preview
+// header, and a body without a recap marker is not a recap, so it is kept.
+function smartTodoNonRecapText(body: string, revision: number | undefined): string {
+  const recapIndex = body.indexOf("[Smart TODO rev");
+  if (recapIndex < 0) return body;
+  const prefix = body.slice(0, recapIndex).trim().replace(/[·\s]+$/, "").trim();
+  if (!prefix || (revision !== undefined && prefix === `rev ${revision}`)) return "";
+  return prefix;
+}
+
 function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessage; cwd?: string; onOpenFile?: (filePath: string) => void }) {
   const { t } = useI18n();
   const isHiddenDisplay = message.display === false;
@@ -2181,6 +2194,7 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
   const smartTodoState = message.customType === "smart-todo:reminder" || message.customType === "smart-todo:context"
     ? parseSmartTodoState(message.details)
     : null;
+  const smartTodoExtra = smartTodoState ? smartTodoNonRecapText(body, smartTodoState.revision) : "";
   const hasDetails = message.details !== undefined;
   const detailsText = hasDetails ? safeJson(message.details) : "";
   const title = irc ? t("injection.source.irc-incoming") : formatCustomType(message.customType, t);
@@ -2254,8 +2268,8 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
             {smartTodoState ? (
               <>
                 <SmartTodoPreview state={smartTodoState} />
-                {body && (
-                  <div style={{ marginTop: 8, whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 12, color: "var(--text-muted)" }}>{body}</div>
+                {smartTodoExtra && (
+                  <div style={{ marginTop: 8, whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 12, color: "var(--text-muted)" }}>{smartTodoExtra}</div>
                 )}
               </>
             ) : body ? <MarkdownBody className="markdown-custom-message" cwd={cwd} onOpenFile={onOpenFile}>{body}</MarkdownBody> : <span style={{ color: "var(--text-dim)", fontSize: 12 }}>{t("i18n.noMessage")}</span>}

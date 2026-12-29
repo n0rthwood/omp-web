@@ -283,7 +283,7 @@ function SmartTodoNodeRow({ node, depth, focusId, expanded, pathIds }: { node: S
           {` · ${t(`smartTodo.origin.${node.origin}`)}`}
           {isFocus ? ` · ${t("smartTodo.focusLabel")}` : ""}
           {collapsed && ` · ${t("smartTodo.subtreeSummary", {
-            done: subtree.filter((child) => child.status === "completed").length,
+            done: subtree.filter((child) => child.status === "completed" || child.status === "dropped").length,
             total: subtree.length,
             open: subtree.filter((child) => child.status !== "completed" && child.status !== "dropped").length,
           })}`}
@@ -303,8 +303,11 @@ function SmartTodoNodeRow({ node, depth, focusId, expanded, pathIds }: { node: S
 
 export function SmartTodoPreview({ state }: { state: SmartTodoPreview }) {
   const { t } = useI18n();
-  const flat = flattenNodes(state.roots);
-  const done = flat.filter((node) => node.status === "completed").length;
+  // Match the plugin status/widget: only non-root nodes count, and a node
+  // counts as done once it is terminal (completed or dropped). The root
+  // (parentId === null) is the goal itself, never part of done/total.
+  const nonRoots = flattenNodes(state.roots).filter((node) => node.parentId !== null);
+  const done = nonRoots.filter((node) => node.status === "completed" || node.status === "dropped").length;
   const pathIds = focusPathIds(state.roots, state.focus);
   return (
     <div
@@ -323,7 +326,7 @@ export function SmartTodoPreview({ state }: { state: SmartTodoPreview }) {
       <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
         <span style={{ fontWeight: 700, color: "var(--text)" }}>{t("smartTodo.title")}</span>
         <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--text-dim)" }}>
-          {done}/{flat.length}
+          {done}/{nonRoots.length}
         </span>
         {state.revision !== undefined && <span style={monoDim}>{t("smartTodo.revision", { revision: state.revision })}</span>}
         {state.disabled && <span style={{ fontSize: 11, color: "var(--text-dim)" }}>{t("smartTodo.disabled")}</span>}

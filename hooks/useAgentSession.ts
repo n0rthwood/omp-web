@@ -3666,12 +3666,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // A goal is durable user intent even before the first chat message.
         // Give it a reloadable URL and move any unsent draft with the session.
         if (action.op === "create" && next) promoteNewSession();
+        // Explicit refresh can be the command that revives an idle host.
+        // A journal-only tab had no SSE to receive its restored decorations.
+        if (action.op === "get" && !isNew) await loadSession(sid, false, true);
       }
       return null;
     } catch (e) {
       return e instanceof Error ? e.message : String(e);
     }
-  }, [ensureNewSession, promoteNewSession]);
+  }, [ensureNewSession, isNew, loadSession, promoteNewSession]);
 
   const handleBuiltinSlashCommand = useCallback(async (text: string): Promise<BuiltinSlashCommandResult> => {
     if (!text.startsWith("/")) return { handled: false };

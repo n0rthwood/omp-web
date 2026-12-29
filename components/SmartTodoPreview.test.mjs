@@ -98,12 +98,27 @@ test("renders the focus branch expanded and other subtrees as counts", () => {
   assert.match(html, /data-smart-todo-node-id="t2"[^>]*data-smart-todo-collapsed="true"/);
   assert.doesNotMatch(html, /data-smart-todo-node-id="t2\.1"/);
   assert.doesNotMatch(html, /data-smart-todo-node-id="t2\.2"/);
-  assert.match(html, /1\/7/); // done/total over the full tree
+  assert.match(html, /1\/6/); // done/total over non-root nodes only (root t0 excluded)
   // Reviewer origin and proposal id are visible; requestExcerpt is shown.
   assert.match(html, /reviewer/);
   assert.doesNotMatch(html, /smartTodo\./);
   assert.match(html, /p1/);
   assert.match(html, /Please migrate joysort2026 from x86 to arm64\/Jetson\./);
+});
+
+test("header counts terminal non-root nodes like the plugin status (root excluded)", () => {
+  const html = render(parseSmartTodoState(state({
+    focus: null,
+    nodes: [
+      { id: "t0", parentId: null, title: "Goal", kind: "goal", status: "in_progress", origin: "user", createdSeq: 0, updatedSeq: 0 },
+      node({ id: "t1", status: "completed" }),
+      node({ id: "t2", status: "dropped" }),
+      node({ id: "t3", status: "pending" }),
+      node({ id: "t4", status: "in_progress" }),
+    ],
+  })));
+  assert.match(html, /2\/4/); // completed + dropped, over the 4 non-root nodes
+  assert.doesNotMatch(html, /2\/5/);
 });
 
 test("new maps without an explicit focus show both branches rather than just the root", () => {
