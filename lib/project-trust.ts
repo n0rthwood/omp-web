@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "fs";
-import { join, relative, resolve, sep } from "path";
+import { homedir, tmpdir } from "os";
+import { dirname, join, relative, resolve, sep } from "path";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import type { ProjectTrustStatus } from "./api-types";
 
@@ -73,6 +74,93 @@ function writeTrustedProjects(agentDir: string, trusted: Record<string, boolean>
 }
 
 /**
+ * Config-directory names that can hold a project plugin root.
+ *
+ * `.omp` is the SDK's native project dir; `.pi` is its legacy spelling (the
+ * existing `CODE_BEARING_PROJECT_DIRS` already gate `.pi/*`); a
+ * `PI_CONFIG_DIR` override is the SDK's alternate project config dir name.
+ * Checking all of them only ever over-approximates the trust prompt.
+ */
+export function projectPluginConfigDirNames(): string[] {
+  const names = [".omp", ".pi"];
+  const override = process.env.PI_CONFIG_DIR?.trim();
+  if (override && !names.includes(override)) names.push(override);
+  return names;
+}
+
+/** Directories above which the SDK never looks for a project anchor. */
+function projectDiscoveryCeilings(): Set<string> {
+  const ceilings = new Set<string>();
+  ceilings.add(canonicalPath(homedir()));
+  ceilings.add(canonicalPath(tmpdir()));
+  if (process.platform !== "win32") {
+    ceilings.add("/tmp");
+    ceilings.add("/var/tmp");
+  }
+  return ceilings;
+}
+
+/**
+ * Project plugin roots the SDK would consult for `cwd`, as lexical-resolved
+ * paths.
+ *
+ * Mirrors `resolveActiveProjectRegistryPath` in the SDK: the plugin root is
+ * `<anchor>/<configDir>/plugins` where the anchor is the nearest ancestor
+ * holding a config dir (or the git root) — not necessarily `cwd` itself.
+ * Every ancestor root is returned (the SDK only uses the nearest, but
+ * dropping an outer root's code is harmless and keeps this walk simple);
+ * ceilings (home / shared temp roots) are never checked, so a user-level
+ * `~/.omp/plugins` is never mistaken for a project root.
+ */
+export function findProjectPluginRoots(cwd: string): string[] {
+  if (!cwd) return [];
+  const ceilings = projectDiscoveryCeilings();
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  let dir = resolve(cwd);
+  while (!ceilings.has(dir)) {
+    for (const configDir of projectPluginConfigDirNames()) {
+      const root = join(dir, configDir, "plugins");
+      if (existsSync(root) && !seen.has(root)) {
+        seen.add(root);
+        roots.push(root);
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return roots;
+}
+
+/** Canonical (realpath) form of `path`, falling back to its lexical resolution. */
+export function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** True when `candidate` lives inside `root` (or is `root`), comparing canonical paths. */
+export function isInsideCanonicalRoot(candidate: string, root: string): boolean {
+  const rel = relative(canonicalPath(root), canonicalPath(candidate));
+  if (rel === "") return true;
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("../");
+}
+
+/**
+ * True when `candidate` lives inside any of `roots` — lexically or through a
+ * symlink. A linked plugin's entry point may resolve outside the root that
+ * declared it, so both spellings must be checked.
+ */
+export function isInsideAnyRoot(candidate: string, roots: readonly string[]): boolean {
+  if (roots.length === 0) return false;
+  if (roots.some((root) => isInsideProject(candidate, root))) return true;
+  return roots.some((root) => isInsideCanonicalRoot(candidate, root));
+}
+
+/**
  * Whether `cwd` ships resources omp would import and execute on session start.
  */
 export function hasTrustRequiringProjectResources(cwd: string): boolean {
@@ -83,6 +171,9 @@ export function hasTrustRequiringProjectResources(cwd: string): boolean {
   for (const file of MCP_MANIFEST_FILES) {
     if (existsSync(join(cwd, file))) return true;
   }
+  // Project plugins live at an ancestor anchor's `<configDir>/plugins`, not
+  // only at `cwd/.omp/plugins` (see findProjectPluginRoots).
+  if (findProjectPluginRoots(cwd).length > 0) return true;
   return false;
 }
 
@@ -152,10 +243,18 @@ export function untrustedProjectSessionOptions<TTool extends DiscoveredToolPath>
   const status = getProjectTrustStatus(cwd, agentDir);
   if (!status.requiresTrust || status.trusted) return undefined;
 
+  // Plugin roots sit at an ancestor anchor, and linked plugin entries may
+  // resolve outside their declaring root — drop on either spelling.
+  const pluginRoots = findProjectPluginRoots(cwd);
   return {
-    preloadedExtensionPaths: discovered.extensionPaths.filter((path) => !isInsideProject(path, cwd)),
+    preloadedExtensionPaths: discovered.extensionPaths.filter(
+      (path) => !isInsideProject(path, cwd) && !isInsideAnyRoot(path, pluginRoots),
+    ),
     preloadedCustomToolPaths: discovered.customToolPaths.filter(
-      (tool) => tool.source?.level !== "project" && !isInsideProject(tool.path, cwd),
+      (tool) =>
+        tool.source?.level !== "project" &&
+        !isInsideProject(tool.path, cwd) &&
+        !isInsideAnyRoot(tool.path, pluginRoots),
     ),
     enableMCP: false,
   };

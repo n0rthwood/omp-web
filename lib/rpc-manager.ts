@@ -695,7 +695,27 @@ export class AgentSessionWrapper {
     const id = typeof frame.id === "string" ? frame.id : undefined;
     if (!id) return;
     const normalized = this.normalizeUiRequest(frame);
-    this.pendingUiRequests.set(id, normalized);
+    // Decorations are current-state, not outstanding requests: the host mints
+    // a fresh id per setStatus/setWidget call, so keying pending state by id
+    // kept every update forever and replayed the whole history. Collapse
+    // them by (kind, key) — latest wins, live emits below still fire for
+    // every update — and drop the entry on clear (undefined text/lines),
+    // mirroring the host's status/widget maps. Interactive prompts and all
+    // other methods keep their own frame id, so two dialogs never merge.
+    const decorationKey = frame.method === "setStatus" && typeof frame.statusKey === "string"
+      ? `setStatus:${frame.statusKey}`
+      : frame.method === "setWidget" && typeof frame.widgetKey === "string"
+        ? `setWidget:${frame.widgetKey}`
+        : undefined;
+    if (decorationKey !== undefined) {
+      const isClear = frame.method === "setStatus"
+        ? frame.statusText === undefined
+        : frame.widgetLines === undefined;
+      if (isClear) this.pendingUiRequests.delete(decorationKey);
+      else this.pendingUiRequests.set(decorationKey, normalized);
+    } else {
+      this.pendingUiRequests.set(id, normalized);
+    }
     this.emit(normalized, frameEnd);
   }
 
