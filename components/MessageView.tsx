@@ -22,6 +22,7 @@ import { parseIrcEnvelope } from "@/lib/irc-message";
 import { classifyCustomType } from "@/lib/injection-sources";
 import { SYSTEM_PROMPT_MESSAGE_TYPE, buildSystemPromptMessage, parseSystemPromptDetails, type TranscriptSystemPrompt } from "@/lib/system-prompt-transcript";
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
+import { SmartTodoPreview, parseSmartTodoState, isSmartTodoToolName } from "./SmartTodoPreview";
 import { PromptBlockEditor } from "./PromptBlockEditor";
 import type { WrittenFile } from "@/lib/turn-written-files";
 import type {
@@ -959,6 +960,16 @@ function ToolCallBlock({ block, result, duration }: { block: ToolCallContent; re
     normalizedToolName.includes("replace_editor");
   const [expanded, setExpanded] = useState(isEditTool);
   if (normalizedToolName === "ask") return <AskToolCallView block={block} result={result} />;
+
+  // #205: Smart TODO renders its whole task map from `details` (exact
+  // SmartTodoState, not nested). Explicit branch before the `_todo` suffix
+  // check below, which would otherwise swallow `smart_todo` into the native
+  // checklist preview (and fall through to the generic card when `phases`
+  // is absent). Errors keep the generic error rendering.
+  const smartTodoState = isSmartTodoToolName(normalizedToolName) && result && !result.isError
+    ? parseSmartTodoState(result.details)
+    : null;
+  if (smartTodoState) return <SmartTodoPreview state={smartTodoState} />;
 
   const inputStr = JSON.stringify(block.input, null, 2);
   const isTodoTool = normalizedToolName === "todo" || normalizedToolName.endsWith(".todo") || normalizedToolName.endsWith("_todo");
@@ -2163,6 +2174,13 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
   const ircFrom = irc ? irc.from || (isRecord(message.details) && typeof message.details.from === "string" ? message.details.from : "") : "";
   const body = irc ? irc.body : text;
   const images = getMessageImages(message.content);
+  // #205: smart-todo cards carry the exact SmartTodoState in `details`.
+  // `smart-todo:context` arrives display:false, so it stays collapsed until
+  // expanded; both render as a bounded tree with plain-text bodies (never
+  // markdown) because the text is plugin-rendered from untrusted node data.
+  const smartTodoState = message.customType === "smart-todo:reminder" || message.customType === "smart-todo:context"
+    ? parseSmartTodoState(message.details)
+    : null;
   const hasDetails = message.details !== undefined;
   const detailsText = hasDetails ? safeJson(message.details) : "";
   const title = irc ? t("injection.source.irc-incoming") : formatCustomType(message.customType, t);
@@ -2233,7 +2251,14 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
                 })}
               </div>
             )}
-             {body ? <MarkdownBody className="markdown-custom-message" cwd={cwd} onOpenFile={onOpenFile}>{body}</MarkdownBody> : <span style={{ color: "var(--text-dim)", fontSize: 12 }}>{t("i18n.noMessage")}</span>}
+            {smartTodoState ? (
+              <>
+                <SmartTodoPreview state={smartTodoState} />
+                {body && (
+                  <div style={{ marginTop: 8, whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: 12, color: "var(--text-muted)" }}>{body}</div>
+                )}
+              </>
+            ) : body ? <MarkdownBody className="markdown-custom-message" cwd={cwd} onOpenFile={onOpenFile}>{body}</MarkdownBody> : <span style={{ color: "var(--text-dim)", fontSize: 12 }}>{t("i18n.noMessage")}</span>}
           </div>
         ) : (
           <button
@@ -2250,7 +2275,7 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
               textAlign: "left",
             }}
           >
-             {body ? previewText(body) : t("i18n.showExtensionMessage")}
+             {body ? previewText(body) : smartTodoState?.goalText ? previewText(smartTodoState.goalText) : t("i18n.showExtensionMessage")}
           </button>
         )}
 
@@ -2279,7 +2304,7 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
                {copied ? t("i18n.copied") : t("i18n.copy")}
             </button>
           ) : null}
-          {(hasDetails || isHiddenDisplay) && (
+          {(hasDetails || isHiddenDisplay) && !(smartTodoState && !isHiddenDisplay) && (
             <button
               onClick={() => {
                 if (isHiddenDisplay) setContentExpanded((v) => !v);
@@ -2302,7 +2327,7 @@ function CustomMessageView({ message, cwd, onOpenFile }: { message: CustomMessag
           )}
         </div>
 
-        {hasDetails && ((isHiddenDisplay && contentExpanded) || (!isHiddenDisplay && detailsExpanded)) && (
+        {hasDetails && !smartTodoState && ((isHiddenDisplay && contentExpanded) || (!isHiddenDisplay && detailsExpanded)) && (
           <pre
             style={{
               margin: 0,

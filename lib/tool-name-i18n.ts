@@ -43,6 +43,7 @@ export const LOCALIZED_TOOL_NAMES = [
   "task",
   "wait",
   "todo",
+  "smart_todo",
   "web_search",
   "write",
   "memory_edit",

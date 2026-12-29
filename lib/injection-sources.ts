@@ -84,6 +84,10 @@ export const INJECTION_SOURCES = {
   "launch-completion": { id: "launch-completion", label: "Supervised process notice", effect: "next-turn" },
   "todo-error": { id: "todo-error", label: "Todo error reminder", effect: "next-turn" },
   "tool-roster": { id: "tool-roster", label: "Tool roster notice", effect: "next-turn" },
+  // #205: Smart TODO plugin messages carry the whole task map in `details`
+  // and are rendered as a tree; there is no omp setting that turns them off.
+  "smart-todo-context": { id: "smart-todo-context", label: "Smart TODO context", effect: "next-turn" },
+  "smart-todo-reminder": { id: "smart-todo-reminder", label: "Smart TODO reminder", effect: "next-turn" },
   unknown: { id: "unknown", label: "Unknown injection", effect: "next-turn" },
 } as const satisfies Record<string, InjectionSourceDef>;
 
@@ -114,6 +118,8 @@ const CUSTOM_TYPE_SOURCES: Record<string, InjectionSourceId> = {
   "launch-completion": "launch-completion",
   "todo-error-reminder": "todo-error",
   "tool-roster-notice": "tool-roster",
+  "smart-todo:context": "smart-todo-context",
+  "smart-todo:reminder": "smart-todo-reminder",
 };
 
 export interface InjectionSignature {
