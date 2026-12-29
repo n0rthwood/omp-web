@@ -100,6 +100,31 @@ test("redact strips common secret shapes and keeps prose", () => {
 	assert.equal(redact("Migrate joysort2026 from x86 to arm64/Jetson"), "Migrate joysort2026 from x86 to arm64/Jetson");
 });
 
+test("redact scrubs every pair of a multi-cookie header, including after semicolons", () => {
+	// The second pair sits after a semicolon and must not survive as a
+	// bare name=value fragment once the first pair is redacted.
+	assert.equal(
+		redact("Cookie: session=COOKIE-ONE-7c1d; prefs=COOKIE-TWO-3e9a; theme=dark"),
+		"Cookie=[REDACTED]",
+	);
+	assert.equal(
+		redact("cookie=firstval-11; second=secondval-22; third=thirdval-33"),
+		"cookie=[REDACTED]",
+	);
+	assert.equal(
+		redact("Set-Cookie: session=COOKIE-ONE-7c1d; Path=/; HttpOnly; other=COOKIE-TWO-3e9a"),
+		"Set-Cookie=[REDACTED]",
+	);
+	assert.equal(
+		redact('Cookie: "session=COOKIE-ONE-7c1d; prefs=COOKIE-TWO-3e9a"'),
+		"Cookie=[REDACTED]",
+	);
+	assert.equal(
+		summarize({ role: "user", content: "Cookie: session=COOKIE-ONE-7c1d; prefs=COOKIE-TWO-3e9a; theme=dark" }),
+		"user: Cookie=[REDACTED]",
+	);
+});
+
 // --- summarize ---
 
 test("summarize(user message) keeps bounded user text", () => {
@@ -148,6 +173,38 @@ test("summarize(toolResult) reports name, ok/error and one allowlisted metric on
 		summarize({ role: "toolResult", toolName: "bash", isError: true, content: [{ type: "text", text: "api_key=supersecretvalue" }] }),
 		"tool bash: error",
 	);
+});
+
+test("summarize(tools) does not mine a password-shaped percentage, but keeps the next line's measurement", () => {
+	for (const toolName of ["bash", "eval"]) {
+		// A password shaped like 12345678% is a credential, not a sample:
+		// it must neither become a metric nor shadow a real measurement.
+		assert.equal(
+			summarize({ role: "toolResult", toolName, isError: false, content: [{ type: "text", text: "password=12345678%" }] }),
+			`tool ${toolName}: ok`,
+		);
+		assert.equal(
+			summarize({ role: "toolResult", toolName, isError: false, content: [{ type: "text", text: "password: 12345678%" }] }),
+			`tool ${toolName}: ok`,
+		);
+		assert.equal(
+			summarize({ role: "toolResult", toolName, isError: false, content: [{ type: "text", text: "password=12345678%\nBenchmark: 3.1 tok/s" }] }),
+			`tool ${toolName}: ok metric=3.1 tok/s`,
+		);
+		assert.equal(
+			summarize({
+				role: "toolResult",
+				toolName,
+				isError: false,
+				content: [
+					{ type: "text", text: "password=12345678%" },
+					{ type: "text", text: "Benchmark: 5.5 tok/s" },
+				],
+			}),
+			`tool ${toolName}: ok metric=5.5 tok/s`,
+		);
+	}
+	assert.equal(summarize({ role: "user", content: "password=12345678%" }), "user: password=[REDACTED]");
 });
 
 test("summarize ignores plugin-generated, developer and unknown messages", () => {
@@ -364,6 +421,45 @@ test("review prompt stays capped and redacted for a 5 MB line and dirty state", 
 	assert.match(prompt, /Migrate joysort2026/);
 });
 
+test("review digest on a crowded map keeps the latest complete activity lines in order within cap", async () => {
+	// 128 nodes crowd the map far past the prompt cap; the latest
+	// activity must still survive as whole lines, oldest first.
+	const nodes = Array.from({ length: 128 }, (_, i) => ({
+		id: `t${i}`,
+		parentId: null,
+		title: `Node title ${i} ${"word ".repeat(20)}`,
+		kind: "task",
+		status: "in_progress",
+		origin: "agent",
+		createdSeq: i + 1,
+		updatedSeq: i + 1,
+	}));
+	const lines = Array.from({ length: 60 }, (_, i) => {
+		const n = String(i + 1).padStart(2, "0");
+		return `user: activity-${n} ${"detail ".repeat(28)}end-${n}`;
+	});
+	const result = await doReview({ state: makeState({ nodes }), lines });
+
+	assert.equal(result.error, undefined);
+	const prompt = calls[0].context.messages[0].content;
+	assert.ok(Buffer.byteLength(prompt, "utf8") <= 16_384, Buffer.byteLength(prompt, "utf8"));
+	const activity = prompt.slice(prompt.indexOf("Recent activity:"));
+	assert.ok(activity.length > 0, "expected a Recent activity section");
+	const indices = [...activity.matchAll(/activity-(\d\d)/g)].map((m) => Number(m[1]));
+	// A complete chronological suffix of the 60 input lines: whatever
+	// number fits, it ends at the newest line and has no gaps or
+	// partial lines, and it always keeps at least the last three.
+	assert.ok(indices.length >= 3, `expected at least 3 activity lines, got ${indices.length}`);
+	assert.equal(indices[indices.length - 1], 60);
+	for (let i = 1; i < indices.length; i++) assert.equal(indices[i], indices[i - 1] + 1);
+	for (const i of indices) {
+		assert.match(activity, new RegExp(`end-${String(i).padStart(2, "0")}(?!\\d)`));
+	}
+	assert.doesNotMatch(activity, /\[truncated\]/);
+	assert.doesNotMatch(prompt, /activity-0[1-6]\b/);
+	assert.match(prompt, /Migrate joysort2026/);
+});
+
 // --- metric provenance: scheduler durations are not measurements ---
 
 test("summarize(wait/task toolResults) drops scheduler duration instead of forwarding it as a metric", () => {
@@ -412,6 +508,32 @@ for (const [label, mutate] of [
 		assert.equal(result.summary, "");
 		assert.deepEqual(result.spend, { reviews: 1, inputTokens: 120, outputTokens: 40 });
 		assert.equal(result.model, "test/small-1");
+	});
+}
+
+for (const [label, note] of [
+	["number and unit split by a newline", "Measured 9.7\ntok/s, below target"],
+	["number on a fresh line", "Measured\n9.7 tok/s, below target"],
+]) {
+	test(`review discards a 9.7 tok/s claim split by a newline in flag.note (${label}) atomically`, async () => {
+		// The newline only exists after JSON decoding; a raw-JSON scan
+		// would see the \n escape and miss the claim. The decision also
+		// carries otherwise-valid apply/propose entries: all of it must
+		// be discarded, while the provider spend is still counted.
+		const output = JSON.parse(JSON.stringify(VALID_OUTPUT));
+		output.apply = [{ op: "note", id: "t1", text: "Benchmark next" }];
+		output.propose = [{ op: "done", id: "t1", evidence: "Benchmark next" }];
+		output.flag = { kind: "drift", note };
+		const result = await doReview({
+			lines: METRIC_TARGET_LINES,
+			behavior: () => assistantMessage(JSON.stringify(output)),
+		});
+		assert.ok(result.error, "expected an error for an unverified metric claim");
+		assert.equal(result.output, undefined);
+		assert.equal(result.summary, "");
+		assert.deepEqual(result.spend, { reviews: 1, inputTokens: 120, outputTokens: 40 });
+		assert.equal(result.model, "test/small-1");
+		assert.equal(calls.length, 1);
 	});
 }
 

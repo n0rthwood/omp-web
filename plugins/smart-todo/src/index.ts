@@ -337,7 +337,7 @@ export default function smartTodo(pi: ExtensionAPI) {
 
   pi.registerTool({
     name: TOOL, label: "Smart TODO", loadMode: "essential", approval: "read", defaultInactive: true,
-    description: "Track parallel outcomes, not steps (use native todo for steps). init {goal,items:[{ref,title,kind,rationale,parentId}]} seeds a batch; omit goal with a native goal. A parentId can be an earlier ref. add takes one {parentId,title,kind,rationale}, not items. Subgoals require rationale. Closing the last child closes its parent except t0. Use done {id,evidence}, drop {id,rationale}, reopen {id}, note {id,text}, confirm {id,accept} for proposals. Complete the native goal separately after all branches close.",
+    description: "Track parallel outcomes; use native todo for steps. init {goal,items:[{ref,title,kind,rationale,parentId}]} seeds a batch; omit goal with native Goal. Use aliases like cam, not reserved t1, for ref. parentId may be an earlier ref. add takes one {parentId,title,kind,rationale}; subgoals require rationale. One node id per call (e.g. t1.2, never a title or list): done {id,evidence}, block/drop {id,rationale}, start/reopen/focus {id}, note {id,text}. Closing the last child closes its parent except t0. For proposals only: confirm {id:'p1',accept:true|false}; reject with false, never drop a proposal. Complete native Goal separately after all branches close.",
     parameters, strict: false,
     async execute(_callId, input, _signal, _onUpdate, ctx) {
       if (ctx.agent.kind !== "main") return { isError: true, content: [{ type: "text", text: "Main session only" }] };

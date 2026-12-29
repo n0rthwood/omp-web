@@ -22,7 +22,9 @@ const VALID_OUTPUT = {
 	flag: { kind: "none", note: "" },
 };
 
-test("real completeSimple sends only a scrubbed bounded digest to a loopback provider", async () => {
+// Loopback stand-in for the OpenAI-completions provider: records every
+// request verbatim and answers with a fixed streamed VALID_OUTPUT.
+function startDigestServer() {
 	const requests = [];
 	const server = Bun.serve({
 		port: 0,
@@ -56,6 +58,11 @@ test("real completeSimple sends only a scrubbed bounded digest to a loopback pro
 			return new Response(sse, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
 		},
 	});
+	return { server, requests };
+}
+
+test("real completeSimple sends only a scrubbed bounded digest to a loopback provider", async () => {
+	const { server, requests } = startDigestServer();
 
 	try {
 		const baseUrl = `http://127.0.0.1:${server.port}/v1`;
@@ -156,6 +163,105 @@ test("real completeSimple sends only a scrubbed bounded digest to a loopback pro
 		assert.doesNotMatch(prompt, /x{512}/);
 		const rawBody = JSON.stringify(body);
 		assert.doesNotMatch(rawBody, /OLD-SENTINEL|9f27c41a|TAIL-ONLY-HISTORY-MARKER/);
+	} finally {
+		server.stop(true);
+	}
+}, 30_000);
+
+const COOKIE_ONE = "COOKIE-ONE-7c1d";
+const COOKIE_TWO = "COOKIE-TWO-3e9a";
+
+test("loopback wire never carries multi-cookie values or a password-shaped percentage", async () => {
+	const { server, requests } = startDigestServer();
+
+	try {
+		const baseUrl = `http://127.0.0.1:${server.port}/v1`;
+		const reviewModel = {
+			...getBundledModel("openai", "gpt-4o-mini"),
+			id: "digest-small-1",
+			name: "Digest fixture small",
+			api: "openai-completions",
+			provider: "digest-fixture",
+			baseUrl,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			headers: {},
+			contextWindow: 128_000,
+			maxTokens: 2_048,
+		};
+		const sessionModel = { ...reviewModel, id: "digest-big-1", name: "Digest fixture big" };
+		const ctx = {
+			model: sessionModel,
+			models: {
+				resolve: (spec) => (spec === "@smol" || spec === "digest-small-1" ? reviewModel : undefined),
+				current: () => sessionModel,
+			},
+			modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: FIXTURE_KEY, headers: {} }) },
+		};
+		const state = {
+			version: 1,
+			goal: { source: "plugin", text: "Migrate joysort2026 from x86 to arm64/Jetson" },
+			goalHistory: [],
+			nodes: [
+				{ id: "t0", parentId: null, title: "Migrate joysort2026", kind: "goal", status: "in_progress", origin: "user", createdSeq: 1, updatedSeq: 1 },
+				{ id: "t1", parentId: "t0", title: "Compatibility migration", kind: "subgoal", status: "in_progress", origin: "agent", rationale: "Packages must build first", createdSeq: 2, updatedSeq: 2 },
+			],
+			focus: "t1",
+			proposals: [],
+			rollingSummary: "",
+			seq: 3,
+			lastReviewSeq: 0,
+			revision: 1,
+			pendingContext: false,
+			spend: { reviews: 0, inputTokens: 0, outputTokens: 0 },
+		};
+		const settings = { reviewModel: "@smol", reviewTokenBudget: 24_000, allowSameModel: false };
+
+		// Raw history: a multi-cookie header (second pair after the
+		// semicolon), and bash/eval results whose first line is a
+		// password-shaped percentage above a genuine measurement.
+		const history = [
+			{ role: "user", content: `Cookie: session=${COOKIE_ONE}; prefs=${COOKIE_TWO}; theme=dark` },
+			{
+				role: "toolResult",
+				toolName: "bash",
+				isError: false,
+				content: [{ type: "text", text: "password=12345678%\nBenchmark: 3.1 tok/s" }],
+			},
+			{
+				role: "toolResult",
+				toolName: "eval",
+				isError: false,
+				content: [{ type: "text", text: "password=12345678%\nBenchmark: 4.2 tok/s" }],
+			},
+		];
+		const lines = history.map(summarize).filter(Boolean);
+		assert.deepEqual(lines, [
+			"user: Cookie=[REDACTED]",
+			"tool bash: ok metric=3.1 tok/s",
+			"tool eval: ok metric=4.2 tok/s",
+		]);
+
+		const result = await review(ctx, state, lines, settings, new AbortController().signal);
+
+		assert.equal(result.error, undefined);
+		assert.deepEqual(result.spend, { reviews: 1, inputTokens: 120, outputTokens: 40 });
+
+		// Assertions on the actual bytes that crossed to the loopback
+		// provider, not just on summarize() output.
+		assert.equal(requests.length, 1);
+		const { body } = requests[0];
+		const prompt = body.messages[0].content;
+		assert.match(prompt, /tool bash: ok metric=3\.1 tok\/s/);
+		assert.match(prompt, /tool eval: ok metric=4\.2 tok\/s/);
+		assert.doesNotMatch(prompt, new RegExp(COOKIE_ONE));
+		assert.doesNotMatch(prompt, new RegExp(COOKIE_TWO));
+		assert.doesNotMatch(prompt, /12345678/);
+		const rawBody = JSON.stringify(body);
+		assert.doesNotMatch(rawBody, new RegExp(COOKIE_ONE));
+		assert.doesNotMatch(rawBody, new RegExp(COOKIE_TWO));
+		assert.doesNotMatch(rawBody, /12345678/);
 	} finally {
 		server.stop(true);
 	}
