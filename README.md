@@ -135,14 +135,36 @@ budgets or disable):
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | on for every session of this host |
-| `judgeModel` | `"@judge,@slow,@default"` | first model or role that resolves and has credentials |
+| `judgeModel` | `"@judge,@slow,@default"` | **deep judge** — triage, acceptance and the stop second opinion; first model or role that resolves and has credentials |
+| `judgeModelFast` | `"@smol,@default"` | **fast judge** — the synchronous stop check (25 s) and the ledger; falls back to `judgeModel` when nothing in the list resolves |
 | `judgeTokenBudget` | `2000000` | judge input + output tokens per session; `0` = no judge, deterministic tracking only |
 | `judgeMaxOutputTokens` | `4096` | per judge answer |
-| `judgeThinking` | `"auto"` | `"off"` disables model reasoning for judge calls |
+| `judgeThinking` | `"auto"` | reasoning level of the deep judge: `"off"`, `"low"`, `"medium"`, `"high"`, or `"auto"` (the model's configured default) |
+| `judgeThinkingFast` | `"low"` | reasoning level of the fast judge, same values |
+| `stopSecondOpinion` | `true` | when the fast stop check does not say "continue", ask the deep judge the same question in the background |
 | `judgeTimeoutMs` | `120000` | one background judge question (the stop check waits 25 s at most) |
 | `maxStopContinues` | `6` | how often one prompt may be continued automatically |
 | `maxNodes` / `maxDepth` | `96` / `5` | size of the task tree |
 | `reminders` | `true` | deliver judge verdict cards to the running agent |
+
+**Two judge tiers.** The stop check runs inside the session's stop hook and has
+25 seconds, so it needs a fast model; the strongest models need longer than
+that. The fast judge therefore decides the hook, and whenever it lets the agent
+stop, hands the question to the owner, or gives no usable answer, the deep judge
+gets the same material in the background (`stopSecondOpinion`). If the deep
+judge says "continue" while the session is still idle and you have not written
+anything new, the session resumes once with its reasoning; if it says the
+decision is yours, the questions are filed and shown; if it agrees, nothing
+happens. The second opinion is skipped when both lists resolve to the same
+model, and it counts against `maxStopContinues` and `judgeTokenBudget` like any
+other judge call. A thinking level a model does not support is mapped by omp to
+the nearest one it does (some models cannot switch reasoning off at all).
+
+The stop judge reads the ledger as *claims* (`[agent-claimed met]`,
+`[not yet claimed]`, `[waived by owner]`) and decides itself which requirements
+the delivered work satisfies. It never marks a requirement met: what it
+considers satisfied is listed for the agent ("Judge considers satisfied: R…"),
+which claims them with `req_met`.
 
 Judge usage is provider-reported and shown in the Smart TODO status line; it is
 not a provider-side billing cap. Set `SMART_TODO_TRACE_DIR=<dir>` in the

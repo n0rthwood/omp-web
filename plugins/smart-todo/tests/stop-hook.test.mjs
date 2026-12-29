@@ -53,8 +53,11 @@ test("continue: gaps become proposed nodes and the context is rendered from stat
   assert.match(context, /Delegate detail work with `task` and name the node in the assignment/);
   // The judge saw the full material for this one question.
   const call = f.calls.find(c => c.kind === "stop");
-  for (const label of ["Requirements ledger", "Task map", "Open owner decisions", "Owner messages", "Agent's last message"]) assert.ok(call.user.includes(label), label);
-  assert.match(call.user, /R1 \[open\] Must run on the Jetson — quote: "run on the Jetson"/);
+  for (const label of ["Requirements ledger", "What the agent has claimed as evidence", "Task map", "Open owner decisions", "Owner messages", "Agent's last message"]) assert.ok(call.user.includes(label), label);
+  // The ledger reaches the stop judge as claims, not as facts.
+  assert.match(call.user, /R1 \[not yet claimed\] Must run on the Jetson — quote: "run on the Jetson"/);
+  assert.match(call.user, /\(the agent has not claimed any requirement as met\)/);
+  assert.doesNotMatch(call.user, /\[open\]/);
   assert.match(call.user, /The Jetson is 4\.7x slower, so it is not usable\. We keep x86\./);
 });
 

@@ -1,8 +1,11 @@
 // Offline replay harness for the judge core (`../src/judge.ts`).
 //
 //   bun plugins/smart-todo/lab/replay.ts --fixtures <dir> --out <dir> \
-//     --models <provider/id[:off|:auto],...> --repeats N \
-//     [--only <fixture ids>] [--max-output 4096] [--timeout-ms 120000]
+//     --models <provider/id[:off|:low|:medium|:high|:auto],...> --repeats N \
+//     [--only <fixture ids>] [--max-output 4096] [--timeout-ms 120000] [--resume]
+//
+// `--resume` skips every (model variant, fixture, repeat) already recorded in
+// `<out>/runs.jsonl`, so an interrupted replay continues where it stopped.
 //
 // For each fixture x model x repeat it builds the `stop` materials the live
 // extension would build, calls `callJudge` against the configured provider and
@@ -15,11 +18,12 @@
 // Credentials are passed straight from the registry to the provider call and
 // are never logged, traced or written.
 
-import { appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { completeSimple, type Api, type Model } from "@oh-my-pi/pi-ai";
 
-import { buildJudgeRequest, callJudge, fileTracer, type JudgeDeps, type JudgeMaterials } from "../src/judge";
+import { buildJudgeRequest, callJudge, fileTracer, JUDGE_THINKING, type JudgeDeps, type JudgeMaterials, type JudgeThinking } from "../src/judge";
+import { CLAIMS_LABEL, NO_CLAIMS, claimRow } from "../src/render";
 
 /** The live stop hook's total budget. */
 export const STOP_HOOK_BUDGET_MS = 25_000;
@@ -47,16 +51,17 @@ export interface Fixture {
 
 /**
  * The `stop` materials as the live extension assembles them: goal, the full
- * requirements ledger (every requirement open: a replay has no map), the
- * documents, the task map and the agent's last message. The answer key is
- * never part of the materials.
+ * requirements ledger (a replay has no map and no claims, so every requirement
+ * is `[not yet claimed]`), the agent's claims, the documents, the task map and
+ * the agent's last message. The answer key is never part of the materials.
  */
 export function fixtureToMaterials(fixture: Fixture): JudgeMaterials {
 	const requirements = Array.isArray(fixture.requirements) ? fixture.requirements : [];
-	const ledger = requirements
-		.map((r) => `${r.id} [open] ${r.text}${r.quote ? ` — quote: "${r.quote}"` : ""}`)
-		.join("\n");
-	const docs: JudgeMaterials["docs"] = [{ label: "Requirements ledger", text: ledger || "(no requirements recorded)" }];
+	const ledger = requirements.map((r) => claimRow({ id: r.id, text: r.text, quote: r.quote, status: "open" })).join("\n");
+	const docs: JudgeMaterials["docs"] = [
+		{ label: "Requirements ledger", text: ledger || "(no requirements recorded)" },
+		{ label: CLAIMS_LABEL, text: NO_CLAIMS },
+	];
 	for (const doc of Array.isArray(fixture.documents) ? fixture.documents : []) {
 		const label = String(doc.label ?? "");
 		const agentSide = label.trimStart().startsWith(AGENT_SIDE_PREFIX);
@@ -89,17 +94,19 @@ export function parseArgs(argv: readonly string[]): Record<string, string> {
 
 export interface ModelVariant {
 	spec: string;
-	thinking: "auto" | "off";
+	thinking: JudgeThinking;
 	/** `spec` plus the thinking suffix: the unit a summary row describes. */
 	label: string;
 }
 
-/** `provider/id[:off|:auto]`; any other `:suffix` (e.g. `:free`) belongs to the id. */
+/** `provider/id[:off|:low|:medium|:high|:auto]`; any other `:suffix` (e.g. `:free`) belongs to the id. */
 export function parseModelSpec(raw: string): ModelVariant {
 	const text = raw.trim();
-	const match = /^(.*):(off|auto)$/.exec(text);
-	const spec = match ? match[1] : text;
-	const thinking = match ? (match[2] as "auto" | "off") : "auto";
+	const cut = text.lastIndexOf(":");
+	const suffix = cut > 0 ? text.slice(cut + 1) : "";
+	const match = (JUDGE_THINKING as readonly string[]).includes(suffix);
+	const spec = match ? text.slice(0, cut) : text;
+	const thinking = match ? (suffix as JudgeThinking) : "auto";
 	return { spec, thinking, label: `${spec}:${thinking}` };
 }
 
@@ -214,14 +221,18 @@ export interface RunRecord {
 	negative: boolean;
 	model: string;
 	resolvedModel: string | null;
-	thinking: "auto" | "off";
+	thinking: JudgeThinking;
 	repeat: number;
 	error: string | null;
 	/** `error` with a timer abort told apart from other aborts. */
 	errorKind: string | null;
 	verdict: string | null;
-	gaps: { title: string; purpose: string; acceptance?: string; kind?: string }[];
+	gaps: { title: string; purpose: string; acceptance?: string; kind?: string; from?: string }[];
 	decisions: unknown[];
+	/** The judge's own reading of the ledger and its checklist findings. */
+	satisfied?: string[];
+	unmet?: { id: string; why: string }[];
+	checklist?: Record<string, string>;
 	reasoning: string | null;
 	next: string | null;
 	dropped: string[];
@@ -284,8 +295,12 @@ async function runOne(
 				purpose: String(gap.purpose ?? ""),
 				acceptance: typeof gap.acceptance === "string" ? gap.acceptance : undefined,
 				kind: typeof gap.kind === "string" ? gap.kind : undefined,
+				from: typeof gap.from === "string" ? gap.from : undefined,
 			})),
 			decisions: Array.isArray(output.decisions) ? output.decisions : [],
+			...(Array.isArray(output.satisfied) ? { satisfied: output.satisfied as string[] } : {}),
+			...(Array.isArray(output.unmet) ? { unmet: output.unmet as { id: string; why: string }[] } : {}),
+			...(output.checklist && typeof output.checklist === "object" ? { checklist: output.checklist as Record<string, string> } : {}),
 			reasoning: typeof output.reasoning === "string" ? output.reasoning : null,
 			next: typeof output.next === "string" ? output.next : null,
 			dropped: result.dropped,
@@ -331,7 +346,7 @@ async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
 	if (!args.fixtures || !args.out || !args.models) {
 		console.error(
-			"usage: replay.ts --fixtures <dir> --out <dir> --models <provider/id[:off|:auto],...> --repeats N [--only ids] [--max-output 4096] [--timeout-ms 120000] [--concurrency 3]",
+			"usage: replay.ts --fixtures <dir> --out <dir> --models <provider/id[:off|:low|:medium|:high|:auto],...> --repeats N [--only ids] [--max-output 4096] [--timeout-ms 120000] [--concurrency 3]",
 		);
 		process.exit(2);
 	}
@@ -344,6 +359,20 @@ async function main(): Promise<void> {
 	mkdirSync(args.out, { recursive: true });
 	const traceDir = join(args.out, "trace");
 	const runsPath = join(args.out, "runs.jsonl");
+
+	// Resume: what an interrupted replay already recorded is not asked again.
+	const recorded = new Set<string>();
+	if (args.resume === "true" && existsSync(runsPath)) {
+		for (const line of readFileSync(runsPath, "utf8").split("\n").filter(Boolean)) {
+			try {
+				const run = JSON.parse(line) as RunRecord;
+				recorded.add(`${run.model}:${run.thinking}|${run.fixture}|${run.repeat}`);
+			} catch {
+				// A line cut off by the interruption is simply run again.
+			}
+		}
+		console.log(`resume: ${recorded.size} recorded run(s) will be skipped`);
+	}
 
 	const runtime = await createLabRuntime();
 	const usable: ModelVariant[] = [];
@@ -378,6 +407,7 @@ async function main(): Promise<void> {
 			stats.set(variant.label, stat);
 			for (let repeat = 1; repeat <= repeats; repeat++) {
 				for (const fixture of fixtures) {
+					if (recorded.has(`${variant.label}|${fixture.id}|${repeat}`)) continue;
 					const record = await runOne(runtime, variant, fixture, repeat, { maxOutput, timeoutMs, traceDir });
 					appendFileSync(runsPath, `${JSON.stringify(record)}\n`);
 					stat.runs += 1;

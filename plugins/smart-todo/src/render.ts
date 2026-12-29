@@ -30,6 +30,30 @@ export function ledgerText(state: SmartTodoState, only?: readonly string[]): str
 	return rows.join("\n") || "(no requirements recorded)";
 }
 
+// The stop judge reads the ledger as claims, not as facts: it has to decide
+// itself which requirements the delivered work satisfies. `[open]` read as
+// "nothing is done" and biased every model towards `continue` (lab run 1).
+export const CLAIM_MARKS = { open: "not yet claimed", met: "agent-claimed met", waived: "waived by owner" } as const;
+export const CLAIMS_LABEL = "What the agent has claimed as evidence";
+export const NO_CLAIMS = "(the agent has not claimed any requirement as met)";
+
+/** One ledger row as the stop judge sees it. Shared with the lab's `fixtureToMaterials`. */
+export function claimRow(r: { id: string; text: string; quote?: string; status: keyof typeof CLAIM_MARKS; ownerCheck?: boolean }): string {
+	return `${r.id} [${CLAIM_MARKS[r.status]}${r.ownerCheck ? ", owner check" : ""}] ${r.text}${r.quote ? ` — quote: "${r.quote}"` : ""}`;
+}
+
+export function stopLedgerText(state: SmartTodoState): string {
+	return state.requirements.map(claimRow).join("\n") || "(no requirements recorded)";
+}
+
+/** The evidence string of every requirement the agent has claimed as met. */
+export function claimsText(state: SmartTodoState): string {
+	const rows = state.requirements
+		.filter((r) => r.status === "met")
+		.map((r) => `${r.id}: ${r.evidence?.trim() || "(claimed without evidence)"}${r.nodes?.length ? ` (nodes ${r.nodes.join(", ")})` : ""}`);
+	return rows.join("\n") || NO_CLAIMS;
+}
+
 export function decisionsText(state: SmartTodoState): string {
 	const rows = state.decisions.filter((d) => d.status === "open").map((d) =>
 		`${d.id}${d.nodeId ? ` (node ${d.nodeId})` : ""}: ${d.question}\n  why: ${d.why}${d.options.length ? `\n  options: ${d.options.join(" | ")}` : ""}${d.recommendation ? `\n  recommendation: ${d.recommendation}` : ""}`);
@@ -125,12 +149,13 @@ export function acceptanceMaterials(state: SmartTodoState, nodeId: string, fullR
 	};
 }
 
-/** Layout shared with the lab's `fixtureToMaterials` (ledger, map, owner documents, last message). */
+/** Layout shared with the lab's `fixtureToMaterials` (ledger, claims, map, owner documents, last message). */
 export function stopMaterials(state: SmartTodoState, ownerMessages: readonly string[], lastMessage: string): JudgeMaterials {
 	return {
 		goal: state.goal.text,
 		docs: [
-			{ label: "Requirements ledger", text: ledgerText(state) },
+			{ label: "Requirements ledger", text: stopLedgerText(state) },
+			{ label: CLAIMS_LABEL, text: claimsText(state) },
 			{ label: "Task map", text: renderFull(state) },
 			{ label: "Open owner decisions", text: decisionsText(state) },
 			{ label: "Owner messages", text: ownerMessagesText(ownerMessages), quotable: true },
@@ -187,19 +212,55 @@ export function positionLine(state: SmartTodoState): string {
 	return `[Smart TODO rev ${state.revision}] Map unchanged since your last recap (smart_todo view shows it). Focus: ${focus ? `${focus.id} ${q(focus.title, 80)}` : "none"} · ${open} requirement${open === 1 ? "" : "s"} open · ${work.undecided.length} undecided · ${work.nodes.length} open node${work.nodes.length === 1 ? "" : "s"}.`;
 }
 
+/** What the stop judge itself found about the ledger (never applied to it: the agent claims with req_met). */
+export interface JudgeLedgerView {
+	satisfied?: readonly string[];
+	unmet?: readonly { id: string; why: string }[];
+}
+
 export type ContinueReason =
-	| { kind: "judge"; reasoning: string; next?: string; verdictId?: string }
-	| { kind: "done_open" ; reasoning: string; verdictId?: string }
+	| ({ kind: "judge"; reasoning: string; next?: string; verdictId?: string } & JudgeLedgerView)
+	| ({ kind: "done_open" ; reasoning: string; verdictId?: string } & JudgeLedgerView)
 	| { kind: "fallback"; error: string };
+
+/** The judge's `satisfied` / `unmet` fields of a stop verdict, as plain data. */
+export function ledgerView(output: Record<string, unknown> | undefined): JudgeLedgerView {
+	const satisfied = Array.isArray(output?.satisfied) ? output.satisfied.filter((id): id is string => typeof id === "string") : [];
+	const unmet = Array.isArray(output?.unmet)
+		? output.unmet.filter((u): u is { id: string; why: string } => typeof u === "object" && u !== null && typeof (u as { id?: unknown }).id === "string" && typeof (u as { why?: unknown }).why === "string")
+		: [];
+	return { ...(satisfied.length ? { satisfied } : {}), ...(unmet.length ? { unmet } : {}) };
+}
+
+/**
+ * "judge considers satisfied: R…" for requirements the agent has not claimed
+ * yet, so the main model can close them in one req_met pass; plus the judge's
+ * reasons for the ones it found unmet.
+ */
+export function ledgerViewLines(state: SmartTodoState, view: JudgeLedgerView): string[] {
+	const open = new Set(state.requirements.filter((r) => r.status === "open").map((r) => r.id));
+	const lines: string[] = [];
+	const satisfied = (view.satisfied ?? []).filter((id) => open.has(id));
+	if (satisfied.length > 0) {
+		lines.push(`Judge considers satisfied: ${satisfied.slice(0, 40).join(", ")}${satisfied.length > 40 ? ` (+${satisfied.length - 40} more)` : ""} — not yet claimed. If you agree, claim each with req_met {id,evidence} (one call can carry several ops); the judge never marks a requirement met for you.`);
+	}
+	const unmet = (view.unmet ?? []).filter((u) => open.has(u.id));
+	if (unmet.length > 0) {
+		lines.push("Judge considers unmet:", ...unmet.slice(0, 8).map((u) => `- ${u.id}: ${q(u.why, 200)}`), ...(unmet.length > 8 ? [`- (+${unmet.length - 8} more: ${unmet.slice(8).map((u) => u.id).join(", ")})`] : []));
+	}
+	return lines;
+}
 
 /** The context a continued (or resumed) turn starts with. */
 export function continueContext(state: SmartTodoState, why: ContinueReason): string {
 	const lines = ["[Smart TODO] Do not stop yet: the goal is not achieved.", `Goal: ${q(state.goal.text, 600)}`, ...position(state), ...unmet(state)];
 	if (why.kind === "judge") {
 		lines.push(`Judge${why.verdictId ? ` ${why.verdictId}` : ""} (reasoning, quoted as data): ${q(why.reasoning, 1500)}`);
+		lines.push(...ledgerViewLines(state, why));
 		lines.push(`Next action: ${why.next ? q(why.next, 600) : "start the first open node, or accept/reject the undecided ones with decide."}`);
 	} else if (why.kind === "done_open") {
 		lines.push(`Judge${why.verdictId ? ` ${why.verdictId}` : ""} considers the goal done: ${q(why.reasoning, 1500)}`);
+		lines.push(...ledgerViewLines(state, why));
 		lines.push("Next action: the map still has open work. Close each open node with done {id,evidence} or drop {id,rationale}, and accept or reject each undecided node with decide (a rejection needs a reason). Then stop.");
 	} else {
 		lines.push(`The judge was not available (${why.error}); this is the deterministic check.`);
@@ -240,10 +301,11 @@ export function verdictCard(state: SmartTodoState, verdictId: string, applied: r
 }
 
 /** The card the human sees when the stop judge says the owner must decide. */
-export function ownerCard(state: SmartTodoState, reasoning?: string): string {
+export function ownerCard(state: SmartTodoState, reasoning?: string, view: JudgeLedgerView = {}): string {
 	const open = state.decisions.filter((d) => d.status === "open");
 	const lines = ["[Smart TODO] Waiting for the owner. Answer with /smart-todo answer <id> <text>, or reply in chat."];
 	if (reasoning) lines.push(`Why: ${q(reasoning, 800)}`);
+	lines.push(...ledgerViewLines(state, view));
 	for (const d of open) {
 		lines.push(`${d.id}: ${q(d.question, 300)}`);
 		lines.push(`  why: ${q(d.why, 400)}`);

@@ -1,10 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
 import { BRIEF_MARK, buildBrief, dispatchTitle, findMarker, htmlToText, isIncomplete, parseEnvelopes, parseReport, rewriteTaskInput, taskItems } from "./dispatch";
-import { callJudge, fileTracer, redact, type JudgeDeps, type JudgeKind, type JudgeMaterials, type JudgeResult } from "./judge";
-import { judgeQueue, type JudgeJob, type JudgeOutcome, type JudgeQueue } from "./judge-queue";
+import { callJudge, fileTracer, redact, resolveJudgeModel, type JudgeDeps, type JudgeKind, type JudgeMaterials, type JudgeResult } from "./judge";
+import { judgeQueue, type JudgeTier, type JudgeJob, type JudgeOutcome, type JudgeQueue } from "./judge-queue";
 import {
-	acceptanceMaterials, actionable, continueContext, ledgerMaterials, ownerCard, ownerPending, positionLine, stopMaterials, triageMaterials, verdictCard,
+	acceptanceMaterials, actionable, continueContext, ledgerMaterials, ledgerView, ownerCard, ownerPending, positionLine, stopMaterials, triageMaterials, verdictCard,
 	MAX_OWNER_MESSAGES_BYTES, type ContinueReason,
 } from "./render";
 import { loadSettings, settingsFor, type Settings } from "./settings";
@@ -33,6 +33,14 @@ const DISPATCH = "smart-todo-dispatch";
 const KEY = "smart-todo";
 const TOOL = "smart_todo";
 const STOP_BUDGET_MS = 25_000;
+/** One stop: which stop and human turn it belongs to, and whether it was already continued or resumed. */
+interface StopMark {
+	stop: number;
+	human: number;
+	continued: boolean;
+	/** The fast judge already showed the owner card for this stop. */
+	ownerShown?: boolean;
+}
 const LEDGER_WAIT_MS = 20_000;
 const INPUT_MATCH_MS = 120_000;
 const MAX_FULL_REPORTS = 16;
@@ -410,23 +418,41 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		// Judge
 		// -----------------------------------------------------------------
 
-		async function ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal): Promise<JudgeResult> {
+		function judgeDeps(ctx: ExtensionContext): JudgeDeps {
+			const traceDir = process.env.SMART_TODO_TRACE_DIR;
+			return {
+				// The model object goes to the provider exactly as the SDK resolved it.
+				resolveModel: deps.resolveModel ?? ((spec) => ctx.models.resolve(spec) ?? (spec === "@default" ? ctx.model ?? ctx.models.current() : undefined)),
+				getAuth: deps.getAuth ?? ((model) => ctx.modelRegistry.getApiKeyAndHeaders(model as Parameters<typeof ctx.modelRegistry.getApiKeyAndHeaders>[0])),
+				...(deps.complete ? { complete: deps.complete } : {}),
+				...(traceDir ? { trace: fileTracer(traceDir, sessionId ?? ctx.sessionManager.getSessionId()) } : {}),
+			};
+		}
+
+		// Two tiers (#209 lab run 2). The fast list answers inside the stop hook's
+		// 25 s and maintains the ledger; the deep list judges reports and gives
+		// the stop second opinion. The fast list falls back to the deep one, so a
+		// host that configured only `judgeModel` keeps a working stop check.
+		const tierModels = (tier: JudgeTier) => (tier === "fast" ? [...settings.judgeModelFast, ...settings.judgeModel] : settings.judgeModel);
+
+		/** `provider/id` the tier would call right now; undefined when nothing resolves. */
+		async function tierLabel(ctx: ExtensionContext, tier: JudgeTier): Promise<string | undefined> {
+			try {
+				return (await resolveJudgeModel(judgeDeps(ctx), tierModels(tier)))?.label;
+			} catch {
+				return undefined;
+			}
+		}
+
+		async function ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal, tier: JudgeTier = "deep"): Promise<JudgeResult> {
 			const ctx = cx;
 			const failed = (error: string): JudgeResult => ({ dropped: [], error, spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 });
 			if (!ctx) return failed("judge failed");
 			try {
-				const traceDir = process.env.SMART_TODO_TRACE_DIR;
-				const judge: JudgeDeps = {
-					// The model object goes to the provider exactly as the SDK resolved it.
-					resolveModel: deps.resolveModel ?? ((spec) => ctx.models.resolve(spec) ?? (spec === "@default" ? ctx.model ?? ctx.models.current() : undefined)),
-					getAuth: deps.getAuth ?? ((model) => ctx.modelRegistry.getApiKeyAndHeaders(model as Parameters<typeof ctx.modelRegistry.getApiKeyAndHeaders>[0])),
-					...(deps.complete ? { complete: deps.complete } : {}),
-					...(traceDir ? { trace: fileTracer(traceDir, sessionId ?? ctx.sessionManager.getSessionId()) } : {}),
-				};
-				return await callJudge(judge, kind, materials, {
-					models: settings.judgeModel,
+				return await callJudge(judgeDeps(ctx), kind, materials, {
+					models: tierModels(tier),
 					maxOutputTokens: settings.judgeMaxOutputTokens,
-					thinking: settings.judgeThinking,
+					thinking: tier === "fast" ? settings.judgeThinkingFast : settings.judgeThinking,
 					signal,
 					remainingBudget: settings.judgeTokenBudget - spend.inputTokens - spend.outputTokens,
 				});
@@ -1302,36 +1328,49 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (!landed || !result.output || !state) return deterministic(ctx, result.error ?? "judge failed", last);
 			const reasoning = typeof result.output.reasoning === "string" ? result.output.reasoning : "";
 			const verdict = result.output.verdict;
+			// What the judge itself read off the ledger: shown, never applied (the agent claims with req_met).
+			const view = ledgerView(result.output);
 			if (verdict === "continue") {
-				return proceed({ kind: "judge", reasoning, verdictId: landed.verdictId, ...(typeof result.output.next === "string" ? { next: result.output.next } : {}) });
+				return proceed({ kind: "judge", reasoning, verdictId: landed.verdictId, ...view, ...(typeof result.output.next === "string" ? { next: result.output.next } : {}) });
 			}
 			if (verdict === "owner") {
-				pi.sendMessage({ customType: "smart-todo:owner", display: true, ...cardDetails(), content: ownerCard(state, reasoning), excludeFromContext: true });
+				pi.sendMessage({ customType: "smart-todo:owner", display: true, ...cardDetails(), content: ownerCard(state, reasoning, view), excludeFromContext: true });
 				return undefined;
 			}
 			const work = actionable(state);
-			if (work.nodes.length + work.undecided.length > 0) return proceed({ kind: "done_open", reasoning, verdictId: landed.verdictId });
+			if (work.nodes.length + work.undecided.length > 0) return proceed({ kind: "done_open", reasoning, verdictId: landed.verdictId, ...view });
 			return undefined;
 		}
 
-		/** A verdict that arrives after the hook's budget: apply it, and resume once if it is still safe. */
-		function lateStop(ctx: ExtensionContext, outcome: JudgeOutcome, at: { stop: number; human: number; continued: boolean }) {
+		/**
+		 * A stop verdict that arrives after the hook returned: the fast call that
+		 * outlived the budget, or the deep second opinion. Apply it, and resume
+		 * ONCE per stop if it says continue and that is still safe.
+		 */
+		function lateStop(ctx: ExtensionContext, outcome: JudgeOutcome, at: StopMark, second = false) {
 			if (outcome.status !== "ok" || closed || inert) return;
 			const result = outcome.result;
 			const landed = land(ctx, "stop", result, {});
 			if (!landed || !result.output || !state) return;
 			const reasoning = typeof result.output.reasoning === "string" ? result.output.reasoning : "";
+			const view = ledgerView(result.output);
 			const safe = result.output.verdict === "continue" && !at.continued && at.stop === stopSerial && at.human === humanSerial &&
 				enabled() && running() && !active && ctx.isIdle() && stopContinues < settings.maxStopContinues && !planning(ctx);
 			if (safe) {
+				// One late resume per stop: the other late verdict of this stop finds the mark set.
+				at.continued = true;
 				stopContinues++;
-				const content = continueContext(state, { kind: "judge", reasoning, verdictId: landed.verdictId, ...(typeof result.output.next === "string" ? { next: result.output.next } : {}) });
+				const content = continueContext(state, { kind: "judge", reasoning, verdictId: landed.verdictId, ...view, ...(typeof result.output.next === "string" ? { next: result.output.next } : {}) });
 				ownStart = content;
 				pi.sendMessage({ customType: "smart-todo:resume", content, display: true, ...cardDetails() }, { triggerTurn: true });
 				return;
 			}
+			// The second opinion agrees that stopping was right: recorded, nothing to do.
+			if (second && result.output.verdict === "done") return;
+			// Both judges hand it to the owner and the second filed nothing new: the card is already up.
+			if (second && result.output.verdict === "owner" && at.ownerShown && !landed.applied.some((line) => line.includes("filed owner decision"))) return;
 			if (result.output.verdict === "owner") {
-				const card = ownerCard(state, reasoning);
+				const card = ownerCard(state, reasoning, view);
 				if (active && !ctx.isIdle() && enabled()) {
 					// The fallback already continued this run, and the judge now says
 					// these items are the owner's. Tell the running model to stop:
@@ -1343,6 +1382,33 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				return;
 			}
 			announce(ctx, verdictCard(state, landed.verdictId, landed.applied, landed.dropped));
+		}
+
+		/**
+		 * The stop second opinion (#209 lab run 2). The fast judge answers inside
+		 * the hook's budget but lets an agent stop too easily; whenever it did not
+		 * say `continue` (or gave no verdict at all), the deep judge gets the same
+		 * materials in the background. Skipped when both tiers resolve to the
+		 * same model. Its verdict goes through `lateStop`.
+		 */
+		function secondOpinion(ctx: ExtensionContext, materials: JudgeMaterials | undefined, at: StopMark, born: number, fastModel?: string) {
+			if (!materials || !settings.stopSecondOpinion || !judgeOn() || !enabled()) return;
+			const queue = judging.queue;
+			void (async () => {
+				const [fast, deep] = await Promise.all([fastModel ?? tierLabel(ctx, "fast"), tierLabel(ctx, "deep")]);
+				if (!deep || deep === fast) return;
+				if (born !== epoch || at.stop !== stopSerial || closed || queue !== judging.queue) return;
+				const outcome = await queue.enqueue({
+					kind: "stop",
+					tier: "deep",
+					timeoutMs: settings.judgeTimeoutMs,
+					materials: () => (state && running() ? materials : undefined),
+					fresh: () => born === epoch && running() && enabled(),
+				});
+				lateStop(cx ?? ctx, outcome, at, true);
+			})().catch(() => {
+				// A second opinion that cannot be asked or applied is dropped.
+			});
 		}
 
 		pi.on("session_stop", quiet(async (event, ctx) => {
@@ -1357,14 +1423,15 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (state.decisions.some((d) => d.status === "open") && /[?？]/.test(last.slice(-800))) return undefined;
 			if (!judgeOn()) return deterministic(ctx, "judge off", last);
 			const born = epoch;
-			const at = { stop: ++stopSerial, human: humanSerial, continued: false };
+			const at: StopMark = { stop: ++stopSerial, human: humanSerial, continued: false };
 			const owners = human.slice();
+			let asked: JudgeMaterials | undefined;
 			// The call keeps its own, longer timeout: past the hook's budget it
 			// finishes in the background and may still resume the session once.
 			const pending = judging.queue.call({
 				kind: "stop",
 				timeoutMs: Math.max(settings.judgeTimeoutMs, STOP_BUDGET_MS),
-				materials: () => (state && running() ? stopMaterials(state, owners, last) : undefined),
+				materials: () => (asked = state && running() ? stopMaterials(state, owners, last) : undefined),
 				fresh: () => born === epoch && running() && enabled(),
 			});
 			const first = await race(ctx, pending, STOP_BUDGET_MS - (now() - begun), event.signal);
@@ -1385,9 +1452,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						// A late verdict that cannot be applied is dropped.
 					}
 				}, () => {});
+				secondOpinion(ctx, asked, at, born);
 				return fallback;
 			}
-			return decideStop(ctx, first, last);
+			const decision = decideStop(ctx, first, last);
+			// The fast judge let the agent stop, asked for the owner, or gave no
+			// verdict: the deep judge looks at the same materials.
+			if (first.status === "ok" && first.result.output?.verdict !== "continue") {
+				at.continued = decision !== undefined;
+				at.ownerShown = first.result.output?.verdict === "owner";
+				secondOpinion(ctx, asked, at, born, first.result.model);
+			}
+			return decision;
 		}));
 
 		pi.on("agent_end", quiet((event, ctx) => {

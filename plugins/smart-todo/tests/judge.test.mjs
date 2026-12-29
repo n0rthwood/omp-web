@@ -75,16 +75,26 @@ test("buildJudgeRequest states the role, the rules and the per-kind schema", () 
 	assert.match(acceptance, /same version, build, configuration/);
 	assert.match(acceptance, /"Task finished" versus purpose achieved/);
 	assert.match(acceptance, /intermediate result is not a final result/);
-	assert.match(acceptance, /"not feasible".*not acceptable until the alternatives a domain expert would try/);
+	assert.match(acceptance, /"not feasible".*what would a senior engineer try next/);
 	assert.match(acceptance, /doable without the owner/);
 	assert.match(acceptance, /value or cost trade-off/);
+	for (const key of ['"checklist"', '"from"', "C1 Object measured", "C2 Cost accounting", "C3 Two-sided comparison", "C4 Negative conclusion", "C5 Scope", "C6 Self-declared leftovers", "C7 Usable deliverable"]) assert.ok(acceptance.includes(key), key);
 	const stop = buildJudgeRequest("stop", { goal: GOAL, docs: [] }).system;
 	for (const key of ['"done" | "continue" | "owner"', '"gaps"', '"decisions"', '"next"']) assert.ok(stop.includes(key), key);
-	assert.match(stop, /"continue" whenever any requirement is unmet/);
+	for (const key of ['"satisfied"', '"unmet"', '"checklist"', '"from"', "C1 Object measured", "C4 Negative conclusion", "C7 Usable deliverable"]) assert.ok(stop.includes(key), key);
+	assert.match(stop, /judge the requirements YOURSELF/);
+	assert.match(stop, /bookkeeping/);
+	assert.match(stop, /"continue": only when there is at least one concrete gap/);
+	assert.match(stop, /fully answers the owner's CURRENT request/);
 	assert.match(stop, /intermediate result is not a final result/);
-	assert.match(stop, /"not feasible" is not acceptable until/);
-	assert.match(stop, /irreversible or production action/);
-	assert.match(stop, /ownerCheck whose material is ready/);
+	assert.match(stop, /"not feasible".*what would a senior engineer try next/);
+	assert.match(stop, /production or irreversible action/);
+	assert.match(stop, /omit "parentId" when no map node applies/);
+	// No concrete id in any schema example: a model echoes what it is shown.
+	for (const kind of ["ledger", "triage", "acceptance", "stop"]) {
+		const schema = buildJudgeRequest(kind, { goal: GOAL, docs: [] }).system.split("JSON schema:")[1];
+		assert.doesNotMatch(schema, /"(?:t\d[\d.]*|R\d+|d\d+)"/, kind);
+	}
 });
 
 test("buildJudgeRequest redacts the goal, every doc and its label", () => {
@@ -362,14 +372,18 @@ test("stop: gaps and decisions are validated per item", () => {
 		M("tree: t0 > t2\nR1 open\nJetson 比 x86 慢 4.7x"),
 	);
 	assert.equal(result.ok, true);
-	assert.deepEqual(result.output.gaps, [{ title: "g1", kind: "subgoal", parentId: "t2", purpose: "p", acceptance: "a", serves: ["R1"] }]);
+	// A malformed optional parentId is no placement hint; the gap itself is kept.
+	assert.deepEqual(result.output.gaps, [
+		{ title: "g1", kind: "subgoal", parentId: "t2", purpose: "p", acceptance: "a", serves: ["R1"] },
+		{ title: "g3", kind: "task", purpose: "p", acceptance: "a" },
+	]);
 	assert.deepEqual(result.output.decisions, [
 		{ question: "接受 4.7 倍的差距吗?", why: "w", options: ["接受", "不接受"], recommendation: "不接受" },
 	]);
 	assert.equal("next" in result.output, false);
 	assert.deepEqual(result.dropped, [
 		"gaps[1]: empty title",
-		"gaps[2]: invalid parentId",
+		"gaps[2]: invalid parentId ignored",
 		"decisions[1]: missing why",
 		"decisions[2]: options holds a non-string",
 	]);

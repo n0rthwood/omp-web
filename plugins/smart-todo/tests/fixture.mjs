@@ -45,7 +45,8 @@ export const tick = async (rounds = 6) => {
  * with (or a Promise of it, to hold a call open). Undefined answers "{}",
  * which the parser rejects: a judge error.
  */
-export function fixture({ builtin = false, settings = {}, judge = () => undefined, sessionId, kind = "main", pi: reuse } = {}) {
+/** `models`: spec → stub model, for tests that need two tiers (default: only "@judge" resolves, so both tiers share it). */
+export function fixture({ builtin = false, settings = {}, judge = () => undefined, sessionId, kind = "main", pi: reuse, models = { "@judge": { provider: "stub", id: "judge" } } } = {}) {
   const entries = [], events = {}, sent = [], widgets = [], statuses = [], notices = [], timers = new Map(), calls = [];
   const clock = { t: 1_000_000 };
   let tool, command, id = 0, active = ["todo"], idle = true, registrations = 0;
@@ -72,7 +73,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
     events: { on: () => () => {} },
   };
   const complete = async (model, context, options) => {
-    const call = { kind: kindOf(context), user: context.messages[0].content, system: context.systemPrompt.join("\n"), signal: options.signal, model };
+    const call = { kind: kindOf(context), user: context.messages[0].content, system: context.systemPrompt.join("\n"), signal: options.signal, model, options };
     calls.push(call);
     const output = await judge(call.kind, call.user, call);
     if (output && output.role === "assistant") return output;
@@ -82,7 +83,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
     builtin,
     deps: {
       complete,
-      resolveModel: spec => (spec === "@judge" ? { provider: "stub", id: "judge" } : undefined),
+      resolveModel: spec => models[spec],
       getAuth: async () => ({ ok: true, apiKey: "test-only" }),
       loadSettings: async (_cwd, isBuiltin) => settingsFor({ builtin: isBuiltin, user: settings }),
       now: () => clock.t,

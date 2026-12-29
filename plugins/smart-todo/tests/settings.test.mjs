@@ -8,7 +8,8 @@ import { agentDir } from "./fixture.mjs";
 const { loadSettings, settingsFor, userSettingsPath, USER_FILE_ENV } = await import("../src/settings.ts");
 
 const DEFAULTS = {
-  enabled: true, judgeModel: ["@judge", "@slow", "@default"], judgeThinking: "auto", reminders: true,
+  enabled: true, judgeModel: ["@judge", "@slow", "@default"], judgeModelFast: ["@smol", "@default"], judgeThinking: "auto", judgeThinkingFast: "low",
+  stopSecondOpinion: true, reminders: true,
   judgeMaxOutputTokens: 4096, judgeTimeoutMs: 120000, judgeTokenBudget: 2000000, maxStopContinues: 6, maxNodes: 64, maxDepth: 5,
 };
 
@@ -94,4 +95,29 @@ test("files: lockfile layer, ~/.omp/agent/omp-web-smart-todo.json, env override,
     rmSync(join(agentDir, "omp-web-smart-todo.json"), { force: true });
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("two tiers: fast and deep model lists, the five thinking levels, the second opinion switch", () => {
+  const settings = settingsFor({
+    plugin: { judgeModelFast: "local/fast, @smol", judgeThinking: "high", judgeThinkingFast: "off", stopSecondOpinion: false },
+    user: { judgeModelFast: ["local/tiny"], judgeThinking: "medium", judgeThinkingFast: "minimal", stopSecondOpinion: "yes" },
+  });
+  assert.deepEqual(settings.judgeModelFast, ["local/tiny"]);
+  assert.deepEqual(settings.judgeModel, ["@judge", "@slow", "@default"]);
+  assert.equal(settings.judgeThinking, "medium");
+  assert.equal(settings.judgeThinkingFast, "off", "an unknown level keeps the lower layer");
+  assert.equal(settings.stopSecondOpinion, false, "a malformed value keeps the lower layer");
+  for (const level of ["off", "low", "medium", "high", "auto"]) {
+    assert.equal(settingsFor({ user: { judgeThinking: level } }).judgeThinking, level);
+    assert.equal(settingsFor({ user: { judgeThinkingFast: level } }).judgeThinkingFast, level);
+  }
+  assert.equal(settingsFor({ user: { judgeThinking: "xhigh" } }).judgeThinking, "auto");
+  assert.equal(settingsFor({ user: { judgeThinkingFast: 3 } }).judgeThinkingFast, "low");
+  // A project can switch the second opinion off, and nothing else of the tiers.
+  const project = settingsFor({ user: { judgeModelFast: "local/tiny" }, project: { judgeModelFast: "external/large", judgeThinkingFast: "high", judgeThinking: "high", stopSecondOpinion: false } });
+  assert.deepEqual(project.judgeModelFast, ["local/tiny"]);
+  assert.equal(project.judgeThinkingFast, "low");
+  assert.equal(project.judgeThinking, "auto");
+  assert.equal(project.stopSecondOpinion, false);
+  assert.equal(settingsFor({ user: { stopSecondOpinion: false }, project: { stopSecondOpinion: true } }).stopSecondOpinion, false, "a project never switches it on");
 });

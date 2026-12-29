@@ -3,6 +3,9 @@ import type { JudgeKind, JudgeMaterials, JudgeResult } from "./judge";
 // The judge queue (#209). Rules:
 // - Never await a provider inside a `tool_call` handler: jobs are enqueued
 //   and run on their own.
+// - Two tiers: `fast` (the synchronous stop check, the ledger) and `deep`
+//   (triage, acceptance, the stop second opinion). The host maps a tier to a
+//   model list and a thinking level.
 // - `enqueue` runs ONE job at a time, FIFO. `call` runs a job immediately,
 //   outside the FIFO (the stop hook and the awaited ledger update have their
 //   own deadlines and must not wait behind a slow triage).
@@ -14,8 +17,18 @@ import type { JudgeKind, JudgeMaterials, JudgeResult } from "./judge";
 
 export type TimerHandle = unknown;
 
+/** `fast`: the synchronous stop check and the ledger. `deep`: triage, acceptance, the stop second opinion. */
+export type JudgeTier = "fast" | "deep";
+
+/** The tier a question runs on unless the job says otherwise. */
+export function tierOf(kind: JudgeKind, tier?: JudgeTier): JudgeTier {
+	return tier ?? (kind === "stop" || kind === "ledger" ? "fast" : "deep");
+}
+
 export interface JudgeJob {
 	kind: JudgeKind;
+	/** Overrides the kind's default tier (the stop second opinion runs `deep`). */
+	tier?: JudgeTier;
 	timeoutMs: number;
 	/** Built when the job starts, from the then-current state. Undefined = nothing to ask. */
 	materials(): JudgeMaterials | undefined;
@@ -31,7 +44,7 @@ export type JudgeOutcome =
 
 export interface JudgeQueueHost {
 	/** One model question. Must never reject. */
-	ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal): Promise<JudgeResult>;
+	ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal, tier: JudgeTier): Promise<JudgeResult>;
 	/** Book the usage of a result that is not applied. */
 	charge(spend: JudgeResult["spend"]): void;
 	setTimeout(callback: () => void, ms: number): TimerHandle;
@@ -84,7 +97,7 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 		}
 		let result: JudgeResult;
 		try {
-			result = await host.ask(job.kind, materials, controller.signal);
+			result = await host.ask(job.kind, materials, controller.signal, tierOf(job.kind, job.tier));
 		} catch {
 			result = { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
 		} finally {

@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { getAgentDir, getPluginsLockfile } from "@oh-my-pi/pi-utils/dirs";
 import manifest from "../package.json";
+import { JUDGE_THINKING, type JudgeThinking } from "./judge";
 
 // Smart TODO v2 settings (#209). Layers, lowest to highest:
 //   defaults
@@ -19,9 +20,14 @@ export const USER_FILE_ENV = "OMP_WEB_SMART_TODO_FILE";
 
 export interface Settings {
 	enabled: boolean;
+	/** Deep judge: triage, acceptance and the stop second opinion. */
 	judgeModel: string[];
+	/** Fast judge: the synchronous stop check and the ledger. */
+	judgeModelFast: string[];
 	judgeMaxOutputTokens: number;
-	judgeThinking: "auto" | "off";
+	judgeThinking: JudgeThinking;
+	judgeThinkingFast: JudgeThinking;
+	stopSecondOpinion: boolean;
 	judgeTimeoutMs: number;
 	judgeTokenBudget: number;
 	maxStopContinues: number;
@@ -73,11 +79,16 @@ export function settingsFor(layers: SettingLayers = {}): Settings {
 		return integer(project[key], spec.min, value) ?? value;
 	};
 	const enabled = pick((layer) => (typeof layer.enabled === "boolean" ? layer.enabled : undefined), layers.builtin !== true);
-	const thinking = pick((layer) => (layer.judgeThinking === "auto" || layer.judgeThinking === "off" ? layer.judgeThinking : undefined), "auto" as "auto" | "off");
+	const thinking = (key: "judgeThinking" | "judgeThinkingFast"): JudgeThinking =>
+		pick((layer) => (typeof layer[key] === "string" && (JUDGE_THINKING as readonly string[]).includes(layer[key]) ? (layer[key] as JudgeThinking) : undefined), schema[key].default as JudgeThinking);
 	const out = {
 		enabled: enabled && project.enabled !== false,
 		judgeModel: pick((layer) => models(layer.judgeModel), models(schema.judgeModel.default) as string[]),
-		judgeThinking: thinking,
+		judgeModelFast: pick((layer) => models(layer.judgeModelFast), models(schema.judgeModelFast.default) as string[]),
+		judgeThinking: thinking("judgeThinking"),
+		judgeThinkingFast: thinking("judgeThinkingFast"),
+		// A project may switch the second opinion off (it only costs tokens), never on.
+		stopSecondOpinion: pick((layer) => (typeof layer.stopSecondOpinion === "boolean" ? layer.stopSecondOpinion : undefined), schema.stopSecondOpinion.default) && project.stopSecondOpinion !== false,
 		reminders: pick((layer) => (typeof layer.reminders === "boolean" ? layer.reminders : undefined), true) && project.reminders !== false,
 	} as Settings;
 	for (const key of NUMBER_KEYS) out[key] = number(key);
