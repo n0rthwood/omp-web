@@ -223,32 +223,50 @@
 
  验收：scout 验证被拦住/标注；t65 这类测试 LXC 部署不再误问 owner。
 
-### 3.4 主对话必须是 orchestrator，不是执行者
+### 3.4 主对话编排提示（不做工具拦截/串行强制）
 
-现状描述（已有但不够硬）：
+现状：
 
-- `RULES` / `CONTEXT_GUIDE` 要求主模型“hold the goal、delegate detail work with task、weigh judge reasoning against the goal instead of re-deriving details”；
-- `DELEGATE_RULE` 也写在 continue context 末尾；
-- 但插件没有专门的“你是 orchestrator”角色段落，没有禁止主模型自己使用 `bash/edit/write`，也没有检测或阻止主模型自己干活；
-- 失败/取消子代理的提示甚至写着“or do it yourself and file smart_todo report”，`report` 操作也接受“your own work”，等于允许主模型兜底自己干；
-- 没有“一次只处理一个任务”的串行约束：`task` 可以一次派多个，`wait` 可以同时等多个。
-
-目标：
-
-- 主对话只做：理解目标、判断、编排、收集报告、接受/拒绝 judge 建议、向主人汇报；
-- 所有具体执行（shell、编辑、构建、测试、部署、调查）都交给子代理；
-- 主线一次只推进一个任务（一个 active dispatch/focus），拿到报告并判断后再下一个，除非主人显式要求并行。
+- `RULES` / `CONTEXT_GUIDE` 已有“hold the goal、delegate detail work with task、weigh judge reasoning”的软提示；
+- 但没有在 Smart TODO 返回结果时明确提醒主进程：优先派发子代理、把要求和上下文写清楚；
+- 目前不打算做工具调用拦截、工具白名单或串行强制（按负责人 2026-12-30 决定）。
 
 要做：
 
-- 增加明确的 orchestrator 系统提示/规则：主对话禁止直接使用执行类工具；需要执行就 `task` 并绑定 `node:<id>`；
-- 定义主对话允许的工具白名单：`task`、`smart_todo`、`ask`、`wait`、`goal`、`todo`、必要的只读查看（如 `read agent://`）；`bash/edit/write/grep/glob` 等执行工具在 Smart TODO 开启且存在开放节点时拦截或强提示“请派 task”；
-- 删除/收紧“or do it yourself and file report”的兜底文案；子代理失败时要求重新派发、换 agent 或 block/drop，不允许主模型自己干；
-- 检测机制：在 `tool_call` 记录主对话直接调用的执行类工具；出现时发出 nudge 或 block，并在面板/verdict 记录“主对话自己执行了 N 次”；
-- 串行约束：同一时间只允许一个 `running` 的主线 dispatch；第二个派发需要显式 `parallel` 标记或主人同意；
-- 用回放/实机验证：主对话调用 `bash/edit/write` 次数应为 0；所有工作都有 task 子代理和绑定报告。
+- 在任务返回 / Smart TODO 结果注入时增加一条清晰的编排提示：
+  - 提醒主进程使用 `task` 派发子代理；
+  - 写清楚要求、上下文、验收标准、目标节点 `node:<id>`；
+  - 只有少数确实需要主进程直接判断/整合/汇报的情况才自己处理；
+  - 不要自己接管子代理的执行工作。
+- 保留现有 `RULES`、`DELEGATE_RULE`，但让“派发子代理”的提醒在每次任务返回时可见，而不是只在 continue context 出现；
+- 不做 `bash/edit/write` 的 tool_call 拦截、工具白名单、也不强制一次只派一个任务；这些以后如需要再单独评估。
 
-验收：主对话不再自己跑命令/改文件；任务逐个派发、逐个验收；面板显示当前唯一 focus 和下一步。
+验收：主进程在收到子代理报告/任务结果时能看到“派发子代理、写清要求和上下文”的提示；不改变现有工具权限和并行能力。
+
+### 3.5 任务树层级：根级任务的后继不应平铺在 t0 下
+
+现状：
+
+- `followUpParent()`（`plugins/smart-todo/src/state.ts`）对 `task` 类型的节点使用 `node.parentId`，对 `subgoal`/`goal` 使用节点自身；
+- 所以根级 task（例如 t8 “提交 PR 并合并，汇报”，父节点 t0）的报告 caveats/discoveries、验收 gap 会生成在 **t0 下**，而不是 t8 下；
+- stop 检查的 gap 默认也挂在 t0；未绑定派发默认挂 focus，再退回 t0；
+- 结果就是 t62、t66、t67、t69… 这些后继任务全部平铺在顶层，看起来像“t8 以后都在顶层”。
+
+目标：
+
+- 后继任务应挂在有意义的子项目/子目标下面，而不是全部堆在 t0；
+- 任务树要能表达“t8 的 PR/集成/验证后续”属于 t8 这个工作块；
+- 不重编号已有 `tN`，只调整新节点的父节点/展示归属。
+
+要做：
+
+- 候选节点创建时优先继承来源节点的语义父级：如果来源是根级 task，且有多个 caveat/discovery/验收 gap，自动把它提升为子目标（或创建一个子目标容器）并把后继挂进去；或者允许 `followUpParent` 直接挂到来源 task 下，并明确 task 可成为父节点；
+- 主模型/判官创建 gap 时可以指定 `parentId`；`applyGap` 应尊重该字段，而不是只用默认父级；
+- stop 检查的 gap 优先挂到当前 focus/相关子目标，不是无脑 t0；
+- UI 对“根级 task 的后继”显示来源关系（from t8），并提供移动到子目标的操作；
+- 已归档节点不重新挂载，只影响新节点。
+
+验收：根级任务的 caveats/discoveries/验收 gap 不再全部出现在 t0 顶层；能在对应子项目/子目标下展开看到；已有 t 编号保持稳定。
 
 ---
 
