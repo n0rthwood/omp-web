@@ -27,7 +27,8 @@ mock.module("@/lib/web-session-guard", () => ({
   requireVisibleSession: async () => null,
 }));
 
-const { POST, parseSmartTodoAnswerBody, findSmartTodoDecision } = await import("./route.ts");
+const { POST } = await import("./route.ts");
+const { parseSmartTodoAnswerBody, findSmartTodoDecision } = await import("@/lib/smart-todo-answer");
 
 afterAll(() => rmSync(workDir, { recursive: true, force: true }));
 
