@@ -65,6 +65,13 @@ export function decisionsText(state: SmartTodoState): string {
 	return rows.join("\n") || "(none)";
 }
 
+/** Owner decisions already answered: the owner has done or decided this, so do not ask again. */
+export function answeredDecisionsText(state: SmartTodoState): string {
+	const rows = state.decisions.filter((d) => d.status === "answered").map((d) =>
+		`${d.id}${d.nodeId ? ` (node ${d.nodeId})` : ""}: ${d.question}\n  owner answer: ${d.answer ?? ""}`);
+	return rows.join("\n") || "(none)";
+}
+
 /** Newest last, verbatim, keeping the newest messages inside the byte bound. */
 export function ownerMessagesText(messages: readonly string[], maxBytes = MAX_OWNER_MESSAGES_BYTES): string {
 	const kept: string[] = [];
@@ -168,6 +175,7 @@ export function acceptanceMaterials(state: SmartTodoState, nodeId: string, fullR
 		goal: state.goal.text,
 		docs: [
 			{ label: subject.serves?.length ? "Requirements this node serves" : "Requirements ledger", text: ledgerText(state, subject.serves?.length ? subject.serves : undefined) },
+			{ label: "Answered owner decisions (already resolved — do not ask again)", text: answeredDecisionsText(state) },
 			{ label: "Lineage (root → parent)", text: lineageText(state, nodeId, false) },
 			{ label: "Node under judgement", text: fields.join("\n") },
 			{ label: "Children of the node", text: kids.map((k) => `${k.id} [${k.status}] ${k.title}${k.evidence ? ` — evidence: ${k.evidence}` : ""}${k.report ? ` — result: ${k.report.result}` : ""}`).join("\n") || "(none)" },
@@ -198,6 +206,7 @@ export function stopMaterials(state: SmartTodoState, ownerMessages: readonly str
 			{ label: CLAIMS_LABEL, text: claimsText(state) },
 			{ label: "Task map", text: renderFull(state) },
 			{ label: "Open owner decisions", text: decisionsText(state) },
+			{ label: "Answered owner decisions (already resolved — do not ask again)", text: answeredDecisionsText(state) },
 			{ label: "Owner messages", text: ownerMessagesText(ownerMessages), quotable: true },
 			{ label: "Agent's last message", text: lastMessage.trim() || "(empty)" },
 		],
@@ -234,6 +243,7 @@ export function stopDelivery(state: SmartTodoState, ownerMessages: readonly stri
 			{ label: CLAIMS_LABEL, text: claimsText(state) },
 			{ label: "Task map", text: renderFull(state) },
 			{ label: "Open owner decisions", text: decisionsText(state) },
+			{ label: "Answered owner decisions (already resolved — do not ask again)", text: answeredDecisionsText(state) },
 			{ label: "Agent's final message", text: lastMessage.trim() || "(empty)" },
 		],
 		requirements: openRequirements(state),

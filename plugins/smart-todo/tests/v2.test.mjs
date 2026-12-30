@@ -9,7 +9,7 @@ import {
 import { dispatchTitle, scoutValidationClaim, taskItems } from "../src/dispatch.ts";
 import { parseJudgeOutput } from "../src/judge.ts";
 import * as Q from "../src/questions.ts";
-import { buildProjection } from "../src/render.ts";
+import { acceptanceDelivery, buildProjection } from "../src/render.ts";
 import { appendStoreEvent, collectHistory, migrateJournalSnapshots, readStore } from "../src/store.ts";
 import { readNewestSmartTodo } from "../../../lib/smart-todo-journal.ts";
 import { started, tick } from "./fixture.mjs";
@@ -240,7 +240,20 @@ test("owner_need question carries environment/permission context and demands a c
 	assert.match(question.materials.question, /Environment and permissions/);
 	assert.match(question.materials.question, /test deployment the agent can run itself/);
 	assert.match(question.materials.question, /why the agent cannot do it/);
+	assert.match(question.materials.question, /Answered owner decisions/);
 	assert.equal(question.materials.language, "zh");
+});
+
+test("acceptance delivery carries answered owner decisions so a resolved blocker is not asked again", () => {
+	let state = tree();
+	state = agent(state, { op: "owner", question: "Login to Taobao?", why: "owner login", nodeId: "t1" });
+	state = user(state, { op: "answer", id: "d1", answer: "Logged in" });
+	const delivery = acceptanceDelivery(state, "t1");
+	assert.ok(delivery, "delivery exists");
+	const doc = delivery.docs.find((d) => d.label.includes("Answered owner decisions"));
+	assert.ok(doc, "answered decisions document present");
+	assert.match(doc.text, /Login to Taobao\?/);
+	assert.match(doc.text, /Logged in/);
 });
 
 // ---------------------------------------------------------------------------
