@@ -27,7 +27,7 @@ import { SessionOutline } from "./SessionOutline";
 import type { SidePanelDialogRequest, SidePanelDialogResponder } from "./AskDialogContent";
 import { ChatInput, resolveImageMimeType, type ChatInputHandle } from "./ChatInput";
 import { ExtensionStatusBar } from "./ExtensionStatusBar";
-import { SmartTodoPanel, useSmartTodoState } from "./SmartTodoPanel";
+import { SmartTodoStatus, useSmartTodoState } from "./SmartTodoPanel";
 import { newestSmartTodoMessage } from "@/lib/smart-todo-model";
 import { ProviderStatusStrip } from "./ProviderStatusStrip";
 import { OmpWordmark } from "./OmpWordmark";
@@ -660,9 +660,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   const prefillComposer = useCallback((text: string) => {
     chatInputRef?.current?.prependText(text);
   }, [chatInputRef]);
-  // The panel replaces the plugin's plain-text widget; without a panel (no
-  // state yet) the widget stays as the only surface.
-  const shownWidgets = smartTodoModel ? extensionWidgets.filter((widget) => widget.key !== SMART_TODO_UI_KEY) : extensionWidgets;
+  // The status-bar trigger replaces the plugin's plain-text widget and status;
+  // the widget is never a useful surface in the browser.
+  const shownWidgets = extensionWidgets.filter((widget) => widget.key !== SMART_TODO_UI_KEY);
   const aboveEditorWidgets = shownWidgets.filter((widget) => widget.placement !== "belowEditor");
   const belowEditorWidgets = shownWidgets.filter((widget) => widget.placement === "belowEditor");
 
@@ -1346,7 +1346,6 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
           }}
         >
           <div style={{ maxWidth: 820, margin: "0 auto" }}>
-            {smartTodoModel && <SmartTodoPanel model={smartTodoModel} onPrefill={prefillComposer} />}
             <ExtensionWidgets widgets={belowEditorWidgets} />
           </div>
         </div>
@@ -1358,7 +1357,10 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
           </div>
         )}
         {chatInputElement}
-        <ExtensionStatusBar statuses={extensionStatuses} />
+        <ExtensionStatusBar
+          statuses={extensionStatuses.filter((status) => status.key !== SMART_TODO_UI_KEY)}
+          leading={smartTodoModel ? <SmartTodoStatus model={smartTodoModel} onPrefill={prefillComposer} /> : undefined}
+        />
         {sessionTitleFooter}
       </div>
       </>

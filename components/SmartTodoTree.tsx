@@ -195,6 +195,8 @@ interface TreeProps {
   /** Roving tab stop. */
   activeId: string | null;
   flashId?: string | null;
+  /** When set, only these nodes (and their ancestors) are rendered. */
+  visibleIds?: ReadonlySet<string> | null;
   onToggleExpand: (id: string) => void;
   onToggleDetail: (id: string) => void;
   onActivate: (id: string) => void;
@@ -204,7 +206,8 @@ interface TreeProps {
 function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number; tree: TreeProps }) {
   const { t } = useI18n();
   const { model, expanded, detailed, activeId } = tree;
-  const hasChildren = node.children.length > 0;
+  const children = tree.visibleIds ? node.children.filter((child) => tree.visibleIds!.has(child.id)) : node.children;
+  const hasChildren = children.length > 0;
   const open = hasChildren && expanded.has(node.id);
   const closed = isSmartTodoClosed(node.status);
   const undecided = isSmartTodoUndecided(node.status);
@@ -213,11 +216,11 @@ function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number;
   const statusLabel = t(`smartTodo.status.${node.status}`);
 
   // Closed leaves fold behind one count row when they would bury the open work.
-  const closedLeaves = node.children.filter((child) => isSmartTodoClosed(child.status) && child.children.length === 0);
+  const closedLeaves = children.filter((child) => isSmartTodoClosed(child.status) && child.children.length === 0);
   const foldId = `${node.id}#closed`;
-  const fold = closedLeaves.length >= CLOSED_GROUP_MIN && closedLeaves.length < node.children.length;
+  const fold = closedLeaves.length >= CLOSED_GROUP_MIN && closedLeaves.length < children.length;
   const foldOpen = expanded.has(foldId);
-  const visibleChildren = fold && !foldOpen ? node.children.filter((child) => !closedLeaves.includes(child)) : node.children;
+  const visibleChildren = fold && !foldOpen ? children.filter((child) => !closedLeaves.includes(child)) : children;
 
   return (
     <>
@@ -231,6 +234,8 @@ function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number;
         className={`stodo-row${tree.flashId === node.id ? " stodo-flash" : ""}`}
         data-smart-todo-node-id={node.id}
         data-status={node.status}
+        data-kind={node.kind}
+        data-running={node.reportState === "running" || node.status === "in_progress" ? "true" : undefined}
         data-closed={closed ? "true" : undefined}
         data-undecided={undecided ? "true" : undefined}
         data-focus={isFocus ? "true" : undefined}
@@ -372,7 +377,7 @@ export function SmartTodoTree(props: TreeProps) {
 
   return (
     <div ref={ref} role="tree" aria-label={t("smartTodo.panel.tasks")} className="stodo-tree" onKeyDown={onKeyDown}>
-      {model.roots.map((root) => <NodeBranch key={root.id} node={root} level={1} tree={{ ...props, activeId: effectiveActive }} />)}
+      {model.roots.filter((root) => !props.visibleIds || props.visibleIds.has(root.id)).map((root) => <NodeBranch key={root.id} node={root} level={1} tree={{ ...props, activeId: effectiveActive }} />)}
       {model.truncatedNodes > 0 && <div className="stodo-empty">{t("smartTodo.moreNodes", { count: model.truncatedNodes })}</div>}
     </div>
   );

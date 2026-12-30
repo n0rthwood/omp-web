@@ -6,7 +6,7 @@ import { createJiti } from "jiti";
 import { fullState } from "../lib/smart-todo-fixture.mjs";
 
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
-const { SmartTodoPanel } = await jiti.import("./SmartTodoPanel.tsx");
+const { SmartTodoPanel, SmartTodoStatus } = await jiti.import("./SmartTodoPanel.tsx");
 const { SmartTodoNote, SmartTodoToolNote } = await jiti.import("./SmartTodoInline.tsx");
 const { parseSmartTodoModel } = await jiti.import("../lib/smart-todo-model.ts");
 const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
@@ -18,6 +18,23 @@ function render(element) {
 }
 const panel = (props = {}) => render(React.createElement(SmartTodoPanel, { model: parseSmartTodoModel(fullState(), { running: ["t1.2"] }), onPrefill() {}, ...props }));
 const count = (html, needle) => html.split(needle).length - 1;
+
+test("status bar trigger stays compact and opens the tree only on click", () => {
+  const html = render(React.createElement(SmartTodoStatus, {
+    model: parseSmartTodoModel(fullState(), { running: ["t1.2"] }),
+    onPrefill() {},
+  }));
+  assert.match(html, /data-smart-todo-status-trigger="true"/);
+  assert.match(html, /data-smart-todo-running="\d+"/);
+  assert.doesNotMatch(html, /data-smart-todo-panel=/);
+  assert.doesNotMatch(html, /role="tree"/);
+});
+
+test("task toolbar exposes a running-only filter", () => {
+  const html = panel();
+  assert.match(html, /data-smart-todo-running-filter="off"/);
+  assert.match(html, /Running only/);
+});
 
 test("panel: summary bar, needs-you block first, then a real tree", () => {
   const html = panel();

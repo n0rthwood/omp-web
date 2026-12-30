@@ -258,7 +258,7 @@ function readOpenPreference(): boolean {
   return window.innerWidth >= 900 && window.innerHeight >= 720;
 }
 
-export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initialOpen, decisionsExpanded = false }: {
+export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initialOpen, decisionsExpanded = false, popover = false, onClose }: {
   model: SmartTodoModel;
   /** Put a command into the composer (the answer affordance). */
   onPrefill?: (text: string) => void;
@@ -266,10 +266,14 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
   initialOpen?: boolean;
   /** Open decisions start with their reason and options shown. */
   decisionsExpanded?: boolean;
+  /** Rendered as a popover anchored to the status bar. */
+  popover?: boolean;
+  onClose?: () => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(() => initialOpen ?? readOpenPreference());
   const [tab, setTab] = useState<SmartTodoTab>(initialTab);
+  const [runningOnly, setRunningOnly] = useState(false);
   // User choices on top of the state-derived default; they survive a refresh.
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [detailed, setDetailed] = useState<ReadonlySet<string>>(() => new Set());
@@ -288,13 +292,18 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
   }, [defaults, overrides]);
 
   const setPanelOpen = useCallback((next: boolean) => {
+    if (popover && !next) {
+      setOpen(false);
+      onClose?.();
+      return;
+    }
     setOpen(next);
     try {
       window.localStorage.setItem(OPEN_STORAGE_KEY, next ? "1" : "0");
     } catch {
       // Storage is a convenience, never a requirement.
     }
-  }, []);
+  }, [popover, onClose]);
 
   const toggleExpand = useCallback((id: string) => {
     setOverrides((previous) => {
@@ -359,6 +368,27 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
   const openDecisions = model.decisions.filter((decision) => decision.open);
   const answered = model.decisions.filter((decision) => !decision.open);
   const focusNode = model.focus ? model.nodes.get(model.focus) : undefined;
+  const runningView = useMemo(() => {
+    const visible = new Set<string>();
+    let count = 0;
+    for (const node of model.nodes.values()) {
+      if (node.parentId === null) continue;
+      if (node.status !== "in_progress" && node.reportState !== "running") continue;
+      count += 1;
+      visible.add(node.id);
+      for (const ancestor of smartTodoAncestors(model, node.id)) visible.add(ancestor);
+    }
+    return { visible, count };
+  }, [model]);
+  const treeExpanded = useMemo(() => {
+    if (!runningOnly) return expanded;
+    const set = new Set(expanded);
+    for (const id of runningView.visible) {
+      const node = model.nodes.get(id);
+      if (node && node.children.length > 0) set.add(id);
+    }
+    return set;
+  }, [runningOnly, expanded, runningView, model]);
   const percent = model.totalNodes > 0 ? Math.round((model.closedNodes / model.totalNodes) * 100) : 0;
   const tabs: { id: SmartTodoTab; label: string; count: string }[] = [
     { id: "tasks", label: t("smartTodo.panel.tasks"), count: `${model.closedNodes}/${model.totalNodes}` },
@@ -378,7 +408,7 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
       );
 
   return (
-    <section className="stodo stodo-dock" aria-label={t("smartTodo.panel.label")} data-smart-todo-panel={open ? "open" : "collapsed"} data-smart-todo-revision={model.revision}>
+    <section className={`stodo stodo-dock${popover ? " stodo-popover-panel" : ""}`} aria-label={t("smartTodo.panel.label")} data-smart-todo-panel={open ? "open" : "collapsed"} data-smart-todo-revision={model.revision}>
       <button
         type="button"
         className="stodo-bar"
@@ -432,23 +462,38 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
             {tab === "tasks" && (
               <>
                 <div className="stodo-toolbar">
+                  <button
+                    type="button"
+                    className="stodo-linkbtn"
+                    aria-pressed={runningOnly}
+                    data-smart-todo-running-filter={runningOnly ? "on" : "off"}
+                    onClick={() => setRunningOnly((value) => !value)}
+                  >
+                    {runningOnly ? t("smartTodo.tree.showAll") : t("smartTodo.tree.runningOnly")}
+                    {runningView.count > 0 ? ` (${runningView.count})` : ""}
+                  </button>
                   <button type="button" className="stodo-linkbtn" onClick={() => setOverrides(new Map([...model.nodes.values()].flatMap((node) => (node.children.length > 0 ? [[node.id, true], [`${node.id}#closed`, true]] : [])) as [string, boolean][]))}>
                     {t("smartTodo.tree.expandAll")}
                   </button>
                   <button type="button" className="stodo-linkbtn" onClick={() => { setOverrides(new Map()); setDetailed(new Set()); }}>{t("smartTodo.tree.reset")}</button>
                   {model.archivedNodes > 0 && <span style={{ marginLeft: "auto" }}>{t("smartTodo.archivedTotal", { count: model.archivedNodes })}</span>}
                 </div>
-                <SmartTodoTree
-                  model={model}
-                  expanded={expanded}
-                  detailed={detailed}
-                  activeId={activeId}
-                  flashId={flash?.kind === "node" ? flash.id : null}
-                  onToggleExpand={toggleExpand}
-                  onToggleDetail={toggleDetail}
-                  onActivate={setActiveId}
-                  onShowRequirement={showRequirement}
-                />
+                {runningOnly && runningView.count === 0 ? (
+                  <div className="stodo-empty">{t("smartTodo.tree.noRunning")}</div>
+                ) : (
+                  <SmartTodoTree
+                    model={model}
+                    expanded={treeExpanded}
+                    detailed={detailed}
+                    activeId={activeId}
+                    flashId={flash?.kind === "node" ? flash.id : null}
+                    visibleIds={runningOnly ? runningView.visible : null}
+                    onToggleExpand={toggleExpand}
+                    onToggleDetail={toggleDetail}
+                    onActivate={setActiveId}
+                    onShowRequirement={showRequirement}
+                  />
+                )}
               </>
             )}
             {tab === "ledger" && (
@@ -486,5 +531,63 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * The compact status-bar entry. It replaces the plugin's plain-text status and
+ * widget: the bar stays a single line, and the full tree opens as a popover
+ * above it only when clicked.
+ */
+export function SmartTodoStatus({ model, onPrefill }: { model: SmartTodoModel; onPrefill?: (text: string) => void }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const runningCount = useMemo(() => {
+    let count = 0;
+    for (const node of model.nodes.values()) {
+      if (node.parentId === null) continue;
+      if (node.status === "in_progress" || node.reportState === "running") count += 1;
+    }
+    return count;
+  }, [model]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
+
+  return (
+    <div className="stodo-status-wrap">
+      <button
+        type="button"
+        className="stodo-status-trigger"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title={open ? t("smartTodo.panel.collapse") : t("smartTodo.panel.expand")}
+        data-smart-todo-status-trigger="true"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <SmartTodoCaret className="stodo-caret" open={open} />
+        <span className="stodo-status-title">{t("smartTodo.title")}</span>
+        <span className="stodo-mono">{model.closedNodes}/{model.totalNodes}</span>
+        {runningCount > 0 && (
+          <span className="stodo-pill" data-tone="accent" data-smart-todo-running={runningCount}>
+            {t("smartTodo.panel.running", { count: runningCount })}
+          </span>
+        )}
+        {model.openDecisions > 0 && <span className="stodo-pill" data-tone="warn" data-smart-todo-needs-you={model.openDecisions}>{t("smartTodo.panel.needsYou", { count: model.openDecisions })}</span>}
+        {model.undecidedNodes > 0 && <span className="stodo-pill stodo-hide-narrow" data-tone="accent">{t("smartTodo.panel.undecided", { count: model.undecidedNodes })}</span>}
+        {model.blockedNodes > 0 && <span className="stodo-pill" data-tone="danger">{t("smartTodo.panel.blocked", { count: model.blockedNodes })}</span>}
+      </button>
+      {open && (
+        <div className="stodo-popover" role="dialog" aria-label={t("smartTodo.panel.label")}>
+          <SmartTodoPanel model={model} onPrefill={onPrefill} initialOpen popover onClose={() => setOpen(false)} />
+        </div>
+      )}
+    </div>
   );
 }

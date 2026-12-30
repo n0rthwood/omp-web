@@ -1664,7 +1664,7 @@ span.linenumber {
 .stodo-mono { font-family: var(--font-mono); font-size: 11px; }
 .stodo-dim { color: var(--text-dim); }
 
-/* Dock above the composer */
+/* Detail panel: the old dock is now only used inside the status-bar popover. */
 .stodo-dock {
   border: 1px solid var(--border);
   border-radius: 9px;
@@ -1672,6 +1672,61 @@ span.linenumber {
   margin-bottom: 10px;
   overflow: hidden;
 }
+.stodo-status-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  min-width: 0;
+  margin-right: 10px;
+}
+.stodo-status-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted) !important;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.stodo-status-trigger:hover, .stodo-status-trigger[aria-expanded="true"] {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text) !important;
+}
+.stodo-status-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.stodo-status-title { font-weight: 700; color: var(--text); }
+.stodo-status-trigger .stodo-pill { line-height: 16px; padding: 0 5px; }
+.stodo-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 1000;
+  width: min(760px, calc(100vw - 24px));
+  max-height: min(76vh, 680px);
+  overflow: hidden;
+  border-radius: 10px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.28);
+}
+.stodo-popover-panel {
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: min(76vh, 680px);
+  border-color: color-mix(in srgb, var(--border) 75%, var(--accent));
+  background: var(--bg-panel);
+}
+.stodo-popover-panel .stodo-bar-focus,
+.stodo-popover-panel .stodo-bar .stodo-hide-narrow { display: none; }
+.stodo-popover-panel .stodo-body { display: flex; flex-direction: column; min-height: 0; }
+.stodo-popover-panel .stodo-scroll { max-height: min(62vh, 540px); }
 .stodo-bar {
   display: flex;
   align-items: center;
@@ -1799,6 +1854,10 @@ span.linenumber {
 .stodo-row[aria-selected="true"] { background: var(--bg-selected); }
 .stodo-row[data-closed="true"] { color: var(--text-dim); }
 .stodo-row[data-focus="true"] .stodo-title { font-weight: 700; }
+.stodo-row[data-kind="goal"] .stodo-title { -webkit-line-clamp: 1; }
+.stodo-row[data-running="true"] .stodo-title { color: var(--text); }
+.stodo-row[data-running="true"] .stodo-status svg { animation: stodo-pulse 1.6s ease-in-out infinite; }
+@keyframes stodo-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 .stodo-flash { animation: entry-target-flash 1.8s ease-out both; }
 .stodo-twisty { flex: none; width: 16px; height: 20px; display: inline-flex; align-items: center; justify-content: center; border: none; background: transparent; padding: 0; cursor: pointer; color: var(--text-dim) !important; border-radius: 4px; }
 .stodo-twisty:hover { background: var(--bg-selected); }

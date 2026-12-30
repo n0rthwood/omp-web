@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReactNode } from "react";
 import { parseAnsiLine, stripAnsi } from "@/lib/ansi";
 import type { ExtensionStatusItem } from "@/lib/types";
 
@@ -17,8 +18,8 @@ export function formatExtensionStatusLine(statuses: ExtensionStatusItem[]): stri
     .join(" ");
 }
 
-export function ExtensionStatusBar({ statuses }: { statuses: ExtensionStatusItem[] }) {
-  if (statuses.length === 0) return null;
+export function ExtensionStatusBar({ statuses, leading }: { statuses: ExtensionStatusItem[]; leading?: ReactNode }) {
+  if (statuses.length === 0 && !leading) return null;
 
   const statusLine = formatExtensionStatusLine(statuses);
   const plainStatusLine = stripAnsi(statusLine);
@@ -39,21 +40,25 @@ export function ExtensionStatusBar({ statuses }: { statuses: ExtensionStatusItem
         background: "transparent",
       }}
     >
-      <span
-        style={{
-          minWidth: 0,
-          overflow: "hidden",
-          color: "var(--text-muted)",
-          fontFamily: "var(--font-mono)",
-          fontSize: 11,
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
-        }}
-      >
-        {parseAnsiLine(statusLine).map((segment, index) => (
-          <span key={index} style={segment.style}>{segment.text}</span>
-        ))}
-      </span>
+      {leading}
+      {statuses.length > 0 && (
+        <span
+          style={{
+            flex: "1 1 auto",
+            minWidth: 0,
+            overflow: "hidden",
+            color: "var(--text-muted)",
+            fontFamily: "var(--font-mono)",
+            fontSize: 11,
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {parseAnsiLine(statusLine).map((segment, index) => (
+            <span key={index} style={segment.style}>{segment.text}</span>
+          ))}
+        </span>
+      )}
     </div>
   );
 }
