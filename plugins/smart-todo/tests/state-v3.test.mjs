@@ -19,8 +19,6 @@ const user = (state, params) => INTERNAL_OPS.has(params.op)
 	: mutate(state, params, LIMITS, "user");
 /** Record an applied owner input event (trusted host event). */
 const recordInput = (state, eventId, text = "owner input") => mutateInternal(state, { op: "input", eventId, text, state: "applied", arrivedAt: "t" }, LIMITS, "system");
-/** Proposed state with the confirmation input already recorded applied. */
-const proposedRecorded = (base, over) => recordInput(proposedWith(base, over), "in1", "确认，按这个计划开始");
 const snapshot = (state) => JSON.stringify(state);
 const decision = (state, id) => state.decisions.find((d) => d.id === id);
 

@@ -215,7 +215,7 @@ export function recordCapturedReport(session: ReportStoreSession, captured: Capt
 		// version 1). A later full is never silently dropped.
 		const upgrade = captured.fullAvailable && !captured.previewOnly && existing !== undefined
 			&& !(existing.fullAvailable === true && typeof existing.rawText === "string" && existing.rawText === captured.rawText);
-		if (upgrade) {
+		if (upgrade && existing) {
 			const version = Math.max(captured.version ?? 1, (existing.version ?? 1) + 1);
 			const upCaptured = { ...captured, version };
 			rawRecorded = store.appendReportUpgrade(sessionId, { ...identityFields(upCaptured), rawText: captured.rawText }, appendOpts) !== undefined;

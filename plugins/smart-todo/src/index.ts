@@ -16,7 +16,7 @@ import {
 	applySummaryAck, buildNativeGoalCompletion, hostAccepted, invalidateCompletion, isSummaryAckFor, recoverSummaryAttempt, requestSummary, shouldCloseRootT0, type SummaryAckCandidate,
 } from "./completion";
 import { applyThreadJudgeOutput } from "./threads";
-import { arbitrateContinuation, bindDependencies, canAutoAdvance, deriveWorkPhase, hasUnblockedRunnable, recordWake, refillObligations, startCycle, validateObligationDependencies, type SchedulerObligation } from "./scheduler";
+import { arbitrateContinuation, bindDependencies, canAutoAdvance, deriveWorkPhase, recordWake, refillObligations, startCycle, validateObligationDependencies, type SchedulerObligation } from "./scheduler";
 import type { ObligationStateView } from "./protocol";
 import { applyInputEvent, classifyInput, defaultActiveControl, deriveControl, ingestInputEvent, releasableInputs, withdrawInputEvent, type InputEvent } from "./input";
 import { applyVerificationResults, dueRequirementsForCheck, reopenExpiredDeliverables, type VerificationResultInput } from "./verify";
@@ -1060,7 +1060,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  and journal it BEFORE any op may cite it. Recording only: no
 		 *  state mutation (callers that need control/cycle effects use
 		 *  ingestOwnerInput). Returns the recorded event. */
-		function recordOwnerEvent(ctx: ExtensionContext, text: string, source: "sdk" | "steer" | "queue" | "ask" | "panel" | "slash" | "ui" | "owner" = "owner"): OwnerEvent {
+		function recordOwnerEvent(ctx: ExtensionContext, text: string): OwnerEvent {
 			inputSerial++;
 			const eventId = `input-${inputSerial}-${fingerprint(text).slice(0, 8)}`;
 			const seq = nextSeq();
@@ -1134,7 +1134,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  updates mirror status only (handled by syncGoal callers). */
 		function adoptNativeGoal(ctx: ExtensionContext, goal: { id: string; objective: string; status: string }) {
 			if (onboardingDraft?.goalText === goal.objective) return;
-			const recorded = recordOwnerEvent(ctx, goal.objective, "ui");
+			const recorded = recordOwnerEvent(ctx, goal.objective);
 			const started = goalStart(onboardingDraft, { goalText: goal.objective, draftId: `gd-native-${goal.id}` }, { seq: recorded.seq, eventId: recorded.inputEventId!, at: nowIso(), origin: "owner", ownerEvent: recorded });
 			if (!started.ok) return;
 			if (state && state.nodes.length > 0 && state.goal.nativeGoalId !== goal.id) {
@@ -1621,7 +1621,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		function ingestOwnerInput(ctx: ExtensionContext, text: string, source: "sdk" | "steer" | "queue" | "ask" | "panel" | "slash" | "ui" | "owner" = "owner") {
 			// Record the applied owner input FIRST (journal + authority
 			// registry) so goal ops can cite it; state effects follow.
-			const recorded = recordOwnerEvent(ctx, text, source);
+			const recorded = recordOwnerEvent(ctx, text);
 			const eventId = recorded.inputEventId!;
 			// A newer owner input invalidates a pending completion attempt:
 			// only the bound final text of the original attempt may ack.
@@ -1744,7 +1744,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const text = tail(1) || (op === "confirm" ? "确认" : "取消");
 					// Record the owner's slash input as an applied authority
 					// event BEFORE the goal op may cite it.
-					const recorded = recordOwnerEvent(ctx, text, "slash");
+					const recorded = recordOwnerEvent(ctx, text);
 					const out = handleGoalOp(ctx, op === "confirm" ? "goal_confirm" : "goal_cancel", { ownerMessageId: recorded.inputEventId, inputEventId: recorded.inputEventId, text, answer: text, ...(op === "confirm" ? { proposalId: draft.proposal?.proposalId } : {}) }, "user");
 					ctx.ui.notify(out.isError ? (out.content[0]?.text ?? "failed") : (out.content[0]?.text ?? "ok"), out.isError ? "error" : "info");
 					return;
@@ -1759,7 +1759,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				if (op === "revise") {
 					const reason = tail(1);
 					if (!reason) throw new Error(USAGE);
-					const recorded = recordOwnerEvent(ctx, reason, "slash");
+					const recorded = recordOwnerEvent(ctx, reason);
 					const out = handleGoalOp(ctx, "goal_revise", { ownerMessageId: recorded.inputEventId, inputEventId: recorded.inputEventId, reason }, "user");
 					ctx.ui.notify(out.isError ? (out.content[0]?.text ?? "goal_revise failed") : (out.content[0]?.text ?? "draft revised"), out.isError ? "error" : "info");
 					return;
@@ -1788,7 +1788,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// only as an internal/history-migration reducer op.
 					const objective = tail(1).replace(/\s*--(?:onboarding|no-start)\b/g, "").trim();
 					if (!objective) throw new Error(USAGE);
-					const recorded = recordOwnerEvent(ctx, objective, "slash");
+					const recorded = recordOwnerEvent(ctx, objective);
 					const out = handleGoalOp(ctx, "goal_start", { goalText: objective, ownerMessageId: recorded.inputEventId, inputEventId: recorded.inputEventId }, "user");
 					ctx.ui.notify(out.isError ? (out.content[0]?.text ?? "goal_start failed") : "Onboarding draft created; no init until owner confirms.", out.isError ? "error" : "info");
 					return;
@@ -1829,7 +1829,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const id = rest[0];
 					if (!id) throw new Error(USAGE);
 					if (!state) throw new Error("Use /smart-todo goal <objective> to start a map first.");
-					const recorded = recordOwnerEvent(ctx, `promote ${id}`, "slash");
+					const recorded = recordOwnerEvent(ctx, `promote ${id}`);
 					update(ctx, { op: "btw_promote", id, inputEventId: recorded.inputEventId, ownerMessageId: recorded.inputEventId }, "user");
 					if (sessionId) appendStoreEvent(sessionId, "promote", { id });
 					ctx.ui.notify(`BTW ${id} promoted to an onboarding draft; no execution until owner confirms.`, "info");
@@ -1952,6 +1952,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			 *  `isSummaryAckFor`, so a final text for another run is
 			 *  rejected there and falls through to a bounded resend. */
 			const finalMessageForAttempt = (): SummaryAckCandidate | undefined => {
+				const boundState = state;
+				const boundPending = pendingCompletion;
+				if (!boundState || !boundPending) return undefined;
 				let firstFinal: SummaryAckCandidate | undefined;
 				const branch = ctx.sessionManager.getBranch();
 				for (let i = branch.length - 1; i >= 0; i--) {
@@ -1967,7 +1970,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const stopReason = typeof raw.stopReason === "string" ? raw.stopReason : undefined;
 					const candidate: SummaryAckCandidate = {
 						messageId, role: "assistant", text, toolCalls,
-						completionId: state.completion.completionId, attemptId: state.completion.attemptId,
+						completionId: boundState.completion.completionId, attemptId: boundState.completion.attemptId,
 						...(typeof raw.runId === "string" && raw.runId.trim() ? { runId: raw.runId } : {}),
 						...(raw.isFinal === true ? { isFinal: true } : raw.isFinal === false ? { isFinal: false } : stopReason === "stop" ? { isFinal: true } : stopReason ? { isFinal: false } : {}),
 						...(stopReason ? { stopReason } : {}),
@@ -1975,7 +1978,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						...(typeof raw.kind === "string" ? { kind: raw.kind } : {}),
 					};
 					if (candidate.isFinal === false) continue;
-					if (pendingCompletion.runId === undefined || candidate.runId === pendingCompletion.runId) return candidate;
+					if (boundPending.runId === undefined || candidate.runId === boundPending.runId) return candidate;
 					firstFinal ??= candidate;
 				}
 				return firstFinal;
@@ -2155,7 +2158,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// Bind ONLY the attempt (and the host-supplied run id, if
 					// the event carries one). Never invent a run identity:
 					// the ack must match the real run/message provenance.
-					const runId = typeof (event as Record<string, unknown>).runId === "string" ? (event as Record<string, unknown>).runId as string : undefined;
+					const runId = typeof (event as unknown as Record<string, unknown>).runId === "string" ? (event as unknown as Record<string, unknown>).runId as string : undefined;
 					const accepted = hostAccepted(state, { attemptId: pendingCompletion.attemptId, ...(runId ? { runId } : {}), inputWatermark: state.versions.inputWatermark });
 					if (accepted.ok) {
 						save(ctx, { ...accepted.state, revision: accepted.state.revision + 1 });
@@ -2294,8 +2297,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// no id, a tool call, a non-final stop reason, or a run id
 				// that does not match the bound attempt cannot ack.
 				const stopReason = typeof raw.stopReason === "string" ? raw.stopReason : undefined;
-				const candidate = {
-					...(isNonEmptyStr(raw.id) ? { messageId: raw.id } : {}),
+				const candidate: SummaryAckCandidate = {
+					messageId: isNonEmptyStr(raw.id) ? raw.id : "",
 					role: "assistant", text, toolCalls: toolCallBlocks,
 					completionId: state.completion.completionId, attemptId: state.completion.attemptId,
 					...(isNonEmptyStr(raw.runId) ? { runId: raw.runId } : {}),
@@ -3143,7 +3146,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					questions: { type: "array", items: { type: "object" } }, answers: { type: "array", items: { type: "object" } },
 					vision: { type: "object" }, phases: { type: "array", items: { type: "object" } }, requirements: { type: "array", items: { type: "object" } }, risks: { type: "array", items: { type: "string" } },
 					verdict: { type: "string", enum: ["accept", "changes_requested", "failed"] }, reasoning: { type: "string", minLength: 1 },
-					proposalId: { type: "string", minLength: 1 }, messageId: { type: "string", minLength: 1 }, sessionId: { type: "string", minLength: 1 }, branchId: { type: "string", minLength: 1 },
+					proposalId: { type: "string", minLength: 1 }, messageId: { type: "string", minLength: 1 }, sessionId: { type: "string", minLength: 1 },
 					proposalSeq: { type: "number" }, skipReview: { type: "boolean" }, confirmationId: { type: "string", minLength: 1 },
 					kind: { type: "string", enum: ["requirement", "node", "report", "verdict", "thread", "history"] },
 				},

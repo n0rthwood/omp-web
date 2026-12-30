@@ -1721,7 +1721,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       if (showLoading && !messagesLoaded) setLoading(false);
     }
-  }, [applyWindowRefresh, loadOutline, clearHistoricView]);
+  }, [applyQueuedMessages, applyWindowRefresh, loadOutline, clearHistoricView]);
 
   // Single-flight background refresh (#124): completion triggers (agent_end
   // final / agent_settled / prompt_done / poll fallback) collapse into one
@@ -2919,7 +2919,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } catch {
       // Network still down — the next poll / visibility / online tick retries.
     }
-  }, [finishPromptWithoutStream]);
+  }, [applyQueuedMessages, finishPromptWithoutStream]);
   const refreshContextUsage = useCallback(async (sid: string, runId = promptRunIdRef.current) => {
     const requestId = contextUsageRequestIdRef.current + 1;
     contextUsageRequestIdRef.current = requestId;
@@ -4293,7 +4293,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       console.error("Failed to recall queued messages:", e);
       addNotice({ type: "error", message: "Failed to recall queued messages" });
     }
-  }, [opts.chatInputRef, addNotice]);
+  }, [applyQueuedMessages, opts.chatInputRef, addNotice]);
 
   const handleThinkingLevelChange = useCallback(async (level: ThinkingLevelOption) => {
     setThinkingLevel(level);

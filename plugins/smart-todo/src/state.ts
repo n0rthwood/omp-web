@@ -1524,6 +1524,9 @@ function runMutate(
 ): SmartTodoState {
 	checkLimits(limits);
 	if (origin !== "agent" && origin !== "user" && origin !== "system" && origin !== "judge") fail("origin must be agent or user");
+	// Node/goal-history origins use the agent enum (see mutateInternal);
+	// system/judge events attribute their content to the agent.
+	const nodeOrigin: "agent" | "user" = origin === "user" ? "user" : "agent";
 	if (!isPlainObject(params) || !isNonEmptyString(params.op)) fail("params.op must be a non-empty string");
 	const op = params.op;
 	if (prev === undefined && op === "view") fail("no Smart TODO state to view");
@@ -1541,11 +1544,11 @@ function runMutate(
 			rejectUnknown(params, ["op"]);
 			return state;
 		case "init":
-			return mutateInit(prev, params, limits, origin, requestExcerpt);
+			return mutateInit(prev, params, limits, nodeOrigin, requestExcerpt);
 		case "add": {
 			const item = parseSpec(state, params, "add", { allowed: ["op", ...NODE_FIELDS] });
 			const next = clone(state);
-			appendBatch(next, [item], origin, limits, next.seq + 1);
+			appendBatch(next, [item], nodeOrigin, limits, next.seq + 1);
 			return commit(next, limits);
 		}
 		case "done":
@@ -1555,7 +1558,7 @@ function runMutate(
 		case "reopen":
 		case "focus":
 		case "note":
-			return mutateNodeOp(state, params, op, origin);
+			return mutateNodeOp(state, params, op, nodeOrigin);
 		case "report": {
 			rejectUnknown(params, ["op", "id", "result", "evidence", "method", "caveats", "discoveries"]);
 			const node = requireNode(state, params.id);
@@ -1571,15 +1574,15 @@ function runMutate(
 		case "req_met":
 		case "req_waive":
 		case "req_edit":
-			return mutateRequirement(state, params, op, origin);
+			return mutateRequirement(state, params, op, nodeOrigin);
 		case "verification":
 			return mutateVerification(state, params);
 		case "waive":
 			return mutateWaive(state, params);
 		case "authorization":
-			return mutateAuthorization(state, params, origin);
+			return mutateAuthorization(state, params, nodeOrigin);
 		case "control":
-			return mutateControl(state, params, origin);
+			return mutateControl(state, params, nodeOrigin);
 		case "input":
 			return mutateInput(state, params);
 		case "completion":
@@ -2628,7 +2631,7 @@ function normalizeReport(raw: Record<string, unknown>): SmartTodoReport {
 		// bounded record still harvests, flagged truncated/unavailable.
 		...(raw.incomplete === true ? { incomplete: true } : {}),
 		...(raw.failed === true && { failed: true }),
-		...(clipped && { truncated: true, unavailable: "manual report exceeded reducer bounds; raw text is retained by the caller store and this record is a preview" }),
+		...(clipped ? { truncated: true, unavailable: "manual report exceeded reducer bounds; raw text is retained by the caller store and this record is a preview" } : {}),
 	};
 }
 
