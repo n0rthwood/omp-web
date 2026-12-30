@@ -44,6 +44,10 @@ export interface Delivery {
 	subject: string;
 	/** What the delivery has to achieve, in one line, e.g. "the owner's current request" or a node's purpose. */
 	purpose: string;
+	/** Language for free text (`zh` | `en` | `ar`). */
+	language?: string;
+	/** Environment / permission facts the owner-need question must judge against. */
+	environment?: string;
 }
 
 export interface Question {
@@ -153,13 +157,13 @@ Example of no gap: ${audit.noGapExample}
 
 Two limits apply to every audit. First: audit against what the owner asked for, as the owner stated it. Do not add a demand the owner did not make, however sensible it would be. Second: a problem counts only when resolving it could change the conclusion the delivery draws, or the decision the owner takes from it. An imperfection that leaves both standing is "none".
 
-Choose exactly one finding:
+Choose exactly one finding, and state "applicability": "not_applicable" when the question does not apply to this work at all (no comparison, no cost accounting, no negative conclusion…), "applies" otherwise:
 - "none": the question does not apply to this work, or the delivery handles it. Test yourself: can you point to the passage that shows the problem, or to the place where something this question requires is absent? If not, the finding is none.
 - "gap": the problem exists and the agent can resolve it without the owner (measure, verify, recompute, try, cover, produce). Describe the ONE piece of work that closes it in "gap": concrete enough to hand to an engineer as it stands, with an acceptance that can be verified.
 - "owner": the problem exists but only the owner can resolve it (new scope, a cost or value trade-off, relaxing a requirement, a production or irreversible action, information only the owner has). Put the question for the owner in "gap.title".
 
 Answer with this JSON object:
-{ "finding": "none" | "gap" | "owner", "reasoning": "at most 600 characters: what you checked, the passage it rests on, why the finding follows", "gap": { "title": "at most 120 characters", "purpose": "at most 300 characters", "acceptance": "at most 300 characters" } }
+{ "finding": "none" | "gap" | "owner", "applicability": "applies" | "not_applicable", "reasoning": "at most 600 characters: what you checked, the passage it rests on, why the finding follows", "gap": { "title": "at most 120 characters", "purpose": "at most 300 characters", "acceptance": "at most 300 characters" } }
 Leave "gap" out when the finding is none.`;
 }
 
@@ -170,11 +174,14 @@ export interface OpenItem {
 	purpose: string;
 }
 
-function ownerNeedQuestion(items: readonly OpenItem[], judgement: string, key: string): string {
+export const DEFAULT_ENVIRONMENT = "The agent works on a test machine and can dispatch shell-capable `task` subagents (build, deploy to test LXC/VM, run commands). Production actions, owner-only credentials and personal judgements are the only hard blocks; a test deployment the agent can run itself is the agent's, not the owner's.";
+
+function ownerNeedQuestion(items: readonly OpenItem[], judgement: string, key: string, language?: string, environment?: string): string {
 	return `Question type: owner-need ${TAG(judgement, key)}
 Other experts found the open items below. For each one decide who has to act next: the agent or the owner.
 "owner" ONLY when the item cannot proceed without the owner: new scope the owner has not asked for; a value or cost trade-off; relaxing or changing a requirement; an irreversible or production action; information only the owner has; a judgement the owner asked to make personally.
 Everything else is the agent's, however much work it is: more measurement, verification, a recomputation, a fix, missing evidence, a deliverable in another form, coverage of something the owner already asked for.
+Environment and permissions: ${environment ?? DEFAULT_ENVIRONMENT} When you say "owner", state concretely why the agent cannot do it (which credential, production action or personal judgement blocks it); "the agent should not" is not a reason.${language ? ` Write "why" in ${language === "zh" ? "Chinese" : language === "ar" ? "Arabic" : language === "en" ? "English" : language}.` : ""}
 
 Open items:
 ${items.map((item) => `${item.n}. ${item.title}${item.purpose ? ` — ${item.purpose}` : ""}`).join("\n")}
@@ -224,7 +231,7 @@ export function scopeOf(delivery: Delivery, judgement: string): Question | undef
 	if (requirements.length <= SCOPE_ABOVE) return undefined;
 	return {
 		key: "SCOPE", type: "scope", kind: "scope", tier: "fast", subject: "which requirements are due",
-		materials: { goal: delivery.goal, docs: delivery.docs, ids: requirements.map((r) => r.id), question: scopeQuestion(delivery, requirements, judgement) },
+		materials: { goal: delivery.goal, docs: delivery.docs, ids: requirements.map((r) => r.id), question: scopeQuestion(delivery, requirements, judgement), ...(delivery.language ? { language: delivery.language } : {}) },
 	};
 }
 
@@ -245,7 +252,7 @@ export function dueRequirements(delivery: Delivery, scope: { asked: boolean; ids
 }
 
 export function requirementChecks(delivery: Delivery, due: readonly DeliveryRequirement[], options: DecomposeOptions): Question[] {
-	const base = { goal: delivery.goal, docs: delivery.docs };
+	const base = { goal: delivery.goal, docs: delivery.docs, ...(delivery.language ? { language: delivery.language } : {}) };
 	const group = Math.max(1, Math.min(8, Math.floor(options.group ?? 1)));
 	const questions: Question[] = [];
 	for (let i = 0; i < due.length; i += group) {
@@ -261,7 +268,7 @@ export function requirementChecks(delivery: Delivery, due: readonly DeliveryRequ
 
 /** The method audits of a delivery (deep tier), one question each. */
 export function audits(delivery: Delivery, options: DecomposeOptions): Question[] {
-	const base = { goal: delivery.goal, docs: delivery.docs };
+	const base = { goal: delivery.goal, docs: delivery.docs, ...(delivery.language ? { language: delivery.language } : {}) };
 	const questions: Question[] = [];
 	const wanted = options.audits ? new Set(options.audits) : undefined;
 	for (const audit of AUDITS) {
@@ -289,7 +296,7 @@ export function ownerNeed(delivery: Delivery, items: readonly OpenItem[], judgem
 	const key = `OWN${round}`;
 	return {
 		key, type: "owner_need", kind: "owner_need", tier: "fast", subject: "who has to act",
-		materials: { goal: delivery.goal, docs: delivery.docs, question: ownerNeedQuestion(items, judgement, key) },
+		materials: { goal: delivery.goal, docs: delivery.docs, question: ownerNeedQuestion(items, judgement, key, delivery.language, delivery.environment), ...(delivery.language ? { language: delivery.language } : {}) },
 	};
 }
 
@@ -336,6 +343,12 @@ export interface Finding {
 	/** A requirement status, an audit finding, `agent`/`owner`, or `failed` / `timeout` / `pending`. */
 	finding: string;
 	reasoning: string;
+	/** The question type that produced this finding. */
+	type?: QuestionType;
+	/** Wall-clock of the single call behind this finding (ms). */
+	ms?: number;
+	/** Audit applicability. */
+	applicability?: "applies" | "not_applicable";
 }
 
 export interface Judgement {
@@ -451,13 +464,13 @@ export function aggregate(input: AggregateInput): Judgement {
 	const decisive: string[] = [];
 	const count = { requirement: 0, audit: 0, satisfied: 0, not_satisfied: 0, cannot_tell: 0, owner: 0, not_in_scope: 0, auditGap: 0, usable: 0 };
 
-	const unanswered = (q: Pick<Question, "key" | "subject" | "ids">, answer: Answer | undefined) => {
+	const unanswered = (q: Pick<Question, "key" | "type" | "subject" | "ids">, answer: Answer | undefined) => {
 		if (!answer) {
 			pending.push(q.key);
-			findings.push({ question: q.key, subject: q.subject, finding: "pending", reasoning: "" });
+			findings.push({ question: q.key, subject: q.subject, finding: "pending", reasoning: "", type: q.type });
 		} else {
 			failed.push({ question: q.key, error: answer.error ?? answer.state });
-			findings.push({ question: q.key, subject: q.subject, finding: answer.state === "timeout" ? "timeout" : "failed", reasoning: answer.error ?? "" });
+			findings.push({ question: q.key, subject: q.subject, finding: answer.state === "timeout" ? "timeout" : "failed", reasoning: answer.error ?? "", type: q.type, ...(typeof answer.ms === "number" ? { ms: answer.ms } : {}) });
 		}
 		for (const id of q.ids ?? []) notJudged.push(id);
 	};
@@ -472,7 +485,7 @@ export function aggregate(input: AggregateInput): Judgement {
 				continue;
 			}
 			const named = Array.isArray(answer.output.in_scope) ? answer.output.in_scope.length : 0;
-			findings.push({ question: q.key, subject: q.subject, finding: `${named} of ${input.requirements.length}`, reasoning: text(answer.output.reasoning) });
+			findings.push({ question: q.key, subject: q.subject, finding: `${named} of ${input.requirements.length}`, reasoning: text(answer.output.reasoning), type: q.type, ...(typeof answer.ms === "number" ? { ms: answer.ms } : {}) });
 		} else if (q.type === "requirement") {
 			count.requirement += q.ids?.length ?? 0;
 			if (!answer || answer.state !== "ok" || !answer.output) {
@@ -493,7 +506,7 @@ export function aggregate(input: AggregateInput): Judgement {
 				const status = text(check.status) as RequirementStatus;
 				const reasoning = text(check.reasoning);
 				const missing = text(check.missing);
-				findings.push({ question: q.key, subject: id, finding: status, reasoning });
+				findings.push({ question: q.key, subject: id, finding: status, reasoning, type: q.type, ...(typeof answer.ms === "number" ? { ms: answer.ms } : {}) });
 				if (status === "satisfied") {
 					satisfied.push(id);
 					count.satisfied++;
@@ -528,7 +541,8 @@ export function aggregate(input: AggregateInput): Judgement {
 			count.usable++;
 			const finding = text(answer.output.finding);
 			const reasoning = text(answer.output.reasoning);
-			findings.push({ question: q.key, subject: q.subject, finding, reasoning });
+			const applicability = answer.output.applicability === "applies" || answer.output.applicability === "not_applicable" ? answer.output.applicability : undefined;
+			findings.push({ question: q.key, subject: q.subject, finding, reasoning, type: q.type, ...(typeof answer.ms === "number" ? { ms: answer.ms } : {}), ...(applicability ? { applicability } : {}) });
 			const gap = isRecord(answer.output.gap) ? answer.output.gap : undefined;
 			if (finding === "gap" && gap) {
 				count.auditGap++;
@@ -585,7 +599,7 @@ export function aggregate(input: AggregateInput): Judgement {
 		}
 		if (answer.state !== "ok" || !answer.output) {
 			failed.push({ question: key, error: answer.error ?? answer.state });
-			findings.push({ question: key, subject: "who has to act", finding: answer.state === "timeout" ? "timeout" : "failed", reasoning: answer.error ?? "" });
+			findings.push({ question: key, subject: "who has to act", finding: answer.state === "timeout" ? "timeout" : "failed", reasoning: answer.error ?? "", type: "owner_need", ...(typeof answer.ms === "number" ? { ms: answer.ms } : {}) });
 			continue;
 		}
 		const rows = Array.isArray(answer.output.items) ? answer.output.items.filter(isRecord) : [];
@@ -594,7 +608,7 @@ export function aggregate(input: AggregateInput): Judgement {
 			if (!row) continue;
 			const gap = gaps.find((g) => g.from === item.from);
 			if (!gap) continue;
-			findings.push({ question: key, subject: gap.from, finding: text(row.who), reasoning: text(row.why) });
+			findings.push({ question: key, subject: gap.from, finding: text(row.who), reasoning: text(row.why), type: "owner_need", ...(typeof answer.ms === "number" ? { ms: answer.ms } : {}) });
 			if (row.who === "owner") {
 				gaps = gaps.filter((g) => g !== gap);
 				owner.push({ question: clip(gap.title, 300), why: clip(text(row.why) || gap.purpose, 400), from: gap.from });
@@ -634,7 +648,8 @@ export function aggregate(input: AggregateInput): Judgement {
 export function storedFindings(findings: readonly Finding[], max = 64): Finding[] {
 	const weight = (f: Finding) => (["gap", "not_satisfied", "cannot_tell", "owner"].includes(f.finding) ? 0 : f.finding === "failed" || f.finding === "timeout" ? 1 : f.finding === "pending" ? 2 : 3);
 	return [...findings].sort((a, b) => weight(a) - weight(b)).slice(0, max)
-		.map((f) => ({ question: clip(f.question, 40), subject: clip(f.subject, 80), finding: clip(f.finding, 24), reasoning: clip(f.reasoning, weight(f) <= 1 ? 400 : 160) }));
+		.map((f) => ({ question: clip(f.question, 40), subject: clip(f.subject, 80), finding: clip(f.finding, 24), reasoning: clip(f.reasoning, weight(f) <= 1 ? 400 : 160),
+			...(f.type ? { type: f.type } : {}), ...(f.ms !== undefined ? { ms: f.ms } : {}), ...(f.applicability ? { applicability: f.applicability } : {}) }));
 }
 
 /** The judgement in the shape `applyVerdict(state, "stop", …)` and the stop hook read. */

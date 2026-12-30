@@ -168,7 +168,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelError, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, toolPreset, thinkingLevel,
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
-    slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode, goal, goalLoading,
+    slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, longWait, smartTodoSignal, subagents, planMode, goal, goalLoading,
     notices, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection,
     agentPhase,
@@ -203,6 +203,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   // derived from the server waitStartedAt stamp. Model output streaming
   // ends the wait even though the phase stays waiting_model.
   const waitElapsedMs = useWaitElapsed(agentRunning && agentPhase?.kind === "waiting_model" && !streamState.streamingMessage, agentPhase?.kind === "waiting_model" ? agentPhase.waitStartedAt : undefined);
+  // #212: elapsed for a long `wait` tool call, so the chat says how long
+  // the main loop has been parked and that a steer will interrupt it.
+  const longWaitElapsedMs = useWaitElapsed(longWait !== null, longWait?.startedAt);
 
   const isEmptyNew = isNew && messages.length === 0 && !streamState.isStreaming && !sessionBusy;
   const messageCwd = session?.cwd ?? newSessionCwd ?? undefined;
@@ -653,7 +656,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   const smartTodoStatusText = extensionStatuses.find((status) => status.key === SMART_TODO_UI_KEY)?.text ?? "";
   const smartTodoModel = useSmartTodoState({
     sessionId: smartTodoSessionId,
-    signal: `${smartTodoWidgetText}\u0000${smartTodoStatusText}\u0000${smartTodoNewest?.index ?? -1}`,
+    signal: `${smartTodoWidgetText}\u0000${smartTodoStatusText}\u0000${smartTodoNewest?.index ?? -1}\u0000${smartTodoSignal}`,
     active: sessionBusy,
     fallback: smartTodoNewest?.details,
   });
@@ -1164,6 +1167,41 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                 </>
               );
             })()}
+            {/* #212 optimistic steer / follow-up rows: visible from the send
+                tap (sending -> queued -> delivered), mirroring the queue
+                panel. Follow-ups state their after-current-turn semantics. */}
+            {!historyBrowsing && (pendingQueuedMessages ?? []).map((pending) => (
+              <div
+                key={pending.clientId}
+                data-testid="pending-queued-message"
+                data-status={pending.status}
+                data-kind={pending.kind}
+                style={{
+                  margin: "6px 0", padding: "8px 12px", borderRadius: 8, border: "1px dashed var(--border)",
+                  background: "var(--bg-panel)", fontSize: 13, color: "var(--text)", whiteSpace: "pre-wrap", overflowWrap: "break-word",
+                }}
+              >
+                <span style={{ fontSize: 10, fontFamily: "var(--font-mono)", textTransform: "uppercase", letterSpacing: 0.4, color: "var(--text-dim)" }}>
+                  {pending.kind === "steer" ? "steer" : "follow-up"} · {
+                    pending.status === "sending" ? "Sending…"
+                    : pending.status === "queued" ? (pending.kind === "steer" ? "Queued — interrupts the current turn" : "Queued — after the current turn")
+                    : pending.status === "delivered" ? "Delivered"
+                    : `Failed — restored to composer${pending.error ? `: ${pending.error}` : ""}`
+                  }
+                </span>
+                <div>{pending.text}</div>
+              </div>
+            ))}
+            {!historyBrowsing && longWait && (
+              <div
+                data-testid="wait-tool-status"
+                style={{ margin: "6px 0", padding: "8px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-panel)", fontSize: 13, color: "var(--text-muted)" }}
+              >
+                Waiting for a subagent or timer
+                {longWaitElapsedMs !== null && <span data-testid="wait-tool-elapsed" className="ml-1.5 tabular-nums">{formatWaitSeconds(longWaitElapsedMs)}s</span>}
+                {" "}— send a steer to interrupt.
+              </div>
+            )}
             {/* #175 idle recaps: ephemeral notices at the transcript tail,
                 stacked in arrival order. No sound, no scroll side-effects.
                 Height-bounded and scrollable: a long reply must not push the
@@ -1359,7 +1397,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
         {chatInputElement}
         <ExtensionStatusBar
           statuses={extensionStatuses.filter((status) => status.key !== SMART_TODO_UI_KEY)}
-          leading={smartTodoModel ? <SmartTodoStatus model={smartTodoModel} onPrefill={prefillComposer} /> : undefined}
+          leading={smartTodoModel ? <SmartTodoStatus model={smartTodoModel} sessionId={smartTodoSessionId} onPrefill={prefillComposer} /> : undefined}
         />
         {sessionTitleFooter}
       </div>

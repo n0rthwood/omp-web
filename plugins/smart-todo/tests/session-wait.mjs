@@ -135,7 +135,7 @@ async function start() {
   });
   await session.setModelTemporary(session.modelRegistry.find("scripted209", "fixture"));
   const runner = session.extensionRunner;
-  await runner.getCommand("smart-todo").handler("goal Make the probe run", runner.createContext());
+  await runner.getCommand("smart-todo").handler("goal Make the probe run --no-start", runner.createContext());
   const tool = session.getToolByName("smart_todo");
   const init = await tool.execute("init", { op: "init", items: [
     { ref: "a", title: "Run probe A", kind: "task", purpose: "Know whether probe A works" },

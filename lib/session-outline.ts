@@ -23,7 +23,10 @@ export interface SessionOutlineEntry {
    * #135 adds tool/write/wait taxonomy rows, title_change rows, and lists
    * every injected custom_message as system. All new fields are optional so
    * a new gateway UI tolerates old remote payloads. */
-  role: "user" | "assistant" | "summary" | "ask" | "subagent" | "system" | "tool" | "write" | "wait" | "title";
+  // #212: "progress" (smart-todo:progress heartbeat) and "owner"
+  // (smart-todo:owner decision cards) are Smart TODO rows, distinct from
+  // generic system injections; smart-todo:answer maps to "user".
+  role: "user" | "assistant" | "summary" | "ask" | "subagent" | "system" | "tool" | "write" | "wait" | "title" | "progress" | "owner";
   /** Bounded deterministic plain text, incl tool names if no text. */
   preview: string;
   timestamp: string;

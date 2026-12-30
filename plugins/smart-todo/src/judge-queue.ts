@@ -26,7 +26,7 @@ export type JudgeTier = "fast" | "deep";
 
 /** The tier a question runs on unless the job says otherwise. */
 export function tierOf(kind: JudgeKind, tier?: JudgeTier): JudgeTier {
-	return tier ?? (kind === "ledger" || kind === "scope" || kind === "requirement" || kind === "owner_need" || kind === "stop" ? "fast" : "deep");
+	return tier ?? (kind === "ledger" || kind === "scope" || kind === "requirement" || kind === "owner_need" || kind === "stop" || kind === "plan" || kind === "btw" ? "fast" : "deep");
 }
 
 /** What the host learns about one call besides the question. */

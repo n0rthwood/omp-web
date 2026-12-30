@@ -193,6 +193,8 @@ const EXTENSION_GATED_TYPES: Record<string, true> = {
   follow_up: true,
   get_commands: true,
   execute_slash_command: true,
+  smart_todo_answer: true,
+  smart_todo_start: true,
 };
 
 /**
@@ -421,6 +423,50 @@ interface OutboundResponse {
   command?: string;
   success?: boolean;
   data?: unknown;
+  error?: string;
+}
+
+interface SlashCommandOutcome {
+  handled: boolean;
+  output: string[];
+  prompt?: string;
+}
+
+/** #212: a steer / follow_up admission awaiting its SDK response. The web
+ *  wrapper rebuilds steer frames field by field, so the client identity
+ *  (clientId / promptId) never reaches the host; the admission is tracked
+ *  by the wire request id and the client reconciles by text + kind. */
+interface QueuedAdmission {
+  kind: "steer" | "follow_up";
+  message: string;
+  clientId?: string;
+  promptId?: string;
+  admittedAt: number;
+}
+
+/** #212: validate + render the Smart TODO owner-answer slash command.
+ *  Whitespace in the answer is collapsed to single spaces: the plugin
+ *  parses `/smart-todo answer <id> <text>` by splitting on whitespace, so
+ *  a newline would otherwise be indistinguishable from a space anyway and
+ *  a multi-line answer must not break the one-line command. */
+export function buildSmartTodoAnswerText(decisionId: unknown, answer: unknown): string {
+  if (typeof decisionId !== "string" || !decisionId.trim()) {
+    throw new Error("decisionId must be a non-empty string");
+  }
+  if (typeof answer !== "string" || !answer.trim()) {
+    throw new Error("answer must be a non-empty string");
+  }
+  const id = decisionId.trim();
+  if (/\s/.test(id)) throw new Error("decisionId must be a single token");
+  const text = answer.trim().replace(/\s+/g, " ");
+  return `/smart-todo answer ${id} ${text}`;
+}
+
+/** #212: the Smart TODO start command. Goal auto-start and an explicit
+ *  start both go through the extension handler (which owns triggerTurn);
+ *  the host only routes it and reports the state change. */
+export function buildSmartTodoStartText(): string {
+  return "/smart-todo start";
 }
 
 export interface WebCompat {
@@ -564,6 +610,12 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   const subagents = new RpcSubagentRegistry(options.subagentEventBus ?? options.eventBus, () => {});
   const subagentHistory = new Map<string, SubagentSnapshot>();
   const promptMeta = new Map<string, PromptMeta>();
+  // #212 steer / follow_up admissions, keyed by wire request id.
+  const queuedAdmissions = new Map<string, QueuedAdmission>();
+  // #212 long `wait` tool calls, keyed by toolCallId, for elapsed/status
+  // visibility. A steer aborts a waiting tool in the SDK; the resulting
+  // tool_execution_end is what flips the client from waiting to interrupted.
+  const waitToolStarts = new Map<string, number>();
   let autoTitleInFlight = false;
   let forceEmptySystemPrompt = false;
   let disposed = false;
@@ -1220,7 +1272,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     return String(text ?? "");
   }
 
-  async function executeSlashCommand(message: string): Promise<object> {
+  async function executeSlashCommand(message: string): Promise<SlashCommandOutcome> {
     const output: string[] = [];
     const result: AcpBuiltinSlashCommandResult = await executeAcpBuiltinSlashCommand(message, {
       session: session as never,
@@ -1422,9 +1474,49 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             return;
           }
           case "steer":
-          case "follow_up":
+          case "follow_up": {
+            if (typeof id === "string") {
+              queuedAdmissions.set(id, {
+                kind: type,
+                message: String(command.message ?? ""),
+                ...(typeof command.clientId === "string" && command.clientId ? { clientId: command.clientId } : {}),
+                ...(typeof command.promptId === "string" && command.promptId ? { promptId: command.promptId } : {}),
+                admittedAt: Date.now(),
+              });
+            }
             transport.forwardToSdk(frame);
             return;
+          }
+          case "smart_todo_answer": {
+            // #212: dedicated owner-answer command. The route pre-validates
+            // against the journal; this re-validates shape host-side, runs
+            // the extension command (which records the answer and resumes
+            // where appropriate), then broadcasts state-changed so every
+            // panel refetches immediately instead of on the next poll.
+            const text = buildSmartTodoAnswerText(command.decisionId, command.answer);
+            runHostCommand(id, type, async () => {
+              const result = await executeSlashCommand(text);
+              if (result.handled) {
+                transport.emitHostFrame({
+                  type: "smart-todo:state-changed",
+                  sessionId: session.sessionId,
+                  decisionId: String(command.decisionId).trim(),
+                });
+              }
+              return { handled: result.handled, decisionId: String(command.decisionId).trim() };
+            });
+            return;
+          }
+          case "smart_todo_start": {
+            runHostCommand(id, type, async () => {
+              const result = await executeSlashCommand(buildSmartTodoStartText());
+              if (result.handled) {
+                transport.emitHostFrame({ type: "smart-todo:state-changed", sessionId: session.sessionId });
+              }
+              return { handled: result.handled };
+            });
+            return;
+          }
 
           case "get_history_anchor":
             // #99: fresh atomic boundary for EACH browser subscription.
@@ -1682,6 +1774,32 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     const type = frame.type;
     if (typeof type !== "string") return;
 
+    // #212: long `wait` tool visibility. Steer already interrupts a waiting
+    // tool in the SDK (interruptible); the start/end frames are the only
+    // durable signal the client has that a wait is in flight and how long
+    // it ran, so surface them as host frames instead of leaving the chat
+    // with a bare running-tools label.
+    if (type === "tool_execution_start" || type === "tool_execution_end") {
+      const toolCallId = "toolCallId" in frame && typeof frame.toolCallId === "string" ? frame.toolCallId : undefined;
+      const toolName = "toolName" in frame && typeof frame.toolName === "string" ? frame.toolName : undefined;
+      if (toolCallId && toolName === "wait") {
+        if (type === "tool_execution_start") {
+          waitToolStarts.set(toolCallId, Date.now());
+          transport.emitHostFrame({ type: "host_wait_tool", status: "waiting", toolCallId, startedAt: waitToolStarts.get(toolCallId) });
+        } else {
+          const startedAt = waitToolStarts.get(toolCallId);
+          waitToolStarts.delete(toolCallId);
+          transport.emitHostFrame({
+            type: "host_wait_tool",
+            status: "ended",
+            toolCallId,
+            ...(startedAt !== undefined ? { startedAt, elapsedMs: Date.now() - startedAt } : {}),
+          });
+        }
+      }
+      return;
+    }
+
     if (type === "available_commands_update") {
       // Emitted after runRpcMode's initializeExtensions — the host's
       // extensions-bound signal (contract §2 ordering).
@@ -1748,6 +1866,25 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
 
     if (type === "response") {
       const response = frame as OutboundResponse;
+      // #212: steer / follow_up admissions resolve here. Broadcast the
+      // queue receipt so the optimistic client message flips sending ->
+      // queued (or failed) even if the queue_update frame is lost.
+      if ((response.command === "steer" || response.command === "follow_up")
+        && typeof response.id === "string") {
+        const admission = queuedAdmissions.get(response.id);
+        if (admission) {
+          queuedAdmissions.delete(response.id);
+          transport.emitHostFrame({
+            type: "queued_message_status",
+            kind: admission.kind,
+            status: response.success === true ? "queued" : "failed",
+            message: admission.message,
+            ...(admission.clientId ? { clientId: admission.clientId } : {}),
+            ...(admission.promptId ? { promptId: admission.promptId } : {}),
+            ...(response.success !== true && typeof response.error === "string" ? { error: response.error } : {}),
+          });
+        }
+      }
       const promptId = (response.command === "prompt" || response.command === "abort_and_prompt")
         && typeof response.id === "string" ? response.id : undefined;
       if (promptId !== undefined) {
@@ -1805,6 +1942,8 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     subagents.dispose();
     subagentHistory.clear();
     promptMeta.clear();
+    queuedAdmissions.clear();
+    waitToolStarts.clear();
   }
 
   return {

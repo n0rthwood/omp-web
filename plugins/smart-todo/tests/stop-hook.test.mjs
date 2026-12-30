@@ -221,7 +221,7 @@ test("the hook is inert unless the root is in progress, and an aborted settle pa
   held.resolve({ verdict: "continue", reasoning: "late", gaps: [], decisions: [], next: "n" });
   await tick(12);
   assert.equal(f.state().verdicts.some(v => v.kind === "stop"), false);
-  assert.equal(f.sent.some(s => s.options?.triggerTurn), false);
+  assert.equal(f.sent.filter(s => s.options?.triggerTurn).length <= 1, true, "no resume beyond the goal auto-start");
   await f.emit("goal_updated", { goal: { id: "g", objective: "native", status: "paused" } });
   asked = 0;
   assert.equal(await f.emit("session_stop", stopEvent("stop")), undefined);

@@ -210,10 +210,10 @@ test("report stores the bounded report and raises its caveats and discoveries as
 	}));
 	assert.equal(node(next, "t1.1").report.result, "4.7x slower");
 	const candidates = next.nodes.filter((n) => n.status === "candidate");
-	assert.deepEqual(candidates.map((n) => n.id), ["t1.3", "t1.4"]);
-	assert.ok(candidates.every((n) => n.origin === "report" && n.sourceNodeId === "t1.1" && n.purpose));
+	assert.deepEqual(candidates.map((n) => n.id), ["t1.1.1", "t1.1.2"]);
+	assert.ok(candidates.every((n) => n.origin === "report" && n.sourceNodeId === "t1.1" && n.purpose && n.parentId === "t1.1"));
 	assert.throws(() => agent(state, { op: "report", id: "t1.1", result: "x", evidence: "y" }), /report method is required/);
-	assert.throws(() => agent(next, { op: "report", id: "t1.3", result: "x", evidence: "y", method: "z" }), /decide it first/);
+	assert.throws(() => agent(next, { op: "report", id: "t1.1.1", result: "x", evidence: "y", method: "z" }), /decide it first/);
 });
 
 test("req_add and req_met maintain the ledger", () => {
@@ -260,14 +260,14 @@ test("invariant: the reducer never mutates its input, also when it throws", () =
 	const state = withCandidate().state;
 	const before = snapshot(state);
 	agent(state, { op: "add", title: "x" });
-	agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: true }] });
+	agent(state, { op: "decide", decisions: [{ id: "t1.1.1", accept: true }] });
 	applyReport(state, "t1.2", { result: "r", caveats: ["new one"] }, LIMITS);
-	verdict(state, "triage", { items: [{ id: "t1.3", verdict: "required", purpose: "p" }], reasoning: "r" });
+	verdict(state, "triage", { items: [{ id: "t1.1.1", verdict: "required", purpose: "p" }], reasoning: "r" });
 	verdict(state, "stop", { verdict: "continue", gaps: [{ title: "g", purpose: "p" }], reasoning: "r" });
 	registerDispatch(state, { title: "d" }, LIMITS);
 	chargeSpend(state, { inputTokens: 1 });
 	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "x" }));
-	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: true }, { id: "t2", accept: true }] }));
+	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.1.1", accept: true }, { id: "t2", accept: true }] }));
 	assert.equal(snapshot(state), before);
 });
 
@@ -372,51 +372,51 @@ test("invariant: a plugin root completes only when nothing blocks completion", (
 
 test("invariant: decide rejects without a reason, drops with the rationale, and accepts to pending", () => {
 	const state = withCandidate().state;
-	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: false }] }), /rejecting requires a reason/);
+	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.1.1", accept: false }] }), /rejecting requires a reason/);
 	assert.throws(() => agent(state, { op: "decide", decisions: [] }), /non-empty array/);
 	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.1", accept: true }] }), /not candidate\/proposed/);
-	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: true }, { id: "t1.3", accept: true }] }), /duplicate decision/);
-	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.3" }] }), /accept must be a boolean/);
-	const rejected = checked(agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: false, reason: "x86 numbers are not needed" }] }));
-	assert.equal(node(rejected, "t1.3").status, "dropped");
-	assert.equal(node(rejected, "t1.3").rationale, "x86 numbers are not needed");
-	const accepted = checked(agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: true }] }));
-	assert.equal(node(accepted, "t1.3").status, "pending");
+	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.1.1", accept: true }, { id: "t1.1.1", accept: true }] }), /duplicate decision/);
+	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t1.1.1" }] }), /accept must be a boolean/);
+	const rejected = checked(agent(state, { op: "decide", decisions: [{ id: "t1.1.1", accept: false, reason: "x86 numbers are not needed" }] }));
+	assert.equal(node(rejected, "t1.1.1").status, "dropped");
+	assert.equal(node(rejected, "t1.1.1").rationale, "x86 numbers are not needed");
+	const accepted = checked(agent(state, { op: "decide", decisions: [{ id: "t1.1.1", accept: true }] }));
+	assert.equal(node(accepted, "t1.1.1").status, "pending");
 });
 
 test("invariant: decide is one batch — a parent and its child together, all or nothing", () => {
 	let state = applyReport(tree(), "t2", { result: "r", caveats: ["Stage timing unknown", "Engine precision unknown"] }, LIMITS).state;
-	// t3 and t4 are candidates under the root; triage nests t4 under t3.
+	// Candidates nest under their source task t2; triage nests t2.2 under t2.1.
 	const triaged = verdict(state, "triage", {
 		items: [
-			{ id: "t3", verdict: "required", kind: "subgoal", purpose: "Find the slow stage" },
-			{ id: "t4", verdict: "required", parentId: "t3", purpose: "Rule out FP32" },
+			{ id: "t2.1", verdict: "required", kind: "subgoal", purpose: "Find the slow stage" },
+			{ id: "t2.2", verdict: "required", parentId: "t2.1", purpose: "Rule out FP32" },
 		],
 		reasoning: "r",
 	});
 	state = triaged.state;
-	assert.equal(node(state, "t3.1").status, "proposed");
-	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t3.1", accept: true }] }), /decide its parent t3 first/);
-	const both = checked(agent(state, { op: "decide", decisions: [{ id: "t3.1", accept: true }, { id: "t3", accept: true }] }));
-	assert.deepEqual([node(both, "t3").status, node(both, "t3.1").status], ["pending", "pending"]);
-	const cascade = checked(agent(state, { op: "decide", decisions: [{ id: "t3", accept: false, reason: "out of scope" }] }));
-	assert.deepEqual([node(cascade, "t3").status, node(cascade, "t3.1").status], ["dropped", "dropped"]);
-	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t3", accept: false, reason: "no" }, { id: "t3.1", accept: true }] }), /cannot decide t3\.1/);
+	assert.equal(node(state, "t2.1.1").status, "proposed");
+	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t2.1.1", accept: true }] }), /decide its parent t2\.1 first/);
+	const both = checked(agent(state, { op: "decide", decisions: [{ id: "t2.1.1", accept: true }, { id: "t2.1", accept: true }] }));
+	assert.deepEqual([node(both, "t2.1").status, node(both, "t2.1.1").status], ["pending", "pending"]);
+	const cascade = checked(agent(state, { op: "decide", decisions: [{ id: "t2.1", accept: false, reason: "out of scope" }] }));
+	assert.deepEqual([node(cascade, "t2.1").status, node(cascade, "t2.1.1").status], ["dropped", "dropped"]);
+	assert.throws(() => agent(state, { op: "decide", decisions: [{ id: "t2.1", accept: false, reason: "no" }, { id: "t2.1.1", accept: true }] }), /cannot decide t2\.1\.1/);
 });
 
 test("invariant: candidate and proposed nodes cannot be worked on before decide", () => {
 	const state = withCandidate().state;
 	for (const params of [
-		{ op: "start", id: "t1.3" },
-		{ op: "focus", id: "t1.3" },
-		{ op: "done", id: "t1.3", evidence: "e" },
-		{ op: "block", id: "t1.3", rationale: "r" },
+		{ op: "start", id: "t1.1.1" },
+		{ op: "focus", id: "t1.1.1" },
+		{ op: "done", id: "t1.1.1", evidence: "e" },
+		{ op: "block", id: "t1.1.1", rationale: "r" },
 	]) assert.throws(() => agent(state, params), /decide first/, params.op);
-	assert.throws(() => agent(state, { op: "add", parentId: "t1.3", title: "child" }), /parent t1\.3 is candidate \(decide it first\)/);
-	const proposed = verdict(state, "triage", { items: [{ id: "t1.3", verdict: "required", purpose: "p" }], reasoning: "r" }).state;
-	assert.throws(() => agent(proposed, { op: "start", id: "t1.3" }), /it is proposed/);
-	assert.throws(() => agent(proposed, { op: "add", parentId: "t1.3", title: "child" }), /is proposed \(decide it first\)/);
-	assert.deepEqual(openWork(proposed).undecided, ["t1.3"]);
+	assert.throws(() => agent(state, { op: "add", parentId: "t1.1.1", title: "child" }), /parent t1\.1\.1 is candidate \(decide it first\)/);
+	const proposed = verdict(state, "triage", { items: [{ id: "t1.1.1", verdict: "required", purpose: "p" }], reasoning: "r" }).state;
+	assert.throws(() => agent(proposed, { op: "start", id: "t1.1.1" }), /it is proposed/);
+	assert.throws(() => agent(proposed, { op: "add", parentId: "t1.1.1", title: "child" }), /is proposed \(decide it first\)/);
+	assert.deepEqual(openWork(proposed).undecided, ["t1.1.1"]);
 });
 
 test("invariant: a requirement cannot be met while one of its nodes is open", () => {
@@ -451,22 +451,22 @@ test("invariant: owner-check work is closed by the owner, not by the agent or th
 // applyReport / registerDispatch
 // ---------------------------------------------------------------------------
 
-test("applyReport places candidates beside a task and under a subgoal, de-duplicated", () => {
+test("applyReport places candidates under their source task and under a subgoal, de-duplicated", () => {
 	const first = withCandidate();
 	checked(first.state);
-	assert.deepEqual(first.candidates, ["t1.3"]);
-	assert.equal(node(first.state, "t1.3").parentId, "t1", "a task's findings become its siblings");
-	assert.equal(node(first.state, "t1.3").title, "5060 side not broken down");
+	assert.deepEqual(first.candidates, ["t1.1.1"]);
+	assert.equal(node(first.state, "t1.1.1").parentId, "t1.1", "a task's findings become its children");
+	assert.equal(node(first.state, "t1.1.1").title, "5060 side not broken down");
 	const again = applyReport(first.state, "t1.2", {
 		result: "r", caveats: ["  5060 SIDE not\tbroken down ", "Run 5060 benchmark"], discoveries: ["Thermal throttling", "thermal  throttling"],
 	}, LIMITS);
-	assert.deepEqual(again.candidates, ["t1.4"], "existing titles and in-batch repeats are skipped");
-	assert.equal(node(again.state, "t1.4").title, "Thermal throttling");
+	assert.deepEqual(again.candidates, ["t1.2.1"], "existing titles and in-batch repeats are skipped");
+	assert.equal(node(again.state, "t1.2.1").title, "Thermal throttling");
 	const onSubgoal = applyReport(first.state, "t1", { result: "r", discoveries: ["Need an arm64 CI runner"] }, LIMITS);
 	assert.equal(node(onSubgoal.state, onSubgoal.candidates[0]).parentId, "t1");
 	const onRoot = applyReport(first.state, "t0", { result: "r", discoveries: ["Licence check"] }, LIMITS);
 	assert.equal(node(onRoot.state, onRoot.candidates[0]).parentId, "t0");
-	const rejected = agent(first.state, { op: "decide", decisions: [{ id: "t1.3", accept: false, reason: "no" }] });
+	const rejected = agent(first.state, { op: "decide", decisions: [{ id: "t1.1.1", accept: false, reason: "no" }] });
 	assert.deepEqual(applyReport(rejected, "t1.1", { result: "r", caveats: ["5060 side not broken down"] }, LIMITS).candidates, [], "a rejected finding is not raised again");
 });
 
@@ -499,7 +499,7 @@ test("applyReport keeps as many candidates as the node cap allows and never thro
 	const state = tree(); // 5 nodes
 	const report = { result: "r", caveats: ["c1", "c2", "c3"], discoveries: ["d1", "d2"] };
 	const tight = applyReport(state, "t1.1", report, { maxNodes: 7, maxDepth: 5 });
-	assert.deepEqual(tight.candidates, ["t1.3", "t1.4"]);
+	assert.deepEqual(tight.candidates, ["t1.1.1", "t1.1.2"]);
 	assert.equal(tight.state.nodes.length, 7);
 	const full = applyReport(state, "t1.1", report, { maxNodes: 5, maxDepth: 5 });
 	assert.deepEqual(full.candidates, []);
@@ -605,30 +605,30 @@ test("triage verdict: required becomes proposed, not_required is dropped with th
 	const base = applyReport(tree(), "t1.1", { result: "r", caveats: ["A finding", "B finding", "C finding"] }, LIMITS).state;
 	const result = verdict(base, "triage", {
 		items: [
-			{ id: "t1.3", verdict: "required", title: "Per-stage breakdown", kind: "subgoal", purpose: "Locate the slow stage", acceptance: "ms per stage", serves: ["R1", "R7"], reasoning: "needed" },
-			{ id: "t1.4", verdict: "not_required", reasoning: "Already covered by t1.2" },
-			{ id: "t1.5", verdict: "owner", reasoning: "Costs a new board", question: "Buy an Orin NX?", options: ["buy", "skip"] },
+			{ id: "t1.1.1", verdict: "required", title: "Per-stage breakdown", kind: "subgoal", purpose: "Locate the slow stage", acceptance: "ms per stage", serves: ["R1", "R7"], reasoning: "needed" },
+			{ id: "t1.1.2", verdict: "not_required", reasoning: "Already covered by t1.2" },
+			{ id: "t1.1.3", verdict: "owner", reasoning: "Costs a new board", question: "Buy an Orin NX?", options: ["buy", "skip"] },
 		],
 		reasoning: "Overall.",
 	}, { subject: "t1.1" });
 	const state = checked(result.state);
-	const proposed = node(state, "t1.3");
+	const proposed = node(state, "t1.1.1");
 	assert.deepEqual(
 		[proposed.status, proposed.title, proposed.kind, proposed.purpose, proposed.acceptance, proposed.serves, proposed.verdictId, proposed.origin],
 		["proposed", "Per-stage breakdown", "subgoal", "Locate the slow stage", "ms per stage", ["R1"], "v2", "report"],
 	);
-	assert.deepEqual([node(state, "t1.4").status, node(state, "t1.4").rationale], ["dropped", "Already covered by t1.2"]);
-	assert.equal(node(state, "t1.5").status, "blocked");
+	assert.deepEqual([node(state, "t1.1.2").status, node(state, "t1.1.2").rationale], ["dropped", "Already covered by t1.2"]);
+	assert.equal(node(state, "t1.1.3").status, "blocked");
 	assert.deepEqual(
 		(({ question, why, options, nodeId, status }) => ({ question, why, options, nodeId, status }))(decision(state, "d1")),
-		{ question: "Buy an Orin NX?", why: "Costs a new board", options: ["buy", "skip"], nodeId: "t1.5", status: "open" },
+		{ question: "Buy an Orin NX?", why: "Costs a new board", options: ["buy", "skip"], nodeId: "t1.1.3", status: "open" },
 	);
 	assert.deepEqual(result.applied, [
-		"triage t1.3: required → proposed",
-		"triage t1.4: not required → dropped",
-		"triage t1.5: owner → blocked, filed owner decision d1",
+		"triage t1.1.1: required → proposed",
+		"triage t1.1.2: not required → dropped",
+		"triage t1.1.3: owner → blocked, filed owner decision d1",
 	]);
-	assert.deepEqual(result.dropped, ["triage t1.3: serves R7 is unknown (ignored)"]);
+	assert.deepEqual(result.dropped, ["triage t1.1.1: serves R7 is unknown (ignored)"]);
 	const record = state.verdicts.at(-1);
 	assert.deepEqual([record.subject, record.conclusion], ["t1.1", "1 required, 1 not required, 1 for the owner"]);
 });
@@ -637,33 +637,33 @@ test("triage verdict skips invalid items and the items that depend on them, and 
 	const base = applyReport(tree(), "t1.1", { result: "r", caveats: ["A finding", "B finding", "C finding", "D finding", "E finding"] }, LIMITS).state;
 	const result = verdict(base, "triage", {
 		candidates: [
-			{ id: "t1.3", verdict: "required", parentId: "t9", purpose: "p" },
-			{ id: "t1.4", verdict: "required", parentId: "t1.3", purpose: "p" },
-			{ id: "t1.5", verdict: "maybe" },
-			{ id: "t1.6", verdict: "required", parentId: "t2", title: "Moved under parity" },
-			{ id: "t1.7", verdict: "required", parentId: "t1.5" },
+			{ id: "t1.1.1", verdict: "required", parentId: "t9", purpose: "p" },
+			{ id: "t1.1.2", verdict: "required", parentId: "t1.1.1", purpose: "p" },
+			{ id: "t1.1.3", verdict: "maybe" },
+			{ id: "t1.1.4", verdict: "required", parentId: "t2", title: "Moved under parity" },
+			{ id: "t1.1.5", verdict: "required", parentId: "t1.1.3" },
 			{ id: "t7.7", verdict: "required" },
 			{ id: "t1.1", verdict: "not_required", reasoning: "x" },
-			{ id: "t1.6", verdict: "not_required", reasoning: "x" },
+			{ id: "t1.1.4", verdict: "not_required", reasoning: "x" },
 			{ verdict: "required" },
 		],
 		reasoning: "r",
 	});
 	const state = checked(result.state);
 	assert.deepEqual(result.dropped, [
-		"triage t1.5: invalid verdict",
+		"triage t1.1.3: invalid verdict",
 		"triage t7.7: unknown node",
 		"triage t1.1: node is in_progress, not a candidate".replace("in_progress", node(base, "t1.1").status),
-		"triage t1.6: duplicate item",
+		"triage t1.1.4: duplicate item",
 		"triage #9: item needs an id",
-		"triage t1.3: unknown parent t9",
-		"triage t1.4: parent t1.3 was skipped or not required",
-		"triage t1.7: parent t1.5 was skipped",
+		"triage t1.1.1: unknown parent t9",
+		"triage t1.1.2: parent t1.1.1 was skipped or not required",
+		"triage t1.1.5: parent t1.1.3 was skipped",
 	]);
-	assert.deepEqual(result.applied, ["triage t1.6: required → proposed as t2.1 under t2"]);
-	assert.deepEqual(["t1.3", "t1.4", "t1.5", "t1.7"].map((id) => node(state, id).status), ["candidate", "candidate", "candidate", "candidate"]);
+	assert.deepEqual(result.applied, ["triage t1.1.4: required → proposed as t2.1 under t2"]);
+	assert.deepEqual(["t1.1.1", "t1.1.2", "t1.1.3", "t1.1.5"].map((id) => node(state, id).status), ["candidate", "candidate", "candidate", "candidate"]);
 	// Ids encode the parent: the moved candidate is re-issued, its old id retires.
-	assert.deepEqual([node(state, "t1.6").status, node(state, "t1.6").rationale], ["dropped", "moved to t2.1 by triage v2"]);
+	assert.deepEqual([node(state, "t1.1.4").status, node(state, "t1.1.4").rationale], ["dropped", "moved to t2.1 by triage v2"]);
 	const moved = node(state, "t2.1");
 	assert.deepEqual([moved.status, moved.title, moved.sourceNodeId, moved.origin, moved.verdictId], ["proposed", "Moved under parity", "t1.1", "report", "v2"]);
 });
@@ -672,21 +672,21 @@ test("triage verdict resolves parents inside the batch in any order and rejects 
 	const base = applyReport(tree(), "t2", { result: "r", caveats: ["A finding", "B finding", "C finding", "D finding"] }, LIMITS).state;
 	const result = verdict(base, "triage", {
 		items: [
-			{ id: "t4", verdict: "required", parentId: "t3" },
-			{ id: "t3", verdict: "required", kind: "subgoal", purpose: "group" },
-			{ id: "t5", verdict: "required", parentId: "t6" },
-			{ id: "t6", verdict: "required", parentId: "t5" },
+			{ id: "t2.2", verdict: "required", parentId: "t2.1" },
+			{ id: "t2.1", verdict: "required", kind: "subgoal", purpose: "group" },
+			{ id: "t2.3", verdict: "required", parentId: "t2.4" },
+			{ id: "t2.4", verdict: "required", parentId: "t2.3" },
 		],
 		reasoning: "r",
 	});
 	const state = checked(result.state);
-	assert.deepEqual(result.applied, ["triage t3: required → proposed", "triage t4: required → proposed as t3.1 under t3"]);
-	assert.deepEqual(result.dropped, ["triage t5: circular parent reference", "triage t6: circular parent reference"]);
-	assert.equal(node(state, "t3.1").status, "proposed");
+	assert.deepEqual(result.applied, ["triage t2.1: required → proposed", "triage t2.2: required → proposed as t2.1.1 under t2.1"]);
+	assert.deepEqual(result.dropped, ["triage t2.3: circular parent reference", "triage t2.4: circular parent reference"]);
+	assert.equal(node(state, "t2.1.1").status, "proposed");
 	assert.throws(() => verdict(base, "triage", "nope"), /must be an object/);
-	const noReason = verdict(base, "triage", { items: [{ id: "t3", verdict: "not_required" }] });
-	assert.deepEqual(noReason.dropped, ["triage t3: reasoning is required to drop a candidate"]);
-	assert.equal(node(noReason.state, "t3").status, "candidate");
+	const noReason = verdict(base, "triage", { items: [{ id: "t2.1", verdict: "not_required" }] });
+	assert.deepEqual(noReason.dropped, ["triage t2.1: reasoning is required to drop a candidate"]);
+	assert.equal(node(noReason.state, "t2.1").status, "candidate");
 });
 
 test("acceptance verdict: achieved completes the node without meeting its requirements", () => {
@@ -719,12 +719,12 @@ test("acceptance verdict: not achieved keeps the node open and turns gaps into p
 	}, { subject: "t1.1" });
 	const state = checked(result.state);
 	assert.equal(node(state, "t1.1").status, "in_progress");
-	const gap = node(state, "t1.3");
+	const gap = node(state, "t1.1.1");
 	assert.deepEqual(
 		[gap.status, gap.origin, gap.parentId, gap.verdictId, gap.purpose, gap.acceptance, gap.serves],
-		["proposed", "judge", "t1", "v2", "Measure what production runs", "10 min warm run", ["R1"]],
+		["proposed", "judge", "t1.1", "v2", "Measure what production runs", "10 min warm run", ["R1"]],
 	);
-	assert.deepEqual(result.applied, ["acceptance t1.1 gap 1: proposed t1.3 under t1", "acceptance t1.1 owner: filed owner decision d1"]);
+	assert.deepEqual(result.applied, ["acceptance t1.1 gap 1: proposed t1.1.1 under t1.1", "acceptance t1.1 owner: filed owner decision d1"]);
 	assert.deepEqual(result.dropped, [
 		"acceptance t1.1 gap 2: gap purpose is required",
 		"acceptance t1.1 gap 3: kind must be subgoal or task",
@@ -757,9 +757,9 @@ test("acceptance verdict refuses to close what is not closable and records why",
 	const contradictory = verdict(base, "acceptance", { achieved: true, reasoning: "r", gaps: [{ title: "Still missing", purpose: "p" }] }, { subject: "t2" });
 	assert.equal(node(contradictory.state, "t2").status, "pending");
 	assert.match(contradictory.dropped[0], /achieved=true contradicts/);
-	assert.equal(node(contradictory.state, "t3").status, "proposed");
+	assert.equal(node(contradictory.state, "t2.1").status, "proposed");
 	const candidate = withCandidate().state;
-	assert.match(verdict(candidate, "acceptance", { achieved: true, reasoning: "r" }, { subject: "t1.3" }).dropped[0], /node is candidate, not accepted yet/);
+	assert.match(verdict(candidate, "acceptance", { achieved: true, reasoning: "r" }, { subject: "t1.1.1" }).dropped[0], /node is candidate, not accepted yet/);
 });
 
 test("stop verdict: continue proposes gaps, with refs and dependent items", () => {
@@ -854,17 +854,17 @@ test("verdicts are a ring of the newest 12 with monotonic ids and bounded reason
 // ---------------------------------------------------------------------------
 
 test("openWork and completionBlockers name everything that is still open, by id", () => {
-	let state = withCandidate().state; // t1.1 in_progress, t1.3 candidate
+	let state = withCandidate().state; // t1.1 in_progress, t1.1.1 candidate
 	state = agent(state, { op: "block", id: "t1.2", rationale: "no access" });
 	state = agent(state, { op: "done", id: "t2", evidence: "e" });
 	state = agent(state, { op: "owner", question: "Buy a board?", why: "cost" });
 	assert.deepEqual(openWork(state), {
-		nodes: ["t1", "t1.1", "t1.2"], undecided: ["t1.3"], requirements: ["R1", "R2"], decisions: ["d1"],
+		nodes: ["t1", "t1.1", "t1.2"], undecided: ["t1.1.1"], requirements: ["R1", "R2"], decisions: ["d1"],
 	});
 	assert.deepEqual(completionBlockers(state), [
 		'requirement R1 is not met: "Find a way to switch to Jetson"',
 		'requirement R2 is not met: "Results must match the 5060"',
-		'node t1.3 is candidate and undecided (accept or reject it with decide): "5060 side not broken down"',
+		'node t1.1.1 is candidate and undecided (accept or reject it with decide): "5060 side not broken down"',
 		'node t1 is pending: "Benchmark both platforms"',
 		'node t1.1 is in_progress: "Run Jetson benchmark"',
 		'node t1.2 is blocked: "Run 5060 benchmark"',
@@ -1013,21 +1013,22 @@ test("recap shows the ledger, the focus branch, undecided nodes, decisions and t
 	state = agent(state, { op: "req_met", id: "R2", evidence: "parity ok", nodes: ["t2"] });
 	state = agent(state, { op: "owner", question: "Buy an <Orin>?", why: "cost", nodeId: "t1" });
 	const before = state;
-	state = verdict(state, "triage", { items: [{ id: "t1.3", verdict: "required", purpose: "Know where the 5060 spends time" }], reasoning: "r" }, { subject: "t1.1" }).state;
+	state = verdict(state, "triage", { items: [{ id: "t1.1.1", verdict: "required", purpose: "Know where the 5060 spends time" }], reasoning: "r" }, { subject: "t1.1" }).state;
 	const text = recap(state, before);
 	assert.ok(bytes(text) <= MAX_RECAP_BYTES);
 	const lines = text.split("\n");
 	assert.equal(lines[0], `[Smart TODO rev ${state.revision}]`);
 	assert.equal(lines[1], 'Goal: "Evaluate moving joysort2026 to Jetson"');
-	assert.equal(lines[2], 'Changes: proposed t1.3 "5060 side not broken down"');
-	assert.equal(lines[3], "Requirements (1 open, 1 met, 0 waived):");
-	assert.equal(lines[4], '  ○ R1 open "Find a way to switch to Jetson"', "open requirements come first");
-	assert.equal(lines[5], '  ✓ R2 met "Results must match the 5060"');
+	assert.equal(lines[2], 'Changes: proposed t1.1.1 "5060 side not broken down"');
+	assert.match(lines[3], /^Mainline: "Evaluate moving joysort2026 to Jetson" \(BTW side-track: 0 entries/);
+	assert.equal(lines[4], "Requirements (1 open, 1 met, 0 waived):");
+	assert.equal(lines[5], '  ○ R1 open "Find a way to switch to Jetson"', "open requirements come first");
+	assert.equal(lines[6], '  ✓ R2 met "Results must match the 5060"');
 	assert.ok(text.includes('  ▶ t1.1 "Run Jetson benchmark"'), "the focus branch is expanded");
 	assert.ok(text.includes('○ t1 "Benchmark both platforms" 0/3 done, 1 undecided  (purpose: "Know the real gap")'));
 	assert.ok(text.includes('Focus: t1 "Benchmark both platforms"'));
 	assert.ok(text.includes("Undecided (accept or reject each with decide):"));
-	assert.ok(text.includes('  ! t1.3 proposed "5060 side not broken down" — purpose "Know where the 5060 spends time"'));
+	assert.ok(text.includes('  ! t1.1.1 proposed "5060 side not broken down" — purpose "Know where the 5060 spends time"'));
 	assert.ok(text.includes('  d1 "Buy an &lt;Orin&gt;?" (node t1)'));
 	assert.ok(text.includes('Latest verdict: v2 triage on "t1.1": "1 required, 0 not required, 0 for the owner"'));
 	assert.equal(recap(state, state).includes("Changes:"), false);
@@ -1106,7 +1107,7 @@ test("renderFull is the uncapped tree and ledger for judge materials", () => {
 		'▶ t1.1 [task, in_progress, by agent] "Run Jetson benchmark"',
 		'report result: "Jetson is 4.7x slower"',
 		'report caveat: "5060 side not broken down"',
-		'? t1.3 [task, candidate, by report, from t1.1] "5060 side not broken down"',
+		'? t1.1.1 [task, candidate, by report, from t1.1] "5060 side not broken down"',
 		'✗ t2 [task, dropped, by agent] "Check result parity"',
 		'rationale: "merged into t1"',
 		'd1 [answered] "Buy a board?"',
@@ -1121,9 +1122,9 @@ test("parameters is the v2 tool schema with only op required", () => {
 	assert.deepEqual(parameters.required, ["op"]);
 	assert.equal(parameters.additionalProperties, false);
 	assert.deepEqual([...parameters.properties.op.enum].sort(), [
-		"add", "answer", "block", "decide", "done", "drop", "focus", "init", "note", "owner", "reopen", "report", "req_add", "req_met", "start", "view",
+		"add", "answer", "block", "btw_add", "btw_answer", "btw_promote", "decide", "done", "drop", "focus", "init", "note", "owner", "reopen", "report", "req_add", "req_met", "start", "view",
 	]);
-	for (const key of ["items", "decisions", "serves", "purpose", "acceptance", "ownerCheck", "caveats", "discoveries", "quote", "source", "nodes", "options", "answer"]) {
+	for (const key of ["items", "decisions", "serves", "purpose", "acceptance", "ownerCheck", "caveats", "discoveries", "quote", "source", "nodes", "options", "answer", "question", "model"]) {
 		assert.ok(key in parameters.properties, key);
 	}
 	assert.equal(JSON.stringify(parameters).includes("confirm"), false);
@@ -1156,18 +1157,19 @@ test("scenario: 'Jetson is 4.7x slower' cannot end the goal while the owner's pu
 		caveats: ["5060 side not broken down"], discoveries: [], ref: "call_bench",
 	}, LIMITS);
 	state = reported.state;
-	assert.deepEqual(reported.candidates, ["t2"]);
-	assert.equal(node(state, "t2").status, "candidate");
+	assert.deepEqual(reported.candidates, ["t1.1"]);
+	assert.equal(node(state, "t1.1").status, "candidate");
 
-	// v1 failure mode: the task finished, so the agent wants to stop.
-	state = agent(state, { op: "done", id: "t1", evidence: "benchmark ran: 4.7x slower" });
-	assert.ok(completionBlockers(state).some((line) => line.startsWith("node t2 is candidate")));
-	assert.throws(() => agent(state, { op: "start", id: "t2" }), /decide first/);
+	// v1 failure mode: the task finished, so the agent wants to stop — but the
+	// candidate nests under t1 now, so the level cannot close over it.
+	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "benchmark ran: 4.7x slower" }), /open descendants t1\.1 \(candidate\)/);
+	assert.ok(completionBlockers(state).some((line) => line.startsWith("node t1.1 is candidate")));
+	assert.throws(() => agent(state, { op: "start", id: "t1.1" }), /decide first/);
 
 	// Triage: the breakdown is required; the stop judge adds the optimization study.
 	const triage = verdict(state, "triage", {
 		items: [{
-			id: "t2", verdict: "required", title: "Per-stage breakdown on both platforms",
+			id: "t1.1", verdict: "required", title: "Per-stage breakdown on both platforms",
 			purpose: "Without the per-stage split nobody knows which stage to optimize", acceptance: "ms per stage on Jetson and 5060", serves: ["R1"],
 			reasoning: "4.7x end-to-end says nothing about where the time goes.",
 		}],
@@ -1181,39 +1183,41 @@ test("scenario: 'Jetson is 4.7x slower' cannot end the goal while the owner's pu
 		gaps: [{ title: "Optimization study", kind: "subgoal", purpose: "Find a way to make Jetson fast enough to switch", acceptance: "A measured option list", serves: ["R1"] }],
 	});
 	state = stop.state;
-	assert.deepEqual(stop.applied, ["stop gap 1: proposed t3 under t0"]);
+	assert.deepEqual(stop.applied, ["stop gap 1: proposed t2 under t0"]);
 	assert.deepEqual(state.nodes.filter((n) => n.status === "proposed").map((n) => n.title), ["Per-stage breakdown on both platforms", "Optimization study"]);
-	assert.deepEqual(openWork(state), { nodes: [], undecided: ["t2", "t3"], requirements: ["R1", "R2"], decisions: [] });
+	assert.deepEqual(openWork(state), { nodes: ["t1"], undecided: ["t1.1", "t2"], requirements: ["R1", "R2"], decisions: [] });
 
 	// The agent holds the goal: it accepts both.
-	state = agent(state, { op: "decide", decisions: [{ id: "t2", accept: true }, { id: "t3", accept: true }] });
-	assert.deepEqual([node(state, "t2").status, node(state, "t3").status], ["pending", "pending"]);
+	state = agent(state, { op: "decide", decisions: [{ id: "t1.1", accept: true }, { id: "t2", accept: true }] });
+	assert.deepEqual([node(state, "t1.1").status, node(state, "t2").status], ["pending", "pending"]);
 	assert.deepEqual(completionBlockers(state), [
 		'requirement R1 is not met: "Find a way to switch to Jetson"',
 		'requirement R2 is not met: "Results must match the 5060"',
-		'node t2 is pending: "Per-stage breakdown on both platforms"',
-		'node t3 is pending: "Optimization study"',
+		'node t1 is in_progress: "Benchmark the pipeline on Jetson"',
+		'node t1.1 is pending: "Per-stage breakdown on both platforms"',
+		'node t2 is pending: "Optimization study"',
 	]);
 
 	// Work happens; requirements cannot be claimed ahead of their nodes.
-	assert.throws(() => agent(state, { op: "req_met", id: "R1", evidence: "plan exists", nodes: ["t3"] }), /cannot be met while its nodes are open/);
-	state = agent(state, { op: "start", id: "t2" });
-	state = agent(state, { op: "done", id: "t2", evidence: "decode 61% of Jetson time; inference at parity" });
-	state = agent(state, { op: "add", parentId: "t3", title: "Hardware decode + FP16 engine", serves: ["R1"] });
+	assert.throws(() => agent(state, { op: "req_met", id: "R1", evidence: "plan exists", nodes: ["t2"] }), /cannot be met while its nodes are open/);
+	state = agent(state, { op: "start", id: "t1.1" });
+	state = agent(state, { op: "done", id: "t1.1", evidence: "decode 61% of Jetson time; inference at parity" });
+	state = agent(state, { op: "done", id: "t1", evidence: "breakdown measured on both platforms" });
+	state = agent(state, { op: "add", parentId: "t2", title: "Hardware decode + FP16 engine", serves: ["R1"] });
 	state = agent(state, { op: "add", title: "Parity check on 500 frames", serves: ["R2"] });
-	state = agent(state, { op: "done", id: "t3.1", evidence: "1.3x slower after NVDEC + FP16" });
-	assert.equal(node(state, "t3").status, "pending", "the level is not closed by its last task");
-	const accepted = verdict(state, "acceptance", { achieved: true, method_ok: true, reasoning: "A measured, workable way to switch exists.", gaps: [] }, { subject: "t3" });
+	state = agent(state, { op: "done", id: "t2.1", evidence: "1.3x slower after NVDEC + FP16" });
+	assert.equal(node(state, "t2").status, "pending", "the level is not closed by its last task");
+	const accepted = verdict(state, "acceptance", { achieved: true, method_ok: true, reasoning: "A measured, workable way to switch exists.", gaps: [] }, { subject: "t2" });
 	state = accepted.state;
-	assert.equal(node(state, "t3").status, "completed");
+	assert.equal(node(state, "t2").status, "completed");
 	assert.deepEqual(completionBlockers(state), [
 		'requirement R1 is not met: "Find a way to switch to Jetson"',
 		'requirement R2 is not met: "Results must match the 5060"',
-		'node t4 is pending: "Parity check on 500 frames"',
+		'node t3 is pending: "Parity check on 500 frames"',
 	]);
-	state = agent(state, { op: "req_met", id: "R1", evidence: "NVDEC + FP16 brings Jetson to 1.3x", nodes: ["t2", "t3"] });
-	state = agent(state, { op: "done", id: "t4", evidence: "500/500 frames identical" });
-	state = agent(state, { op: "req_met", id: "R2", evidence: "500/500 frames identical", nodes: ["t4"] });
+	state = agent(state, { op: "req_met", id: "R1", evidence: "NVDEC + FP16 brings Jetson to 1.3x", nodes: ["t1.1", "t2"] });
+	state = agent(state, { op: "done", id: "t3", evidence: "500/500 frames identical" });
+	state = agent(state, { op: "req_met", id: "R2", evidence: "500/500 frames identical", nodes: ["t3"] });
 	checked(state);
 	assert.deepEqual(completionBlockers(state), []);
 	assert.deepEqual(openWork(state), { nodes: [], undecided: [], requirements: [], decisions: [] });

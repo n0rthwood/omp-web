@@ -186,7 +186,7 @@ async function background(reportText) {
   });
   await f.emit("message_end", { message: { role: "custom", customType: "async-result", content: `<system-notice>\nBackground job Bench has completed.\n${envelope("Bench", reportText)}\n</system-notice>` } });
   await tick(20);
-  return { f, seen, kinds: () => seen.map(s => s[0]).filter(k => k !== "ledger") };
+  return { f, seen, kinds: () => seen.map(s => s[0]).filter(k => k !== "ledger" && k !== "plan") };
 }
 
 test("review#2: the brief asks for a compact summary block FIRST and says the rest may be lost", async () => {
@@ -536,7 +536,7 @@ test("review#8: the stop hook never continues a session in plan mode (journal en
 // ---------------------------------------------------------------------------
 
 test("review#9: a `steps` spawn (task.steps schema) is bound like a `task` spawn: brief on the last step, report stored on the node", async () => {
-  assert.deepEqual(taskItems({ agent: "task", steps: ["node:t1 build it", "measure it"], solutionSpace: "" }), [{ index: 0, task: "node:t1 build it\nmeasure it", steps: 2 }]);
+  assert.deepEqual(taskItems({ agent: "task", steps: ["node:t1 build it", "measure it"], solutionSpace: "" }), [{ index: 0, task: "node:t1 build it\nmeasure it", agent: "task", steps: 2 }]);
   assert.deepEqual(taskItems({ context: "c", tasks: [{ name: "Ada", agent: "task", steps: ["a"], solutionSpace: "" }, { agent: "task", steps: [1] }, { agent: "task", task: "b" }] }).map(i => [i.index, i.task]), [[0, "a"], [2, "b"]]);
   const rewritten = rewriteTaskInput({ agent: "task", steps: ["one", "two"] }, new Map([[0, "\n---\n[Smart TODO brief — node:t1]"]]));
   assert.deepEqual(rewritten.steps, ["one", "two\n\n---\n[Smart TODO brief — node:t1]"]);

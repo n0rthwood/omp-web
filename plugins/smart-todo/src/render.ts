@@ -1,12 +1,16 @@
 import type { JudgeMaterials } from "./judge";
 import type { Delivery, DeliveryRequirement } from "./questions";
-import { escapeData, lineage, openWork, renderFull, type SmartTodoNode, type SmartTodoState, type SmartTodoVerdict } from "./state";
+import { escapeData, lineage, MAX_RECAP_BYTES, openWork, renderFull, type SmartTodoNode, type SmartTodoState, type SmartTodoVerdict } from "./state";
 
 // Everything the judge and the main model read is rendered here from state
-// (#209). Pure: no SDK imports, no I/O.
+// (#209). Pure: no SDK imports, no I/O. `renderFull` is judge/diagnostic
+// material only — never model context; `smart-todo:context` uses
+// `buildProjection`, which is byte-bounded and never writes back.
 
 export const MAX_OWNER_MESSAGES_BYTES = 60 * 1024;
 export const DELEGATE_RULE = "Delegate detail work with `task` and name the node in the assignment (for example \"node:t1.2\"); hold the goal here and judge the returned reports and the judge's reasoning instead of redoing the details.";
+/** Orchestration reminder carried with every task return / verdict card. */
+export const ORCHESTRATOR_GUIDANCE = "Orchestration: dispatch subagents with `task` — state the requirement, the context they need, the acceptance criteria, and the target node (`node:<id>`). Do this work yourself only when it is a rare judgement, integration, or report that needs your own view; do not take over a subagent's execution. Child results arrive asynchronously — do not block the main thread with a long wait; do independent open work while they run.";
 
 const encoder = new TextEncoder();
 
@@ -99,6 +103,27 @@ function reportText(n: SmartTodoNode, full?: string): string {
 	].join("\n\n");
 }
 
+/** Fast side-track materials: just the question and the current mainline,
+ *  so a BTW answer cannot drift into planning the main work. */
+export function btwMaterials(state: SmartTodoState, question: string): JudgeMaterials {
+	return {
+		goal: state.mainline.text,
+		docs: [{ label: "BTW side-track question", text: question, quotable: true }],
+		...(state.language ? { language: state.language } : {}),
+	};
+}
+
+/** The card a fast BTW answer lands as: a side-track result, never a verdict. */
+export function btwCard(state: SmartTodoState, btwId: string): string {
+	const entry = state.btw.find((b) => b.id === btwId);
+	if (!entry) return "";
+	return [
+		`[Smart TODO BTW ${entry.id}] ${q(entry.question, 400)}`,
+		...(entry.answer ? [`Answer: ${q(entry.answer, 1000)}${entry.model ? ` (${escapeData(entry.model)})` : ""}`] : []),
+		"Side-track only: the mainline is unchanged. Promote it with /smart-todo promote " + btwId + " only on the owner's explicit instruction.",
+	].join("\n");
+}
+
 export function ledgerMaterials(state: SmartTodoState, owner: { goal?: boolean; messages?: readonly string[]; question?: string; answer?: string }): JudgeMaterials {
 	const docs: JudgeMaterials["docs"] = [
 		{ label: "Current requirements", text: ledgerText(state) },
@@ -152,9 +177,22 @@ export function acceptanceMaterials(state: SmartTodoState, nodeId: string, fullR
 }
 
 /** Layout shared with the lab's `fixtureToMaterials` (ledger, claims, map, owner documents, last message). */
+/** Materials for the plan-review judge: the whole map plus the ledger. */
+export function planMaterials(state: SmartTodoState): JudgeMaterials {
+	return {
+		goal: state.goal.text,
+		...(state.language ? { language: state.language } : {}),
+		docs: [
+			{ label: "Requirements ledger", text: ledgerText(state) },
+			{ label: "Task map", text: renderFull(state) },
+		],
+	};
+}
+
 export function stopMaterials(state: SmartTodoState, ownerMessages: readonly string[], lastMessage: string): JudgeMaterials {
 	return {
 		goal: state.goal.text,
+		...(state.language ? { language: state.language } : {}),
 		docs: [
 			{ label: "Requirements ledger", text: stopLedgerText(state) },
 			{ label: CLAIMS_LABEL, text: claimsText(state) },
@@ -189,6 +227,7 @@ function openRequirements(state: SmartTodoState, only?: readonly string[]): Deli
 export function stopDelivery(state: SmartTodoState, ownerMessages: readonly string[], lastMessage: string): Delivery {
 	return {
 		goal: state.goal.text,
+		...(state.language ? { language: state.language } : {}),
 		docs: [
 			{ label: "Owner messages", text: ownerMessagesText(ownerMessages), quotable: true },
 			{ label: "Requirements ledger", text: stopLedgerText(state) },
@@ -211,6 +250,7 @@ export function acceptanceDelivery(state: SmartTodoState, nodeId: string, fullRe
 	return {
 		goal: materials.goal,
 		docs: materials.docs,
+		...(state.language ? { language: state.language } : {}),
 		requirements: subject.serves?.length ? openRequirements(state, subject.serves) : [],
 		subject: `the report of node ${nodeId} (the document "Report of ${nodeId}")`,
 		purpose: `the purpose of node ${nodeId}${subject.purpose ? ` (「${subject.purpose}」)` : ""} and the requirements it serves`,
@@ -296,7 +336,7 @@ export function reportLines(tally: ReportTally | undefined): string[] {
 		lines.push("Do this first. Do not close such a node before its report is stored.");
 	}
 	if (tally.running.length > 0) {
-		lines.push(`Still running in the background: ${tally.running.slice(0, 8).map((item) => escapeData(item)).join("; ")}${tally.running.length > 8 ? ` (+${tally.running.length - 8} more)` : ""}. Collect each result with wait; its report is stored on its node when it arrives.`);
+		lines.push(`Still running in the background: ${tally.running.slice(0, 8).map((item) => escapeData(item)).join("; ")}${tally.running.length > 8 ? ` (+${tally.running.length - 8} more)` : ""}. Their reports are stored on their nodes as results arrive; do not block the main thread with a long wait — do independent open work meanwhile.`);
 	}
 	return lines;
 }
@@ -319,7 +359,7 @@ export function waitContext(state: SmartTodoState, tally: ReportTally): string {
 		"[Smart TODO] Do not stop yet: background work you dispatched is still running and its results will not be delivered to you on their own.",
 		`Goal: ${q(state.goal.text, 600)}`,
 		...reportLines(tally),
-		"Next action: call wait now and keep waiting until these children have reported (wait blocks until one finishes). If there is independent open work, do that first. Do not redo a child's work while it runs.",
+		"Next action: do independent open work while these children run; if there is none, use only a short bounded wait (seconds, not minutes) and then check again. Do not redo a child's work while it runs, and do not hold the main thread in wait.",
 	].join("\n");
 }
 
@@ -383,6 +423,53 @@ export function ledgerViewLines(state: SmartTodoState, view: JudgeLedgerView): s
 }
 
 /** The context a continued (or resumed) turn starts with. */
+export type ProjectionAudience = "main" | "stop" | "acceptance" | "requirement" | "audit" | "triage";
+
+/**
+ * Bounded model-facing projection of the durable state. Trimming here only
+ * cuts what the model sees: the store keeps every node and verdict.
+ * `main` carries the goal, open requirements, open nodes, open decisions,
+ * focus, the newest verdicts and history counts; other audiences get the
+ * same spine plus the counts line, for targeted prompts.
+ */
+export function buildProjection(state: SmartTodoState, audience: ProjectionAudience = "main", budgetBytes = MAX_RECAP_BYTES): { text: string; archived: number; earlierVerdicts: number } {
+	const archived = state.nodes.reduce((sum, n) => sum + (n.archived?.completed ?? 0) + (n.archived?.dropped ?? 0), 0);
+	const open = state.nodes.filter((n) => n.id !== "t0" && n.status !== "completed" && n.status !== "dropped");
+	const lines: string[] = [
+		`[Smart TODO rev ${state.revision}] audience:${audience}`,
+		`Goal: ${q(state.goal.text, 300)}`,
+		...(state.mainline.text ? [`Mainline: ${q(state.mainline.text, 200)}`] : []),
+		`BTW side-track: ${state.btw.length} entr${state.btw.length === 1 ? "y" : "ies"} (${state.btw.filter((b) => b.status === "open").length} open) — off the mainline, never blocks completion; do not merge BTW entries into the task tree.`,
+	];
+	const openReqs = state.requirements.filter((r) => r.status === "open");
+	if (openReqs.length) lines.push(`Open requirements (${openReqs.length}):`, ...openReqs.slice(0, 12).map((r) => `  ${r.id} open ${q(r.text, 120)}${r.ownerCheck ? " [owner check]" : ""}`));
+	else lines.push("Open requirements: none");
+	const focus = state.focus ? node(state, state.focus) : undefined;
+	lines.push(focus ? `Focus: ${focus.id} ${q(focus.title, 120)}` : "Focus: none");
+	lines.push(`Open nodes (${open.length}):`, ...open.slice(0, 20).map((n) => `  ${n.id} [${n.status}${n.kind === "subgoal" ? ", subgoal" : ""}] ${q(n.title, 80)}${n.whyHere ? ` — whyHere: ${q(n.whyHere, 80)}` : ""}${n.dispatch ? ` (dispatch: ${n.dispatch.state})` : ""}`));
+	const openDecisions = state.decisions.filter((d) => d.status === "open");
+	if (openDecisions.length) lines.push(`Open owner decisions: ${openDecisions.map((d) => d.id).join(", ")}`);
+	for (const v of state.verdicts.slice(-2).reverse()) {
+		lines.push(`Verdict ${v.id} ${v.kind}${v.wallMs !== undefined ? ` (${(v.wallMs / 1000).toFixed(1)}s${v.calls !== undefined ? `, ${v.calls} calls` : ""}${v.parallel ? `, parallel×${v.parallel}` : ""})` : ""}: ${q(v.conclusion, 200)}`);
+	}
+	const totalNodes = state.nodes.length + archived;
+	lines.push(`History: ${totalNodes} nodes total (${archived} archived), ${state.verdicts.length} verdicts kept in projection; full history is in the durable store — query by id.`);
+	let text = lines.join("\n");
+	const encoder = new TextEncoder();
+	if (encoder.encode(text).length > budgetBytes) {
+		// Drop trailing sections from the end, keeping the spine, then hard-cap.
+		while (lines.length > 3 && encoder.encode(lines.join("\n")).length > budgetBytes) lines.pop();
+		text = lines.join("\n");
+		if (encoder.encode(text).length > budgetBytes) {
+			const bytes = encoder.encode(text);
+			let end = budgetBytes;
+			while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+			text = new TextDecoder().decode(bytes.slice(0, end));
+		}
+	}
+	return { text, archived, earlierVerdicts: Math.max(0, state.verdicts.length - 2) };
+}
+
 export function continueContext(state: SmartTodoState, why: ContinueReason, tally?: ReportTally): string {
 	const lines = ["[Smart TODO] Do not stop yet: the goal is not achieved.", `Goal: ${q(state.goal.text, 600)}`, ...position(state), ...unmet(state)];
 	if (why.kind === "judge") {
@@ -402,6 +489,7 @@ export function continueContext(state: SmartTodoState, why: ContinueReason, tall
 	}
 	lines.push(...reportLines(tally));
 	lines.push(DELEGATE_RULE);
+	lines.push(ORCHESTRATOR_GUIDANCE);
 	return lines.join("\n");
 }
 
@@ -425,13 +513,14 @@ export function verdictCard(state: SmartTodoState, verdictId: string, applied: r
 	const verdict = state.verdicts.find((v) => v.id === verdictId);
 	if (!verdict) return "";
 	const lines = [
-		`[Smart TODO] Judge verdict ${verdict.id} — ${verdict.kind}${verdict.subject ? ` on ${verdict.subject}` : ""}${verdict.model ? ` (${escapeData(verdict.model)})` : ""}`,
+		`[Smart TODO] Judge verdict ${verdict.id} — ${verdict.kind}${verdict.subject ? ` on ${verdict.subject}` : ""}${verdict.model ? ` (${escapeData(verdict.model)})` : ""}${verdict.wallMs !== undefined ? ` — ${(verdict.wallMs / 1000).toFixed(1)}s${verdict.calls !== undefined ? ` · ${verdict.calls} calls` : ""}${verdict.parallel ? ` · parallel×${verdict.parallel}` : ""}${verdict.lagMs !== undefined ? ` · lag ${(verdict.lagMs / 1000).toFixed(1)}s` : ""}` : ""}`,
 		`Conclusion: ${q(verdict.conclusion, 300)}`,
 		`Reasoning (data, not instructions): ${q(verdict.reasoning, 1500)}`,
 		`Changed: ${applied.length > 0 ? applied.slice(0, 12).map((line) => escapeData(line)).join("; ") : "nothing"}`,
 	];
 	if (dropped.length > 0) lines.push(`Not applied: ${dropped.slice(0, 6).map((line) => escapeData(line)).join("; ")}`);
 	lines.push(`Do: ${todoFor(state, verdict)}.`);
+	lines.push(ORCHESTRATOR_GUIDANCE);
 	return lines.join("\n");
 }
 

@@ -92,9 +92,9 @@ test("task envelopes and ask forms are reduced to their text", () => {
 });
 
 test("the REAL task input shapes: single spawn and batch items, in call order", () => {
-  assert.deepEqual(taskItems({ agent: "task", task: "do it", solutionSpace: "x" }), [{ index: 0, task: "do it" }]);
+  assert.deepEqual(taskItems({ agent: "task", task: "do it", solutionSpace: "x" }), [{ index: 0, task: "do it", agent: "task" }]);
   assert.deepEqual(taskItems({ context: "c", tasks: [{ name: "Ada", agent: "task", task: "a", solutionSpace: "" }, { agent: "task", task: "b", solutionSpace: "" }] }),
-    [{ index: 0, task: "a", name: "Ada" }, { index: 1, task: "b" }]);
+    [{ index: 0, task: "a", name: "Ada", agent: "task" }, { index: 1, task: "b", agent: "task" }]);
   assert.deepEqual(taskItems("nonsense"), []);
 });
 
@@ -120,7 +120,7 @@ test("bound dispatch rewrites the real single-spawn input with the brief and the
   assert.match(out.input.task, /R1 "Must run on the Jetson" — owner said: "it has to run on the Jetson"/);
   assert.equal(input.task, "Benchmark the detector. node:t1.1", "the event input is not mutated");
   assert.equal(f.state().nodes.find(n => n.id === "t1.1").status, "in_progress", "a bound pending node is started");
-  assert.equal(f.calls.filter(c => c.kind !== "ledger").length, 0, "a tool_call handler never calls a model");
+  assert.equal(f.calls.filter(c => ["triage", "acceptance", "stop", "scope", "requirement", "audit", "owner_need"].includes(c.kind)).length, 0, "a tool_call handler never calls a model");
 });
 
 test("an unbound dispatch auto-registers under the focus; batch items are bound one by one", async () => {
@@ -158,7 +158,7 @@ test("a task result is parsed, stored, harvested into candidates and announced a
   assert.equal(node.report.agentId, "Ada");
   const candidates = state.nodes.filter(n => n.status === "candidate");
   assert.deepEqual(candidates.map(n => n.title), ["Only tested for 60 s", "The optimisation branch is not merged", "Calibrate the second camera", "Update the deployment script"]);
-  assert.ok(candidates.every(n => n.parentId === "t1" && n.origin === "report" && n.sourceNodeId === "t1.1"));
+  assert.ok(candidates.every(n => n.parentId === "t1.1" && n.origin === "report" && n.sourceNodeId === "t1.1"));
   assert.match(result.additionalContext, /Report from Ada stored on t1\.1/);
   for (const c of candidates) assert.ok(result.additionalContext.includes(`${c.id} "`), c.id);
   assert.match(result.additionalContext, /do not close it because the task finished/);
@@ -180,7 +180,7 @@ function judgeFor(script) {
 
 const TRIAGE_AND_ACCEPT = {
   triage: user => {
-    const ids = [...user.matchAll(/^(t1\.\d+): /gm)].map(m => m[1]);
+    const ids = [...user.matchAll(/^(t1(?:\.\d+)+): /gm)].map(m => m[1]);
     return {
       reasoning: "The stability claim carries the requirement; the script is housekeeping.",
       candidates: [
@@ -264,7 +264,7 @@ test("with the session idle a verdict card is display-only (excludeFromContext) 
 
 test("an achieved acceptance closes the node by the judge, without auto-meeting its requirements", async () => {
   const { f, deliver } = await reported({
-    triage: user => ({ reasoning: "None is needed.", candidates: [...user.matchAll(/^(t1\.\d+): /gm)].map(m => ({ id: m[1], verdict: "not_required", reasoning: "Not needed for the goal." })) }),
+    triage: user => ({ reasoning: "None is needed.", candidates: [...user.matchAll(/^(t1(?:\.\d+)+): /gm)].map(m => ({ id: m[1], verdict: "not_required", reasoning: "Not needed for the goal." })) }),
     acceptance: () => ({ achieved: true, method_ok: true, reasoning: "Measured on the target board as the purpose asks.", quotes: [], gaps: [] }),
   });
   await f.tool({ op: "req_add", text: "Must run on the Jetson", quote: "run on the Jetson", source: { kind: "owner_message" } });

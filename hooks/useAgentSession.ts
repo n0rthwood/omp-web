@@ -159,6 +159,123 @@ export interface QueuedMessages {
 function normalizeQueuedMessages(q?: { steering?: string[]; followUp?: string[] } | null): QueuedMessages {
   return { steering: q?.steering ?? [], followUp: q?.followUp ?? [] };
 }
+
+// #212: optimistic steer / follow-up lifecycle. A queued message is visible
+// in the chat from the send tap (sending), flips to queued on the host's
+// admission receipt, to delivered when its user message_end lands, and to
+// failed when the queue call rejects (the composer text is restored then).
+// The web wrapper rebuilds steer frames field by field, so no client id
+// round-trips; receipts and queue state are reconciled by text + kind, and
+// prompt-path queued prompts by promptId.
+export type QueuedDeliveryKind = "steer" | "followUp";
+export type PendingQueuedStatus = "sending" | "queued" | "delivered" | "failed";
+
+export interface PendingQueuedMessage {
+  clientId: string;
+  promptId?: string;
+  kind: QueuedDeliveryKind;
+  text: string;
+  status: PendingQueuedStatus;
+  createdAt: number;
+  error?: string;
+}
+
+export function createPendingQueuedMessage(
+  kind: QueuedDeliveryKind,
+  text: string,
+  clientId: string,
+  promptId?: string,
+): PendingQueuedMessage {
+  return { clientId, ...(promptId ? { promptId } : {}), kind, text, status: "sending", createdAt: Date.now() };
+}
+
+export function transitionPendingQueued(
+  list: PendingQueuedMessage[],
+  clientId: string,
+  status: PendingQueuedStatus,
+  error?: string,
+): PendingQueuedMessage[] {
+  if (!list.some((entry) => entry.clientId === clientId)) return list;
+  return list.map((entry) => entry.clientId === clientId
+    ? { ...entry, status, ...(error ? { error } : {}) }
+    : entry);
+}
+
+export function removePendingQueued(list: PendingQueuedMessage[], clientId: string): PendingQueuedMessage[] {
+  return list.some((entry) => entry.clientId === clientId)
+    ? list.filter((entry) => entry.clientId !== clientId)
+    : list;
+}
+
+/** Earliest still-undelivered entry matching text (+ kind when given). */
+function firstOpenPending(
+  list: PendingQueuedMessage[],
+  text: string,
+  kind?: QueuedDeliveryKind,
+): PendingQueuedMessage | undefined {
+  return list.find((entry) => entry.text === text
+    && (entry.status === "sending" || entry.status === "queued")
+    && (kind === undefined || entry.kind === kind));
+}
+
+/** Reconcile optimistic entries against server queue state (queue_update /
+ *  get_state / SSE reconnect): entries the server still holds are queued,
+ *  entries it no longer holds but that have not been delivered yet stay
+ *  visible as sending until their message_end (or a state refresh) settles
+ *  them. Server texts with no local entry are seeded as recovered queued
+ *  messages so a page refresh does not lose the queue view. */
+export function reconcilePendingQueuedWithQueue(
+  list: PendingQueuedMessage[],
+  queue: QueuedMessages,
+): PendingQueuedMessage[] {
+  const held: Array<{ kind: QueuedDeliveryKind; text: string }> = [
+    ...queue.steering.map((text) => ({ kind: "steer" as const, text })),
+    ...queue.followUp.map((text) => ({ kind: "followUp" as const, text })),
+  ];
+  let next = list;
+  for (const entry of list) {
+    if ((entry.status === "sending" || entry.status === "queued")
+      && held.some((h) => h.kind === entry.kind && h.text === entry.text)) {
+      next = transitionPendingQueued(next, entry.clientId, "queued");
+    }
+  }
+  for (let i = 0; i < held.length; i++) {
+    const h = held[i];
+    const already = next.filter((entry) => entry.kind === h.kind && entry.text === h.text
+      && (entry.status === "sending" || entry.status === "queued")).length;
+    const want = held.slice(0, i + 1).filter((x) => x.kind === h.kind && x.text === h.text).length;
+    if (already < want) {
+      const clientId = `recovered:${h.kind}:${i}:${h.text}`;
+      next = [...next, createPendingQueuedMessage(h.kind, h.text, clientId)];
+      next = transitionPendingQueued(next, clientId, "queued");
+    }
+  }
+  return next;
+}
+
+/** Mark the earliest open entry for a delivered user message as delivered. */
+export function markPendingQueuedDelivered(
+  list: PendingQueuedMessage[],
+  text: string,
+  promptId?: string,
+): PendingQueuedMessage[] {
+  const byId = promptId ? list.find((entry) => entry.promptId === promptId
+    && (entry.status === "sending" || entry.status === "queued")) : undefined;
+  const target = byId ?? firstOpenPending(list, text);
+  return target ? transitionPendingQueued(list, target.clientId, "delivered") : list;
+}
+
+/** Apply a host `queued_message_status` receipt (by id, else text + kind). */
+export function applyQueuedMessageStatus(
+  list: PendingQueuedMessage[],
+  status: { clientId?: string; promptId?: string; kind: QueuedDeliveryKind; text: string; state: "queued" | "failed"; error?: string },
+): PendingQueuedMessage[] {
+  const byId = (status.clientId && list.find((e) => e.clientId === status.clientId))
+    ?? (status.promptId && list.find((e) => e.promptId === status.promptId))
+    ?? firstOpenPending(list, status.text, status.kind);
+  if (!byId) return list;
+  return transitionPendingQueued(list, byId.clientId, status.state, status.error);
+}
 // State refreshes contain only live SDK entries; merge terminal frames into a bounded history.
 const MAX_SUBAGENT_HISTORY = 128;
 
@@ -732,6 +849,31 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [extensionStatuses, setExtensionStatuses] = useState<ExtensionStatusItem[]>([]);
   const [extensionWidgets, setExtensionWidgets] = useState<ExtensionWidgetItem[]>([]);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessages>({ steering: [], followUp: [] });
+  // #212 optimistic steer / follow-up entries (chat-visible, not journaled
+  // until delivered). Also seeded from server queue state on refresh.
+  const [pendingQueuedMessages, setPendingQueuedMessages] = useState<PendingQueuedMessage[]>([]);
+  // #212 long `wait` tool in flight (elapsed shown in the chat; a steer
+  // aborts it in the SDK and the host's ended frame clears this).
+  const [longWait, setLongWait] = useState<{ toolCallId: string; startedAt: number } | null>(null);
+  // #212 Smart TODO state-changed epoch; ChatWindow folds it into the
+  // panel refetch signal so an answer refreshes panels immediately.
+  const [smartTodoSignal, setSmartTodoSignal] = useState(0);
+  const pendingQueuedRef = useRef<PendingQueuedMessage[]>([]);
+  pendingQueuedRef.current = pendingQueuedMessages;
+  // #212: delivered / failed optimistic rows are transient — the journal
+  // copy now renders in the transcript, and failures also restore the text
+  // to the composer plus a notice — so drop the optimistic row shortly after.
+  useEffect(() => {
+    const timers: number[] = [];
+    for (const [status, delayMs] of [["delivered", 1500], ["failed", 4000]] as const) {
+      const ids = new Set(pendingQueuedMessages.filter((entry) => entry.status === status).map((entry) => entry.clientId));
+      if (ids.size === 0) continue;
+      timers.push(window.setTimeout(() => {
+        setPendingQueuedMessages((current) => current.filter((entry) => !ids.has(entry.clientId)));
+      }, delayMs));
+    }
+    return () => timers.forEach((timer) => clearTimeout(timer));
+  }, [pendingQueuedMessages]);
   const [subagents, setSubagents] = useState<SubagentSnapshot[]>([]);
   const [planMode, setPlanMode] = useState<WebPlanModeInfo | null>(null);
   const [goal, setGoal] = useState<GoalModeState | null>(null);
@@ -1098,6 +1240,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setHistoryLoading(false);
   }, []);
 
+  // #212: every server queue observation goes through here: the queue panel
+  // gets the authoritative text lists and the optimistic chat entries are
+  // reconciled (sending -> queued, recovery seeding after a refresh).
+  const applyQueuedMessages = useCallback((queue: QueuedMessages) => {
+    setQueuedMessages(queue);
+    setPendingQueuedMessages((current) => reconcilePendingQueuedWithQueue(current, queue));
+  }, []);
+
   // Metadata-only outline (#104): one bounded request per durable change, never
   // per streamed token. In-flight calls coalesce into a single trailing reload.
   const loadOutline = useCallback(async () => {
@@ -1405,7 +1555,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (liveState.extensionWidgets !== undefined) setExtensionWidgets(liveState.extensionWidgets ?? []);
           if (liveState.planMode !== undefined) setPlanMode(liveState.planMode ?? null);
           applyGoalFromState(liveState);
-          if (liveState.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
+          if (liveState.queuedMessages !== undefined) applyQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
           if (liveState.subagents !== undefined) setSubagents((current) => mergeSubagentSnapshots(current, liveState.subagents ?? []));
         } else if (!agentState.running) {
           // Journal-only session: no host state will ever arrive, so stop
@@ -1413,7 +1563,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // The value stays as-is; a Refresh (`goal get`) brings the host
           // up and restores the authoritative state.
           setGoalLoading(false);
-          setQueuedMessages({ steering: [], followUp: [] });
+          applyQueuedMessages({ steering: [], followUp: [] });
         }
         return agentState;
       } catch (e) {
@@ -2609,7 +2759,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // would otherwise leave the "Stop compaction" UI stuck. No state
       // (wrapper destroyed) means nothing is compacting.
       setIsCompacting(state?.isCompacting ?? false);
-      setQueuedMessages(normalizeQueuedMessages(state?.queuedMessages));
+      applyQueuedMessages(normalizeQueuedMessages(state?.queuedMessages));
       if (state?.contextUsage !== undefined) setContextUsage(state.contextUsage ?? null);
       if (state?.tokensPerSecond !== undefined) setTokensPerSecond(state.tokensPerSecond ?? null);
       setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
@@ -2765,7 +2915,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               }
               // Aborted turns can leave messages queued in pi (delivered with the
               // next turn); dead wrapper (no state) means the queue is gone.
-              setQueuedMessages(normalizeQueuedMessages(d.state?.queuedMessages));
+              applyQueuedMessages(normalizeQueuedMessages(d.state?.queuedMessages));
             })
             .catch(() => {});
         }
@@ -2792,6 +2942,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // submission is settled and the UI stage is left to the main prompt.
           if (typeof event.streamingBehavior === "string") {
             confirmPrompt(event);
+            // #212: a queued prompt-path message delivered -> its optimistic
+            // chat row settles to delivered and drops once journaled.
+            if (typeof event.promptId === "string") {
+              const promptId = event.promptId;
+              setPendingQueuedMessages((current) => markPendingQueuedDelivered(current, "", promptId));
+            }
             break;
           }
           const runId = promptRunIdRef.current;
@@ -2818,6 +2974,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       case "prompt_error":
         addNotice({ type: "error", message: (event.errorMessage as string | undefined) ?? "Command failed" });
+        if (typeof event.streamingBehavior === "string" && typeof event.promptId === "string") {
+          const promptId = event.promptId;
+          const errorMessage = typeof event.errorMessage === "string" ? event.errorMessage : undefined;
+          setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "failed", errorMessage));
+          if (sessionIdRef.current) void loadOutline();
+        }
         restoreRejectedPrompt(event);
         break;
       case "host_wait_timing": {
@@ -2965,6 +3127,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             return nextMessages === prev.messages ? prev : { messages: nextMessages, entryIds: prev.entryIds };
           });
         }
+        if (completed && completed.role === "user") {
+          // #212: a delivered steer / follow-up settles its optimistic row.
+          const deliveredText = extractMessageText(completed);
+          if (deliveredText) {
+            setPendingQueuedMessages((current) => markPendingQueuedDelivered(current, deliveredText));
+          }
+        }
         const sid = sessionIdRef.current;
         if (sid) void refreshContextUsage(sid);
         // Durable completion: refresh the outline so mid-turn entries are
@@ -3081,7 +3250,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "queue_update":
-        setQueuedMessages({
+        applyQueuedMessages({
           steering: [...((event.steering as string[] | undefined) ?? [])],
           followUp: [...((event.followUp as string[] | undefined) ?? [])],
         });
@@ -3159,11 +3328,54 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           }
         }
         break;
+      case "queued_message_status": {
+        // #212: host admission receipt for steer / follow_up.
+        const kind = event.kind === "follow_up" ? "followUp" : event.kind === "steer" ? "steer" : undefined;
+        if (kind && typeof event.message === "string") {
+          const clientId = typeof event.clientId === "string" ? event.clientId : undefined;
+          const promptId = typeof event.promptId === "string" ? event.promptId : undefined;
+          const message = event.message;
+          const state = event.status === "failed" ? "failed" : "queued";
+          const error = typeof event.error === "string" ? event.error : undefined;
+          setPendingQueuedMessages((current) => applyQueuedMessageStatus(current, {
+            ...(clientId ? { clientId } : {}),
+            ...(promptId ? { promptId } : {}),
+            kind,
+            text: message,
+            state,
+            ...(error ? { error } : {}),
+          }));
+          if (event.status === "failed") {
+            const sid = sessionIdRef.current;
+            if (sid) void loadOutline();
+          }
+        }
+        break;
+      }
+      case "host_wait_tool": {
+        // #212: a long `wait` tool started/ended. Steer interrupts it in
+        // the SDK; the ended frame is the interrupt confirmation.
+        if (typeof event.toolCallId === "string") {
+          if (event.status === "waiting" && typeof event.startedAt === "number") {
+            setLongWait({ toolCallId: event.toolCallId, startedAt: event.startedAt });
+          } else if (event.status === "ended") {
+            setLongWait((current) => (current?.toolCallId === event.toolCallId ? null : current));
+          }
+        }
+        break;
+      }
+      case "smart-todo:state-changed": {
+        // #212: an owner answer (or start) landed host-side. Refresh the
+        // outline and bump the panel signal immediately.
+        setSmartTodoSignal((n) => n + 1);
+        if (sessionIdRef.current) void loadOutline();
+        break;
+      }
       case "extension_ui_request":
         handleExtensionUiRequest(event as ExtensionUiRequest);
         break;
     }
-  }, [addNotice, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, notifyPromptStage, onAgentEnd, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
+  }, [addNotice, applyQueuedMessages, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, notifyPromptStage, onAgentEnd, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   // A send path that failed before the server accepted the submission must
@@ -3791,33 +4003,56 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [addNotice, appendCommandOutput, ensureNewSession, handleSetPlanMode, isCompacting, loadModels, loadSession, loadSlashCommands, loadTools, planMode, promoteNewSession, onSessionStatsPanelOpen, clearHistoricView]);
 
-  // Queued (undelivered) messages live in the queue panel only; the chat gets
-  // the real user message when pi delivers it (user message_end event). An
-  // optimistic chat bubble here would duplicate the queue panel and turn into
-  // a ghost message if the queue is recalled.
-  const handleSteer = useCallback(async (message: string, images?: AttachedImage[], draftKey?: string) => {
+  // #212: steer / follow-up insert an optimistic chat row on the send tap
+  // (sending -> queued on the host receipt -> delivered on message_end).
+  // Steer interrupts the current turn (including a long `wait`); follow-up
+  // is explicit: it is delivered only after the current turn ends. On
+  // failure the row flips to failed and the text returns to the composer.
+  const sendQueuedMessage = useCallback(async (
+    kind: QueuedDeliveryKind,
+    wireType: "steer" | "follow_up",
+    message: string,
+    images: AttachedImage[] | undefined,
+    draftKey: string | undefined,
+    label: string,
+  ) => {
     const sid = sessionIdRef.current;
     if (!sid) {
-      restoreFailedSubmission("Failed to steer:", new Error("No active session"), message, images, draftKey);
+      restoreFailedSubmission(label, new Error("No active session"), message, images, draftKey);
       return;
     }
+    const clientId = createClientId();
+    setPendingQueuedMessages((current) => [...current, createPendingQueuedMessage(kind, message, clientId)]);
+    void loadOutline();
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     try {
       await sendAgentCommand(sid, {
-        type: "steer",
+        type: wireType,
         message,
+        clientId,
+        promptId: clientId,
         ...(piImages?.length ? { images: piImages } : {}),
       });
     } catch (e) {
-      // The queue never took the message server-side, so it must come back
-      // to the composer — otherwise a failed steer silently eats the text
-      // (#83). The queue panel is untouched (server state).
-      restoreFailedSubmission("Failed to steer:", e, message, images, draftKey);
+      setPendingQueuedMessages((current) => {
+        const next = transitionPendingQueued(current, clientId, "failed", e instanceof Error ? e.message : String(e));
+        return next;
+      });
+      void loadOutline();
+      restoreFailedSubmission(label, e, message, images, draftKey);
       return;
     }
+    // The HTTP response awaits the host's queue admission: this is the
+    // receipt. The host's queued_message_status frame (when it arrives)
+    // re-confirms the same transition by id/text.
+    setPendingQueuedMessages((current) => transitionPendingQueued(current, clientId, "queued"));
     confirmQueuedDraft(sid, draftKey, message);
     resumeAutoFollow();
-  }, [restoreFailedSubmission, resumeAutoFollow]);
+  }, [loadOutline, restoreFailedSubmission, resumeAutoFollow]);
+
+  const handleSteer = useCallback(async (message: string, images?: AttachedImage[], draftKey?: string) => {
+    await sendQueuedMessage("steer", "steer", message, images, draftKey, "Failed to steer:");
+  }, [sendQueuedMessage]);
 
   const handlePromptWithStreamingBehavior = useCallback(async (
     message: string,
@@ -3836,6 +4071,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // touches the main turn that is running.
     const promptId = createClientId();
     const submission = submissions.track(draftKey, message, promptId);
+    setPendingQueuedMessages((current) => [...current, createPendingQueuedMessage(behavior, message, promptId, promptId)]);
+    void loadOutline();
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     const titleLocale = readUiLocale();
     try {
@@ -3847,33 +4084,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         streamingBehavior: behavior,
         ...(piImages?.length ? { images: piImages } : {}),
       });
+      setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "queued"));
       resumeAutoFollow();
     } catch (e) {
+      setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "failed", e instanceof Error ? e.message : String(e)));
+      void loadOutline();
       submissions.untrack(submission);
       restoreFailedSubmission("Failed to queue prompt:", e, message, images, draftKey);
     }
-  }, [restoreFailedSubmission, submissions, resumeAutoFollow]);
+  }, [loadOutline, restoreFailedSubmission, submissions, resumeAutoFollow]);
 
   const handleFollowUp = useCallback(async (message: string, images?: AttachedImage[], draftKey?: string) => {
-    const sid = sessionIdRef.current;
-    if (!sid) {
-      restoreFailedSubmission("Failed to follow up:", new Error("No active session"), message, images, draftKey);
-      return;
-    }
-    const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
-    try {
-      await sendAgentCommand(sid, {
-        type: "follow_up",
-        message,
-        ...(piImages?.length ? { images: piImages } : {}),
-      });
-    } catch (e) {
-      restoreFailedSubmission("Failed to follow up:", e, message, images, draftKey);
-      return;
-    }
-    confirmQueuedDraft(sid, draftKey, message);
-    resumeAutoFollow();
-  }, [restoreFailedSubmission, resumeAutoFollow]);
+    // Follow-up only: delivered after the current turn ends (never
+    // interrupts a wait). The optimistic row says so until delivery.
+    await sendQueuedMessage("followUp", "follow_up", message, images, draftKey, "Failed to follow up:");
+  }, [sendQueuedMessage]);
 
   const handleAbortCompaction = useCallback(async () => {
     const sid = sessionIdRef.current;
@@ -3892,7 +4117,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const result = await sendAgentCommand<{ steering?: string[]; followUp?: string[] }>(sid, { type: "clear_queue" });
       // clearQueue also emits an empty queue_update, but that only reaches us
       // while SSE is connected — clear locally so idle recalls update the UI.
-      setQueuedMessages({ steering: [], followUp: [] });
+      applyQueuedMessages({ steering: [], followUp: [] });
+      setPendingQueuedMessages([]);
       const texts = [...(result?.steering ?? []), ...(result?.followUp ?? [])];
       if (texts.length > 0) {
         opts.chatInputRef?.current?.prependText(texts.join("\n\n"));
@@ -3956,6 +4182,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // #175: recap notices are ephemeral — this effect runs on every mount,
     // which IS the session switch (ChatWindow remounts per session).
     setRecapNotices([]);
+    setPendingQueuedMessages([]);
+    setLongWait(null);
     outlineAnchorRef.current = null;
     const generation = historyLoadGenRef.current;
     const current = () => sessionIdRef.current === sid && historyLoadGenRef.current === generation;
@@ -3995,7 +4223,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (state.thinkingLevel !== undefined) setThinkingLevel((state.thinkingLevel as ThinkingLevelOption) ?? "auto");
         if (state.extensionStatuses !== undefined) setExtensionStatuses(state.extensionStatuses ?? []);
         if (state.extensionWidgets !== undefined) setExtensionWidgets(state.extensionWidgets ?? []);
-        if (state.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(state.queuedMessages));
+        if (state.queuedMessages !== undefined) applyQueuedMessages(normalizeQueuedMessages(state.queuedMessages));
         if (state.subagents !== undefined) setSubagents((currentSnapshots) => mergeSubagentSnapshots(currentSnapshots, state.subagents ?? []));
         if (state.planMode !== undefined) setPlanMode(state.planMode ?? null);
         applyGoalFromState(state);
@@ -4203,7 +4431,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunning, modelNames, modelList, modelError, modelScopeWarnings, hiddenModelCount, hiddenByProvider, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats,
-    slashCommands, slashCommandsLoading, queuedMessages, subagents, planMode, goal, goalLoading,
+    slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, longWait, smartTodoSignal, subagents, planMode, goal, goalLoading,
     notices: noticeState.visible, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection: isNew && newSessionModel === null,
     agentPhase,

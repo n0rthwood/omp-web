@@ -10,7 +10,9 @@
 // Not branch-aware: it returns the newest state in the file, which is the
 // active branch's for every session that was not navigated back in-file.
 
-import { open, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
 
 const STATE = "smart-todo-state";
 const SWITCH = "smart-todo-switch";
@@ -29,6 +31,17 @@ const CACHE_ENTRIES = 32;
 const CUSTOM_PREFIX = Buffer.from('{"type":"custom",');
 const RESET_PREFIX = Buffer.from('{"type":"reset_boundary"');
 
+export interface SmartTodoHistory {
+  /** Every distinct verdict seen in the journal (or durable store), newest first. */
+  verdicts: unknown[];
+  /** Verdicts the newest state no longer holds (projection trim), newest first. */
+  earlierVerdicts: unknown[];
+  /** Archived (closed-leaf) node counts from the newest state. */
+  archived: { completed: number; dropped: number };
+  /** Totals: distinct nodes seen across scanned snapshots, distinct verdicts, decisions, requirements. */
+  totals: { nodes: number; verdicts: number; decisions: number; requirements: number };
+}
+
 export interface SmartTodoJournalSnapshot {
   /** The newest state entry's data, verbatim (untrusted: parse before rendering). Null when there is none or the feature is switched off. */
   state: unknown | null;
@@ -40,6 +53,30 @@ export interface SmartTodoJournalSnapshot {
   verdictTimes: Record<string, string>;
   /** Verdicts the newest state no longer holds (the plugin trims them under size pressure), newest first, verbatim. */
   earlierVerdicts: unknown[];
+  /** Complete history metadata: all verdicts, archived counts, totals. */
+  history: SmartTodoHistory;
+}
+
+export function emptyHistory(): SmartTodoHistory {
+  return { verdicts: [], earlierVerdicts: [], archived: { completed: 0, dropped: 0 }, totals: { nodes: 0, verdicts: 0, decisions: 0, requirements: 0 } };
+}
+
+/** Durable-store snapshot for a session (best effort, non-throwing). */
+async function readStoreSnapshot(sessionId: string): Promise<{ verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; archived?: { completed: number; dropped: number } } | undefined> {
+  try {
+    const base = process.env.SMART_TODO_STORE_DIR?.trim() || join(homedir(), ".omp", "agent", "smart-todo");
+    const raw = await readFile(join(base, sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128), "snapshot.json"), "utf8");
+    const parsed = JSON.parse(raw) as { verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; state?: { nodes?: { archived?: { completed?: number; dropped?: number } }[] } };
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const archived = { completed: 0, dropped: 0 };
+    for (const node of parsed.state?.nodes ?? []) {
+      archived.completed += node.archived?.completed ?? 0;
+      archived.dropped += node.archived?.dropped ?? 0;
+    }
+    return { verdicts: Array.isArray(parsed.verdicts) ? parsed.verdicts : undefined, totals: parsed.totals, archived };
+  } catch {
+    return undefined;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -78,7 +115,7 @@ function verdictIds(state: unknown): string[] {
 }
 
 async function scan(filePath: string, size: number): Promise<SmartTodoJournalSnapshot> {
-  const snapshot: SmartTodoJournalSnapshot = { state: null, running: [], verdictTimes: {}, earlierVerdicts: [] };
+  const snapshot: SmartTodoJournalSnapshot = { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() };
   let switched: boolean | undefined;
   let spend: unknown;
   let dispatchSeen = false;
@@ -86,6 +123,10 @@ async function scan(filePath: string, size: number): Promise<SmartTodoJournalSna
   let wanted = new Set<string>();
   let history = 0;
   let historyBytes = 0;
+  const seenVerdicts = new Map<string, unknown>();
+  const seenNodes = new Set<string>();
+  let totalDecisions = 0;
+  let totalRequirements = 0;
   for await (const line of linesBackward(filePath, size)) {
     if (!found && line.subarray(0, RESET_PREFIX.length).equals(RESET_PREFIX)) break;
     if (!line.subarray(0, CUSTOM_PREFIX.length).equals(CUSTOM_PREFIX)) continue;
@@ -125,6 +166,12 @@ async function scan(filePath: string, size: number): Promise<SmartTodoJournalSna
         if (timestamp) snapshot.updatedAt = timestamp;
         wanted = new Set(verdictIds(data));
         if (timestamp) for (const id of wanted) snapshot.verdictTimes[id] = timestamp;
+        for (const verdict of Array.isArray(data.verdicts) ? data.verdicts : []) {
+          if (isRecord(verdict) && typeof verdict.id === "string" && !seenVerdicts.has(verdict.id)) seenVerdicts.set(verdict.id, verdict);
+        }
+        for (const node of Array.isArray(data.nodes) ? data.nodes : []) if (isRecord(node) && typeof node.id === "string") seenNodes.add(node.id);
+        if (Array.isArray(data.decisions)) totalDecisions = Math.max(totalDecisions, data.decisions.length);
+        if (Array.isArray(data.requirements)) totalRequirements = Math.max(totalRequirements, data.requirements.length);
         continue;
       }
       // Older entry: a verdict present here is at least this old, and one the
@@ -132,21 +179,59 @@ async function scan(filePath: string, size: number): Promise<SmartTodoJournalSna
       if (Array.isArray(data.verdicts)) {
         for (const verdict of data.verdicts) {
           if (!isRecord(verdict) || typeof verdict.id !== "string") continue;
+          // Complete history: every distinct verdict, never capped by the
+          // projection ring (MAX_VERDICTS only bounds the live state).
+          if (!seenVerdicts.has(verdict.id)) seenVerdicts.set(verdict.id, verdict);
           if (!wanted.has(verdict.id)) {
-            if (wanted.size >= MAX_VERDICTS) continue;
             wanted.add(verdict.id);
             snapshot.earlierVerdicts.push(verdict);
           }
           if (timestamp) snapshot.verdictTimes[verdict.id] = timestamp;
         }
       }
+      if (Array.isArray(data.nodes)) for (const node of data.nodes) if (isRecord(node) && typeof node.id === "string") seenNodes.add(node.id);
+      if (Array.isArray(data.decisions)) totalDecisions = Math.max(totalDecisions, data.decisions.length);
+      if (Array.isArray(data.requirements)) totalRequirements = Math.max(totalRequirements, data.requirements.length);
       history += 1;
       historyBytes += line.length;
       if (history >= MAX_HISTORY_ENTRIES || historyBytes >= MAX_HISTORY_BYTES) break;
     }
   }
-  if (switched === false) return { state: null, running: [], verdictTimes: {}, earlierVerdicts: [] };
+  if (switched === false) return { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() };
   if (!found) snapshot.running = [];
+  // Archived counts + totals from the newest state (history verdicts come
+  // from every scanned snapshot, newest first).
+  const newest = snapshot.state;
+  if (isRecord(newest) && Array.isArray(newest.nodes)) {
+    for (const node of newest.nodes) {
+      if (isRecord(node) && isRecord(node.archived)) {
+        snapshot.history.archived.completed += typeof node.archived.completed === "number" ? node.archived.completed : 0;
+        snapshot.history.archived.dropped += typeof node.archived.dropped === "number" ? node.archived.dropped : 0;
+      }
+    }
+  }
+  snapshot.history.verdicts = [...seenVerdicts.values()];
+  snapshot.history.earlierVerdicts = snapshot.earlierVerdicts;
+  snapshot.history.totals = {
+    nodes: seenNodes.size || (isRecord(newest) && Array.isArray(newest.nodes) ? newest.nodes.length : 0),
+    verdicts: seenVerdicts.size,
+    decisions: totalDecisions || (isRecord(newest) && Array.isArray(newest.decisions) ? newest.decisions.length : 0),
+    requirements: totalRequirements || (isRecord(newest) && Array.isArray(newest.requirements) ? newest.requirements.length : 0),
+  };
+  // The durable store (if present) holds verdicts older than the scan window.
+  // Journal files are `<timestamp>_<sessionId>.jsonl`; the store is keyed by
+  // the real session id (the UUID), not the timestamped filename.
+  const sessionId = /_([0-9a-f-]{36})\.jsonl$/i.exec(basename(filePath))?.[1] ?? basename(filePath).replace(/\.jsonl$/i, "");
+  const stored = await readStoreSnapshot(sessionId);
+  if (stored) {
+    if (stored.verdicts?.length) {
+      const known = new Set(snapshot.history.verdicts.map((v) => (isRecord(v) ? v.id : undefined)));
+      snapshot.history.verdicts = [...stored.verdicts.filter((v) => !(isRecord(v) && known.has(v.id))), ...snapshot.history.verdicts];
+    }
+    if (stored.totals) snapshot.history.totals = { ...snapshot.history.totals, ...stored.totals };
+    if (stored.archived) snapshot.history.archived = stored.archived;
+    snapshot.history.totals.verdicts = Math.max(snapshot.history.totals.verdicts, snapshot.history.verdicts.length);
+  }
   return snapshot;
 }
 

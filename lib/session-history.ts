@@ -1235,6 +1235,14 @@ function outlineRole(meta: JournalRecordMeta): SessionOutlineEntry["role"] | nul
   if (meta.type === "compaction") return "summary";
   if (meta.type === "branch_summary") return "summary";
   if (meta.type === "custom_message") {
+    // #212 Smart TODO channels: progress heartbeats and owner decision
+    // cards are first-class outline rows; an owner's answer is a user row.
+    // smart-todo:context is the hidden model projection (display:false)
+    // and must never clutter the outline.
+    if (meta.customType === "smart-todo:progress") return "progress";
+    if (meta.customType === "smart-todo:owner") return "owner";
+    if (meta.customType === "smart-todo:answer") return "user";
+    if (meta.customType === "smart-todo:context") return null;
     return meta.customType === "async-result" ? "subagent" : "system";
   }
   return null;

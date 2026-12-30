@@ -68,6 +68,40 @@ export async function sendAgentCommand<T = unknown>(
 }
 
 /**
+ * #212: answer an open Smart TODO owner decision via the dedicated route.
+ * Throws AgentCommandError with the route's clear 400/404/409/422 reason;
+ * success means the session host accepted the command (the host broadcasts
+ * `smart-todo:state-changed`, so panels refetch immediately).
+ */
+export async function submitSmartTodoAnswer(
+  sessionId: string,
+  decisionId: string,
+  answer: string,
+): Promise<{ decisionId: string; handled: boolean }> {
+  const res = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sessionId)}/smart-todo/answer`), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ decisionId, answer }),
+  });
+  const body = (await res.json().catch(() => ({}))) as {
+    success?: boolean;
+    data?: { decisionId: string; handled: boolean };
+    error?: string;
+    code?: string;
+    accepted?: boolean;
+  };
+  if (!res.ok || body.error) {
+    throw new AgentCommandError(
+      apiErrorMessage(res.status, body),
+      res.status,
+      body.code,
+      body.accepted,
+    );
+  }
+  return body.data as { decisionId: string; handled: boolean };
+}
+
+/**
  * Mount handshake for the idle recap (#175): ask the session host to re-emit
  * its buffered recap. A recap that fired while no stream was subscribed is
  * dropped by the wrapper (it stays attached, so the host's attach-time

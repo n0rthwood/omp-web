@@ -126,7 +126,22 @@ function formatOutlineTime(timestamp: string): string | null {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+/** #212: collapsed tool groups keep the first and last tool names visible
+ *  (plus the group count, rendered beside it) instead of only the first
+ *  member's preview, so a folded run still says what it started and ended
+ *  with. Returns null when no member carries toolNames. */
+export function toolGroupToolSummary(entries: SessionOutlineEntry[]): string | null {
+  const names = entries.flatMap((entry) => entry.toolNames ?? []);
+  if (names.length === 0) return null;
+  if (names.length === 1) return names[0];
+  return `${names[0]} → ${names[names.length - 1]}`;
+}
+
 function roleLabel(role: SessionOutlineEntry["role"], t: (key: string, params?: Record<string, string | number>) => string): string {
+  // #212 Smart TODO rows have no i18n keys in this slice; plain labels keep
+  // the role distinguishable from generic system rows.
+  if (role === "progress") return "Progress";
+  if (role === "owner") return "Owner";
   if (role === "user") return t("outline.roleUser");
   if (role === "summary") return t("outline.roleSummary");
   if (role === "ask") return t("outline.roleAsk");
@@ -225,6 +240,23 @@ function RoleGlyph({ role }: { role: SessionOutlineEntry["role"] | "tools" }) {
         <circle cx="3" cy="10" r="1" />
         <circle cx="9" cy="7" r="1" />
         <path d="M3 3v6M3 4h3a3 3 0 0 1 3 2" />
+      </svg>
+    );
+  }
+  if (role === "progress") {
+    // Pulse bars: a heartbeat / progress heartbeat row.
+    return (
+      <svg {...common}>
+        <path d="M2 6h2l1.2-2.6 2 5.2L8.6 6H10" />
+      </svg>
+    );
+  }
+  if (role === "owner") {
+    // Person with a raised hand cue: an owner decision waiting on the human.
+    return (
+      <svg {...common}>
+        <circle cx="6" cy="3.6" r="1.8" />
+        <path d="M2.4 10.4c.6-2 1.9-3 3.6-3 1 0 1.8.4 2.4 1.1M8.6 5.4c.9.4 1.4 1.2 1.4 2.3" />
       </svg>
     );
   }
@@ -445,6 +477,9 @@ function OutlineBody({ entries, loading, error, onRetryLoad, readingEntryId, tar
                     >
                       ×{row.entries.length}
                     </span>
+                    {toolGroupToolSummary(row.entries) && (
+                      <span className="min-w-0 truncate font-mono" title={toolGroupToolSummary(row.entries) ?? undefined}>{toolGroupToolSummary(row.entries)}</span>
+                    )}
                     {categoryGlyphs.length > 1 && (
                       <span className="flex flex-shrink-0 items-center gap-0.5" aria-hidden="true">
                         {categoryGlyphs.map((role) => <RoleGlyph key={role} role={role} />)}

@@ -20,7 +20,7 @@ import { completeSimple, type AssistantMessage, type Context, type SimpleStreamO
 //   never provider or auth text.
 
 export type FocusedKind = "scope" | "requirement" | "audit" | "owner_need";
-export type JudgeKind = "ledger" | "triage" | "acceptance" | "stop" | FocusedKind;
+export type JudgeKind = "ledger" | "triage" | "acceptance" | "stop" | "plan" | "btw" | FocusedKind;
 
 /**
  * The focused kinds (#209 run 3): one narrow question per call. Their system
@@ -52,6 +52,8 @@ export interface JudgeMaterials {
 	question?: string;
 	/** Focused kinds: the exact ids this question asks about (requirement checks / scope). */
 	ids?: string[];
+	/** Language for all free text (`zh` | `en` | `ar`); defaults to the goal's language. */
+	language?: string;
 }
 
 export interface JudgeRequest {
@@ -367,6 +369,37 @@ JSON schema:
   "next": "at most 600 characters"
 }
 "parentId", "serves" and "recommendation" are optional.`,
+
+	btw: `Question: answer ONE side-track (BTW) question quickly and briefly. It is off the mainline: do not plan work, do not touch the task tree, and do not propose changing the main goal.
+
+Rules:
+- Answer only what the question asks, from the materials. Say plainly when the materials do not contain enough to answer.
+- Keep the answer to a few sentences a person can act on. No task breakdown, no requirements.
+- Write the answer in the language named under Language, when one is given.
+
+JSON schema:
+{
+  "reasoning": "briefly, what the materials support (at most 600 characters)",
+  "answer": "the side-track answer (at most 1000 characters)"
+}`,
+
+	plan: `Question: review the initial plan (the task map in the materials) before execution starts. Is the structure sound enough to execute?
+
+Check:
+- Every root-level node (parent t0) has a whyHere explaining why it sits at the root (stage, phase, requirement). Root nodes without a reason, or plain execution tasks dumped at the root instead of under a stage, are issues.
+- Follow-up work is filed under its source node or stage, not flattened under t0.
+- No duplicates, no missing stage for the requirements, no dependency or order conflicts (dependsOn cycles, a child that must precede its parent).
+- Each node has a purpose and, where relevant, acceptance.
+
+Output "accept" when the plan can be executed as filed. Output "revise" with one issue per problem: the node, what is wrong, and a concrete suggestion (move under X, add whyHere, split, reorder). The main agent decides; your job is to catch structure problems before work starts.
+
+JSON schema:
+{
+  "reasoning": "explicit reasoning over the whole tree (at most 1500 characters)",
+  "verdict": "accept" | "revise",
+  "issues": [ { "nodeId": "<node id or omit>", "issue": "at most 300 characters", "suggestion": "at most 300 characters" } ]
+}
+"issues" is required when the verdict is "revise" and omitted when it is "accept".`,
 };
 
 type Prepared = {
@@ -390,7 +423,8 @@ function prepare(kind: JudgeKind, materials: JudgeMaterials): Prepared {
 	if (cached) return cached;
 
 	const focused = isFocused(kind);
-	const system = `${SYSTEM_HEAD}\n\n${focused ? FOCUS_FRAME : KIND_PROMPTS[kind as keyof typeof KIND_PROMPTS] ?? ""}`;
+	const languageLine = typeof materials?.language === "string" && materials.language ? `\n\nLanguage: write every free-text field in ${materials.language === "zh" ? "Chinese" : materials.language === "ar" ? "Arabic" : materials.language === "en" ? "English" : materials.language}.` : "";
+	const system = `${SYSTEM_HEAD}${languageLine}\n\n${focused ? FOCUS_FRAME : KIND_PROMPTS[kind as keyof typeof KIND_PROMPTS] ?? ""}`;
 	const question = focused && typeof materials?.question === "string" ? `\n\n===== YOUR QUESTION =====\n${redact(materials.question).trim()}\n===== END OF QUESTION =====` : "";
 	const goal = cutMiddle(redact(typeof materials?.goal === "string" ? materials.goal : "").trim(), MAX_GOAL_BYTES);
 	const rawDocs = Array.isArray(materials?.docs) ? materials.docs.filter(isRecord) : [];
@@ -569,10 +603,12 @@ function normalizeSpace(text: string): string {
 }
 
 const MANDATORY_KEYS: Record<JudgeKind, readonly string[]> = {
+	btw: ["reasoning", "answer"],
 	ledger: ["reasoning"],
 	triage: ["reasoning", "candidates"],
 	acceptance: ["reasoning", "achieved", "method_ok"],
 	stop: ["reasoning", "verdict"],
+	plan: ["reasoning", "verdict"],
 	scope: ["in_scope"],
 	requirement: ["checks"],
 	audit: ["finding", "reasoning"],
@@ -737,6 +773,8 @@ const GAP: Shape = {
 	// A gap that leaves the kind out is still a gap: it becomes a task. A wrong kind is dropped.
 	kind: { type: "enum", values: NODE_KINDS, required: true, fallback: "task" },
 	from: { type: "string", max: 120 },
+	parentId: { type: "id", known: "strip" },
+	dependsOn: { type: "ids" },
 	purpose: { type: "string", max: 300, required: true },
 	acceptance: { type: "string", max: 300, required: true },
 	serves: { type: "ids" },
@@ -751,6 +789,7 @@ const QUOTE: Field = { type: "string", max: 400, required: true, verbatim: true 
 
 /** `optional`: the key is left out of the output when the model did not send it. */
 const LISTS: Record<Exclude<JudgeKind, FocusedKind>, Record<string, { shape: Shape; maxItems: number; optional?: boolean }>> = {
+	btw: {},
 	ledger: {
 		add: { shape: { text: { type: "string", max: 300, required: true }, quote: QUOTE, ownerCheck: { type: "boolean" } }, maxItems: 12 },
 		modify: {
@@ -786,8 +825,18 @@ const LISTS: Record<Exclude<JudgeKind, FocusedKind>, Record<string, { shape: Sha
 	acceptance: { gaps: { shape: GAP, maxItems: MAX_GAPS } },
 	stop: {
 		unmet: { shape: { id: { type: "id", required: true, known: "drop" }, why: { type: "string", max: 200, required: true } }, maxItems: 32, optional: true },
-		gaps: { shape: { ...GAP, parentId: { type: "id", known: "strip" } }, maxItems: MAX_GAPS },
+		gaps: { shape: GAP, maxItems: MAX_GAPS },
 		decisions: { shape: DECISION, maxItems: 4 },
+	},
+	plan: {
+		issues: {
+			shape: {
+				nodeId: { type: "id", known: "strip" },
+				issue: { type: "string", max: 300, required: true },
+				suggestion: { type: "string", max: 300, required: true },
+			},
+			maxItems: 16, optional: true,
+		},
 	},
 };
 
@@ -1033,7 +1082,8 @@ function parseFocused(kind: JudgeKind, text: string, materials: JudgeMaterials):
 		if (!reasoning) return { ok: false, error: "missing reasoning" };
 		let finding = enumOf(parsed.finding, AUDIT_FINDINGS);
 		if (!finding) return { ok: false, error: "invalid output" };
-		const output: Record<string, unknown> = { finding, reasoning };
+		const applicability = enumOf(parsed.applicability, ["applies", "not_applicable"] as const);
+		const output: Record<string, unknown> = { finding, reasoning, ...(applicability ? { applicability } : {}) };
 		if (finding !== "none") {
 			const raw = isRecord(parsed.gap) ? parsed.gap : {};
 			const title = str(raw.title, 120, "gap.title");
@@ -1202,11 +1252,18 @@ export function parseJudgeOutput(kind: JudgeKind, text: string, materials: Judge
 			else output.owner = checked.item;
 		}
 
-		if (kind === "stop" && typeof parsed.next === "string" && parsed.next.trim()) {
-			output.next = stripUnsupported(clip(parsed.next.trim(), 600), known, "next", dropped);
-		}
-
-		return { ok: true, output, dropped };
+	if (kind === "stop" && typeof parsed.next === "string" && parsed.next.trim()) {
+		output.next = stripUnsupported(clip(parsed.next.trim(), 600), known, "next", dropped);
+	}
+	if (kind === "btw") {
+		if (typeof parsed.answer !== "string" || !parsed.answer.trim()) return { ok: false, error: "invalid output" };
+		output.answer = stripUnsupported(clip(parsed.answer.trim(), 1000), known, "answer", dropped);
+	}
+	if (kind === "plan") {
+		if (parsed.verdict !== "accept" && parsed.verdict !== "revise") return { ok: false, error: "invalid output" };
+		output.verdict = parsed.verdict;
+	}
+	return { ok: true, output, dropped };
 	} catch {
 		return { ok: false, error: "invalid output" };
 	}

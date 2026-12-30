@@ -71,7 +71,9 @@ test("tiers: requirement checks and the ledger on the fast list, method audits o
 	const [verdict] = stopVerdicts(f);
 	assert.match(verdict.conclusion, /^done/);
 	assert.deepEqual(verdict.findings.map((x) => x.question).sort(), ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "R1"]);
-	assert.deepEqual(verdict.findings.find((x) => x.question === "R1"), { question: "R1", subject: "R1", finding: "satisfied", reasoning: "Nothing found." });
+	const r1 = verdict.findings.find((x) => x.question === "R1");
+	assert.deepEqual({ question: r1.question, subject: r1.subject, finding: r1.finding, reasoning: r1.reasoning, type: r1.type }, { question: "R1", subject: "R1", finding: "satisfied", reasoning: "Nothing found.", type: "requirement" });
+	assert.equal(typeof r1.ms, "number");
 });
 
 test("concurrency: each tier warms its prefix with one call, then fans out up to its cap", async () => {

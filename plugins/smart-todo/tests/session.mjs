@@ -131,12 +131,12 @@ assert.ok(session.getEnabledToolNames().includes("todo"));
 const runner = session.extensionRunner;
 const action = runner.getCommand("smart-todo");
 assert.ok(action);
-await action.handler(`goal ${GOAL}`, runner.createContext());
-// No owner message and no run yet: the ledger seed is held, so the goal
-// objective and the first prompt are read in ONE ledger call (live#3).
+await action.handler(`goal ${GOAL} --no-start`, runner.createContext());
+// The goal seeds the ledger from its objective immediately; the first
+// prompt is then read in a second ledger call (live#3).
 await Bun.sleep(150);
-assert.equal(judged.length, 0, "the goal-only seed is held");
-assert.equal(latest(session).requirements.length, 0);
+assert.equal(judged.filter(j => j.kind === "ledger").length, 1, "the goal-only seed ran at goal time");
+assert.equal(latest(session).requirements.length, 1);
 
 // 3. A prompt whose reply has no tool call reaches session_stop; the handler
 //    continues once with context rendered from state, the judge then says
@@ -148,7 +148,7 @@ await session.prompt(PROMPT);
 await session.waitForIdle();
 await Promise.all(sends);
 await until(() => latest(session)?.requirements.length === 2, "the ledger seeded from the goal objective and the human prompt");
-assert.equal(judged.filter(j => j.kind === "ledger").length, 1, "one ledger call for the goal objective and the first owner message");
+assert.equal(judged.filter(j => j.kind === "ledger").length, 2, "one ledger call for the goal objective, one for the first owner message");
 // A `continue` always names its work: the gap is a proposed node. The second judgement finds nothing
 // more, but the node is still undecided, so the hook asks once more to decide it; then the cap settles.
 assert.equal(calls.length, 3, `provider calls: ${calls.length}`);
@@ -169,9 +169,9 @@ assert.ok(judged.find(j => j.kind === "stop").user.includes("Inspection noted.")
 assert.equal(session.sessionManager.getBranch().some(e => e.customType === "session-stop-continuation"), true);
 assert.equal(session.isStreaming, false);
 const spend = state.spend;
-// One ledger call, and two stop judgements of nine questions each (two requirement checks, seven audits).
+// Two ledger calls, and two stop judgements of nine questions each (two requirement checks, seven audits).
 assert.equal(questions.length, 18);
-assert.equal(spend.calls, 19);
+assert.equal(spend.calls, 20);
 assert.equal(spend.timing.judgement.n, 2);
 
 // 4. The trace: one JSON line per judge call, for this session.
@@ -180,7 +180,7 @@ assert.ok(existsSync(traceFile), traceFile);
 const trace = readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
 // The single calls and the events (a judgement finished, a verdict applied) are lines;
 // each focused question is its own file under the judgement's id.
-assert.deepEqual(trace.filter(t => !t.event).map(t => t.kind), ["ledger"]);
+assert.deepEqual(trace.filter(t => !t.event).map(t => t.kind), ["ledger", "ledger"]);
 assert.ok(trace.filter(t => !t.event).every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1 && t.blocking === false && t.tier === "fast"), "the seed ledger call runs beside the first turn: nobody waited for it");
 assert.equal(trace.filter(t => t.event === "judgement").length, 2);
 const judgementDirs = readdirSync(join(process.env.SMART_TODO_TRACE_DIR, session.sessionId));

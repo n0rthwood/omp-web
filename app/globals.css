@@ -1709,9 +1709,12 @@ span.linenumber {
   bottom: calc(100% + 8px);
   left: 0;
   z-index: 1000;
-  width: min(760px, calc(100vw - 24px));
-  max-height: min(76vh, 680px);
+  width: min(80vw, 1200px);
+  max-width: calc(100vw - 16px);
+  max-height: 80dvh;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
   border-radius: 10px;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.28);
 }
@@ -1719,14 +1722,16 @@ span.linenumber {
   margin-bottom: 0;
   display: flex;
   flex-direction: column;
-  max-height: min(76vh, 680px);
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 80dvh;
   border-color: color-mix(in srgb, var(--border) 75%, var(--accent));
   background: var(--bg-panel);
 }
 .stodo-popover-panel .stodo-bar-focus,
 .stodo-popover-panel .stodo-bar .stodo-hide-narrow { display: none; }
-.stodo-popover-panel .stodo-body { display: flex; flex-direction: column; min-height: 0; }
-.stodo-popover-panel .stodo-scroll { max-height: min(62vh, 540px); }
+.stodo-popover-panel .stodo-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.stodo-popover-panel .stodo-scroll { flex: 1 1 auto; min-height: 0; max-height: none; overflow: auto; }
 .stodo-bar {
   display: flex;
   align-items: center;
@@ -1814,7 +1819,16 @@ span.linenumber {
 .stodo-decision-q { font-weight: 650; font-size: 13px; }
 .stodo-decision-why { margin-top: 3px; font-size: 12px; color: var(--text-muted); }
 .stodo-options { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.stodo-option { display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12px; }
+.stodo-option { display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12px; cursor: pointer; text-align: left; width: 100%; }
+.stodo-option[data-selected="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--bg)); }
+.stodo-option:disabled { opacity: 0.6; cursor: default; }
+.stodo-answer-form { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.stodo-answer-label { font-size: 11px; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.stodo-answer-input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: 12px; resize: vertical; min-height: 54px; }
+.stodo-answer-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.stodo-answer-input:disabled { opacity: 0.6; }
+.stodo-answer-error { color: var(--danger); font-size: 12px; }
+.stodo-why-here { flex: 0 1 38%; min-width: 120px; font-size: 11px; line-height: 20px; color: var(--text-dim); overflow-wrap: anywhere; }
 .stodo-option-n { flex: none; font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); line-height: 18px; }
 .stodo-option-text { flex: 1 1 auto; min-width: 0; }
 .stodo-recommend { margin-top: 6px; font-size: 12px; padding: 5px 8px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 9%, transparent); }
@@ -1952,6 +1966,20 @@ span.linenumber {
 .stodo-finding { margin-top: 6px; padding: 5px 8px; border-left: 3px solid var(--border); background: var(--bg-subtle); border-radius: 0 5px 5px 0; }
 .stodo-finding-q { font-weight: 650; color: var(--text); }
 .stodo-spend { margin-top: 8px; font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); }
+.stodo-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 4px; }
+.stodo-table th, .stodo-table td { border-top: 1px solid var(--border); padding: 4px 6px; text-align: left; vertical-align: top; }
+.stodo-table th { font-size: 11px; color: var(--text-dim); font-weight: 700; }
+.stodo-audit-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 4px; padding: 4px 6px; border-top: 1px solid var(--border); font-size: 12px; }
+.stodo-walltime { font-family: var(--font-mono); font-size: 11px; color: var(--text); }
+.stodo-reasoning-wrap { margin-top: 6px; }
+.stodo-reasoning-wrap summary { list-style: none; }
+.stodo-archived { margin-top: 10px; }
+.stodo-btw { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 6px; }
+.stodo-btw-mainline { font-size: 12px; padding: 3px 4px; }
+.stodo-btw-row { padding: 4px 6px; font-size: 12px; overflow-wrap: anywhere; }
+.stodo-btw-answer { padding-left: 22px; color: var(--text); }
+.stodo-archived-row { display: flex; align-items: center; gap: 6px; padding: 3px 6px; color: var(--text-dim); }
+.stodo-archived-row .stodo-title { font-size: 12px; }
 .stodo-empty { padding: 10px 6px; color: var(--text-dim); font-size: 12px; }
 
 /* Compact transcript notes */
@@ -1990,6 +2018,10 @@ span.linenumber {
 }
 @media (max-width: 640px) {
   .stodo-scroll { max-height: 40vh; }
+  .stodo-popover { width: calc(100vw - 16px); max-height: 85dvh; }
+  .stodo-popover-panel { max-height: 85dvh; }
+  .stodo-popover-panel .stodo-scroll { max-height: none; }
+  .stodo-why-here { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   .stodo-flash { animation: none; background-color: color-mix(in srgb, var(--accent) 12%, transparent); }

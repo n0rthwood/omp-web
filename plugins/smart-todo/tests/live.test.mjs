@@ -41,7 +41,7 @@ const TREE = [
 ];
 const JUDGE = {
   ledger: () => ({ reasoning: "The owner wants it shipped.", add: [{ text: "The port ships", quote: "Ship the Jetson port" }], modify: [], waive: [], answers: [] }),
-  triage: user => ({ reasoning: "Needed.", candidates: [...user.matchAll(/^(t\d+): /gm)].map(m => ({ id: m[1], verdict: "required", reasoning: "The goal depends on it.", purpose: "The result cannot be trusted without it", acceptance: "Done and recorded" })) }),
+  triage: user => ({ reasoning: "Needed.", candidates: [...user.matchAll(/^(t\d+(?:\.\d+)*): /gm)].map(m => ({ id: m[1], verdict: "required", reasoning: "The goal depends on it.", purpose: "The result cannot be trusted without it", acceptance: "Done and recorded" })) }),
   acceptance: () => ({ achieved: false, method_ok: true, reasoning: "The follow-up is still open.", quotes: [], gaps: [] }),
   stop: () => ({ verdict: "continue", reasoning: "Work is open.", gaps: [], decisions: [], next: "Go on." }),
 };
@@ -328,7 +328,7 @@ test("live#1 a stop while bound children still run: wait for them, no judge call
     assert.equal(out.continue, true, `stop ${i + 1}`);
     assert.match(out.additionalContext, /background work you dispatched is still running/);
     assert.match(out.additionalContext, /Still running in the background: AuditA → t1; BenchB → t2\./);
-    assert.match(out.additionalContext, /Next action: call wait now/);
+    assert.match(out.additionalContext, /Next action: do independent open work/);
     assert.doesNotMatch(out.additionalContext, /Do not stop yet: the goal is not achieved/);
   }
   assert.equal(await f.emit("session_stop", stopEvent("Still waiting.")), undefined, "after four waits in a row the session settles");
@@ -460,7 +460,7 @@ test("live#3 the ledger prompt shows the existing requirements and forbids resta
   await f.tool({ op: "req_add", text: "Must run on the Jetson", quote: "run on the Jetson", source: { kind: "owner_message" } });
   await f.prompt("And it must run on the Jetson, as I said.");
   await tick(12);
-  const call = f.calls.find(c => c.kind === "ledger");
+  const call = f.calls.filter(c => c.kind === "ledger").at(-1);
   assert.match(call.system, /Do not add a requirement that restates an existing one/);
   assert.match(call.system, /Use "modify" only for an owner change/);
   assert.match(call.system, /add only the new, independently checkable part/);

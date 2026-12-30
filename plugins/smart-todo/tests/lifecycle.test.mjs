@@ -41,9 +41,9 @@ test("real isolated AgentSession: disabled built-in is invisible; enabled, a too
     assert.equal(exitCode, 0, stderr.slice(-4000));
     const result = JSON.parse(readFileSync(resultFile, "utf8"));
     assert.equal(result.providerCalls, 3, "the judge's gap, then the undecided node, then the cap");
-    // ONE ledger call reads the goal objective and the owner's first message together (live#3).
-    assert.deepEqual(result.judged, ["ledger", "stop", "stop"]);
-    assert.equal(result.traceLines, 3);
+    // The goal seeds the ledger, then the first owner message updates it (live#3).
+    assert.deepEqual(result.judged, ["ledger", "ledger", "stop", "stop"]);
+    assert.equal(result.traceLines, 4);
   } finally {
     rmSync(home.home, { recursive: true, force: true });
     rmSync(home.cwd, { recursive: true, force: true });
@@ -131,7 +131,10 @@ test("/smart-todo on switches one session on, the switch survives a reload, off 
   await g.slash("goal Independent map");
   assert.deepEqual(g.active(), ["todo", "smart_todo"]);
   assert.equal(g.state().goal.source, "plugin");
-  assert.equal(g.sent.at(-1).payload.excludeFromContext, true);
+  // /smart-todo goal starts the mainline turn immediately (§2.5), it does not
+  // just show a card: the last message is the start trigger.
+  assert.equal(g.sent.at(-1).payload.customType, "smart-todo:start");
+  assert.equal(g.sent.at(-1).options.triggerTurn, true);
 });
 
 test("double registration: the same API twice registers once; built-in and plugin copy on one session leave exactly one live instance", async () => {
@@ -283,7 +286,7 @@ test("the completion gate lists what is missing by id; a map mutation in the sam
   const blocked = await f.emit("tool_call", finish);
   assert.equal(blocked.block, true);
   assert.match(blocked.reason, /requirement R1 is not met/);
-  assert.match(blocked.reason, /node t2 is candidate and undecided/);
+  assert.match(blocked.reason, /node t1\.1 is candidate and undecided/);
   assert.match(blocked.reason, /node t1 is pending/);
   assert.match(blocked.reason, /owner decision d1 is unanswered/);
   // The agent can neither waive a requirement nor answer for the owner.
@@ -291,7 +294,7 @@ test("the completion gate lists what is missing by id; a map mutation in the sam
   assert.match((await f.tool({ op: "answer", id: "d1", answer: "yes" })).content[0].text, /owner's call/);
   await f.slash("answer d1 Ship it without the second camera");
   await f.slash("waive R1 Not needed for the pilot");
-  await f.tool({ op: "decide", decisions: [{ id: "t2", accept: false, reason: "covered by the pilot scope" }] });
+  await f.tool({ op: "decide", decisions: [{ id: "t1.1", accept: false, reason: "covered by the pilot scope" }] });
   await f.tool({ op: "done", id: "t1", evidence: "Passed on ARM" });
   assert.equal(await f.emit("tool_call", finish), undefined);
   const state = f.state();
@@ -305,7 +308,7 @@ test("the completion gate lists what is missing by id; a map mutation in the sam
   assert.equal(sameStep.block, true);
   assert.match(sameStep.reason, /separate step/);
   await f.slash("bogus");
-  assert.match(f.notices.at(-1)[0], /show \| on \| off \| goal <objective> \| focus <id> \| waive <R#> <reason> \| answer <d#> <text>/);
+  assert.match(f.notices.at(-1)[0], /show \| on \| off \| goal <objective> \[\--no-start\] \| start \| focus <id> \| waive <R#> <reason> \| answer <d#> <text>/);
 });
 
 test("restores the selected branch only, ignores v1 and broken snapshots, keeps the active goal after clear and bounds UI", async () => {

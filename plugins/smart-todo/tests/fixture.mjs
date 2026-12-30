@@ -25,6 +25,8 @@ export function kindOf(context) {
   if (system.includes("for each candidate surfaced")) return "triage";
   if (system.includes("is the PURPOSE of this node achieved")) return "acceptance";
   if (system.includes("about to stop")) return "stop";
+  if (system.includes("review the initial plan")) return "plan";
+  if (system.includes("answer ONE side-track (BTW) question")) return "btw";
   const question = questionOf(context.messages[0].content);
   if (question) return question.type;
   return "unknown";

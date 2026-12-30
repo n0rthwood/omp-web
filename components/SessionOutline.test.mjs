@@ -491,3 +491,13 @@ test("#146 prose previews are never treated as tool ids", () => {
   assert.equal(outlinePreviewText({ role: "assistant", preview: "我先看看代码" }, zhT), "我先看看代码");
   assert.equal(outlinePreviewText({ role: "assistant", preview: "read the file" }, zhT), "read the file");
 });
+
+test("#212 tool group summary keeps first and last tool names", async () => {
+  const { toolGroupToolSummary } = await import("./SessionOutline.tsx");
+  assert.equal(toolGroupToolSummary([{ toolNames: ["read"] }]), "read");
+  assert.equal(
+    toolGroupToolSummary([{ toolNames: ["read", "bash"] }, { toolNames: ["edit"] }]),
+    "read → edit",
+  );
+  assert.equal(toolGroupToolSummary([{ preview: "x" }, { preview: "y" }]), null);
+});

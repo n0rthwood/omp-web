@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { resolveSessionPath } from "@/lib/session-reader";
-import { readNewestSmartTodo } from "@/lib/smart-todo-journal";
+import { emptyHistory, readNewestSmartTodo } from "@/lib/smart-todo-journal";
 import { requireVisibleSession } from "@/lib/web-session-guard";
 import { isApiRequestAllowed } from "@/lib/request-security";
 
@@ -23,7 +23,7 @@ export async function GET(
     const filePath = getRpcSession(id)?.sessionFile || await resolveSessionPath(id);
     if (!filePath) return NextResponse.json({ error: "Session not found" }, { status: 404 });
     const snapshot = await readNewestSmartTodo(filePath);
-    return NextResponse.json(snapshot ?? { state: null, running: [], verdictTimes: {}, earlierVerdicts: [] }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json(snapshot ?? { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

@@ -5,12 +5,17 @@ import { useI18n } from "@/hooks/useI18n";
 import { apiPath } from "@/lib/api-path";
 import {
   compactCount,
+  groupSmartTodoVerdicts,
+  type SmartTodoVerdictGroup,
+  isSmartTodoAwaitingReport,
+  isSmartTodoRunning,
   parseSmartTodoModel,
   smartTodoAncestors,
   smartTodoDefaultExpanded,
   type SmartTodoDecision,
   type SmartTodoExtras,
   type SmartTodoModel,
+  type SmartTodoNode,
   type SmartTodoRequirement,
   type SmartTodoVerdict,
 } from "@/lib/smart-todo-model";
@@ -57,13 +62,48 @@ function toPayload(value: unknown): Payload | null {
   if (isRecord(value.verdictTimes)) {
     for (const [id, time] of Object.entries(value.verdictTimes)) if (typeof time === "string") verdictTimes[id] = time;
   }
+  const history = isRecord(value.history) ? value.history : undefined;
+  const historyVerdicts = history && Array.isArray(history.verdicts) ? history.verdicts : undefined;
+  const historyTotal = history && isRecord(history.totals) && typeof history.totals.verdicts === "number" ? history.totals.verdicts : undefined;
   return {
     state: value.state,
     running: Array.isArray(value.running) ? value.running.filter((id): id is string => typeof id === "string") : [],
     verdictTimes,
-    earlierVerdicts: Array.isArray(value.earlierVerdicts) ? value.earlierVerdicts : [],
+    // The journal's history carries every distinct verdict; the state's own
+    // verdicts win on duplicates (parseSmartTodoModel dedupes by id).
+    earlierVerdicts: historyVerdicts ?? (Array.isArray(value.earlierVerdicts) ? value.earlierVerdicts : []),
+    ...(Array.isArray(value.archivedNodes) && { archivedNodes: value.archivedNodes }),
+    ...(Array.isArray(value.awaitingReport) && { awaitingReport: value.awaitingReport.filter((entry): entry is string => typeof entry === "string") }),
+    ...(typeof value.totalVerdicts === "number" ? { totalVerdicts: value.totalVerdicts } : historyTotal !== undefined ? { totalVerdicts: historyTotal } : {}),
+    ...(typeof value.verdictTotal === "number" && { verdictTotal: value.verdictTotal }),
+    ...(typeof value.hasMoreVerdicts === "boolean" && { hasMoreVerdicts: value.hasMoreVerdicts }),
     ...(typeof value.updatedAt === "string" && { updatedAt: value.updatedAt }),
   };
+}
+
+/**
+ * Submit an owner decision directly. POSTs `{decisionId, answer}` to the
+ * session's answer route; throws on an empty answer or a non-ok response so
+ * the caller can show feedback instead of silently dropping it.
+ */
+export async function answerSmartTodoDecision(sessionId: string, decisionId: string, answer: string): Promise<unknown> {
+  const trimmed = answer.trim();
+  if (!trimmed) throw new Error("empty-answer");
+  const response = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sessionId)}/smart-todo/answer`), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ decisionId, answer: trimmed }),
+  });
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`;
+    try {
+      const body = await response.json() as { error?: unknown; message?: unknown };
+      if (typeof body.error === "string" && body.error) message = body.error;
+      else if (typeof body.message === "string" && body.message) message = body.message;
+    } catch { /* keep the status text */ }
+    throw new Error(message);
+  }
+  return response.json().catch(() => null);
 }
 
 /**
@@ -122,22 +162,74 @@ export function useSmartTodoState({ sessionId, signal, active, fallback }: {
   }, [loaded, sessionId, fallback]);
 }
 
-function DecisionCard({ decision, compact, initiallyExpanded, onPrefill, onShowNode }: {
+function DecisionCard({ decision, compact, sessionId, onPrefill, onShowNode, onAnswered }: {
   decision: SmartTodoDecision;
   /** Collapsed panel: the question and the answer button only. */
   compact: boolean;
-  initiallyExpanded: boolean;
+  sessionId?: string | null;
   onPrefill?: (text: string) => void;
   onShowNode: (id: string) => void;
+  onAnswered?: (decisionId: string, answer: string) => void;
 }) {
   const { t } = useI18n();
-  // The question, the recommendation and the answer buttons always show; the
-  // reason and the options open on demand so the task tree stays in view.
-  const [more, setMore] = useState(initiallyExpanded);
+  const [draft, setDraft] = useState("");
+  const [pending, setPending] = useState(false);
+  const [answered, setAnswered] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const command = `/smart-todo answer ${decision.id} `;
-  const hasMore = Boolean(decision.why) || decision.options.length > 0;
+  const submit = async () => {
+    const value = draft.trim();
+    if (!value) {
+      setError(t("smartTodo.answerErrorEmpty"));
+      return;
+    }
+    if (!sessionId) {
+      // Fallback: the /smart-todo answer command in the composer.
+      onPrefill?.(`${command}${value}`);
+      setAnswered(value);
+      onAnswered?.(decision.id, value);
+      return;
+    }
+    setPending(true);
+    setError(null);
+    try {
+      await answerSmartTodoDecision(sessionId, decision.id, value);
+      setAnswered(value);
+      onAnswered?.(decision.id, value);
+    } catch (caught) {
+      setError(t("smartTodo.answerError", { message: caught instanceof Error ? caught.message : String(caught) }));
+    } finally {
+      setPending(false);
+    }
+  };
+  if (compact) {
+    return (
+      <div className="stodo-decision" data-smart-todo-decision-id={decision.id}>
+        <div className="stodo-decision-q">
+          <span className="stodo-mono stodo-dim" style={{ marginRight: 6 }}>{decision.id}</span>
+          {decision.question}
+        </div>
+        <div className="stodo-actions">
+          <button type="button" className="stodo-btn" data-primary="true" data-smart-todo-answer={decision.id} onClick={() => onPrefill?.(command)}>
+            {t("smartTodo.answer")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (answered !== null) {
+    return (
+      <div className="stodo-decision" data-smart-todo-decision-id={decision.id} data-smart-todo-decision-state="answered">
+        <div className="stodo-decision-q">
+          <span className="stodo-mono stodo-dim" style={{ marginRight: 6 }}>{decision.id}</span>
+          {decision.question}
+        </div>
+        <div className="stodo-decision-why"><span className="stodo-dim">{t("smartTodo.answerSent")}: </span>{answered}</div>
+      </div>
+    );
+  }
   return (
-    <div className="stodo-decision" data-smart-todo-decision-id={decision.id}>
+    <div className="stodo-decision" data-smart-todo-decision-id={decision.id} data-smart-todo-decision-state={pending ? "pending" : "open"}>
       <div className="stodo-decision-q">
         <span className="stodo-mono stodo-dim" style={{ marginRight: 6 }}>{decision.id}</span>
         {decision.question}
@@ -147,42 +239,48 @@ function DecisionCard({ decision, compact, initiallyExpanded, onPrefill, onShowN
           </button>
         )}
       </div>
-      {!compact && more && decision.why && <div className="stodo-decision-why"><span className="stodo-dim">{t("smartTodo.decisionWhy")}: </span>{decision.why}</div>}
-      {!compact && more && decision.options.length > 0 && (
-        <ol className="stodo-options" aria-label={t("smartTodo.decisionOptions")}>
+      {decision.why && <div className="stodo-decision-why"><span className="stodo-dim">{t("smartTodo.decisionWhy")}: </span>{decision.why}</div>}
+      {decision.options.length > 0 && (
+        <div className="stodo-options" role="group" aria-label={t("smartTodo.decisionOptions")}>
           {decision.options.map((option, index) => (
-            <li key={index} className="stodo-option">
+            <button key={index} type="button" className="stodo-option" data-smart-todo-option={index} data-selected={draft === option ? "true" : undefined} disabled={pending}
+              onClick={() => { setDraft(option); setError(null); }}>
               <span className="stodo-option-n">{index + 1}</span>
               <span className="stodo-option-text">{option}</span>
-              {onPrefill && (
-                <button type="button" className="stodo-btn" data-small="true" title={t("smartTodo.answerWith")} onClick={() => onPrefill(`${command}${option}`)}>
-                  {t("smartTodo.choose")}
-                </button>
-              )}
-            </li>
+            </button>
           ))}
-        </ol>
-      )}
-      {!compact && decision.recommendation && (
-        <div className="stodo-recommend"><div data-clamped={more ? undefined : "true"}><b>{t("smartTodo.decisionRecommendation")}: </b>{decision.recommendation}</div></div>
-      )}
-      {(onPrefill || (!compact && hasMore)) && (
-        <div className="stodo-actions">
-          {onPrefill && (
-            <button type="button" className="stodo-btn" data-primary="true" data-smart-todo-answer={decision.id} onClick={() => onPrefill(command)}>
-              {t("smartTodo.answer")}
-            </button>
-          )}
-          {onPrefill && !compact && decision.recommendation && (
-            <button type="button" className="stodo-btn" onClick={() => onPrefill(`${command}${decision.recommendation}`)}>{t("smartTodo.answerRecommended")}</button>
-          )}
-          {!compact && hasMore && (
-            <button type="button" className="stodo-linkbtn" aria-expanded={more} data-smart-todo-decision-more={decision.id} onClick={() => setMore((value) => !value)}>
-              {more ? t("smartTodo.decisionLess") : t("smartTodo.decisionMore", { count: decision.options.length })}
-            </button>
-          )}
         </div>
       )}
+      {decision.recommendation && (
+        <div className="stodo-recommend"><b>{t("smartTodo.decisionRecommendation")}: </b>{decision.recommendation}</div>
+      )}
+      <form
+        className="stodo-answer-form"
+        data-smart-todo-answer-form={decision.id}
+        onSubmit={(event) => { event.preventDefault(); void submit(); }}
+      >
+        <label className="stodo-answer-label" htmlFor={`stodo-answer-${decision.id}`}>{t("smartTodo.answerLabel")}</label>
+        <textarea
+          id={`stodo-answer-${decision.id}`}
+          className="stodo-answer-input"
+          data-smart-todo-answer-input={decision.id}
+          rows={3}
+          placeholder={t("smartTodo.answerPlaceholder")}
+          value={draft}
+          disabled={pending}
+          onChange={(event) => { setDraft(event.target.value); setError(null); }}
+        />
+        <div className="stodo-actions">
+          <button type="submit" className="stodo-btn" data-primary="true" data-smart-todo-submit={decision.id} data-smart-todo-answer={decision.id} disabled={pending}>
+            {pending ? t("smartTodo.answerSubmitting") : t("smartTodo.answerSubmit")}
+          </button>
+          {decision.recommendation && (
+            <button type="button" className="stodo-btn" disabled={pending} onClick={() => { setDraft(decision.recommendation!); setError(null); }}>{t("smartTodo.answerRecommended")}</button>
+          )}
+          {!sessionId && <span className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.answerFallback")}</span>}
+        </div>
+        {error && <div role="alert" className="stodo-answer-error" data-smart-todo-answer-error={decision.id}>{error}</div>}
+      </form>
     </div>
   );
 }
@@ -231,7 +329,7 @@ function RequirementItem({ requirement, flash, onShowNode }: { requirement: Smar
 
 function VerdictItem({ verdict, initiallyOpen }: { verdict: SmartTodoVerdict; initiallyOpen: boolean }) {
   const [open, setOpen] = useState(initiallyOpen);
-  const expandable = Boolean(verdict.reasoning) || verdict.findings.length > 0 || verdict.quotes.length > 0;
+  const expandable = Boolean(verdict.reasoning) || verdict.findings.length > 0 || verdict.quotes.length > 0 || verdict.ownerQuestions.length > 0;
   return (
     <div className="stodo-verdict" data-smart-todo-verdict={verdict.kind} data-smart-todo-verdict-id={verdict.id}>
       <button type="button" className="stodo-verdict-head" aria-expanded={expandable ? open : undefined} onClick={() => setOpen((value) => !value)}>
@@ -242,6 +340,100 @@ function VerdictItem({ verdict, initiallyOpen }: { verdict: SmartTodoVerdict; in
         </span>
       </button>
       {open && expandable && <div className="stodo-verdict-body"><SmartTodoVerdictBody verdict={verdict} /></div>}
+    </div>
+  );
+}
+
+function VerdictGroup({ group, initiallyOpen, index }: { group: SmartTodoVerdictGroup; initiallyOpen: boolean; index: number }) {
+  const { t } = useI18n();
+  const [showEarlier, setShowEarlier] = useState(false);
+  return (
+    <div data-smart-todo-verdict-group={group.key} data-smart-todo-verdict-group-index={index}>
+      <VerdictItem verdict={group.latest} initiallyOpen={initiallyOpen} />
+      {group.earlier.length > 0 && (
+        <>
+          <button type="button" className="stodo-linkbtn" aria-expanded={showEarlier} data-smart-todo-verdict-history={group.key} onClick={() => setShowEarlier((value) => !value)}>
+            {showEarlier ? t("smartTodo.verdictHistoryHide") : t("smartTodo.verdictHistoryShow", { count: group.earlier.length })}
+          </button>
+          {showEarlier && group.earlier.map((verdict) => <VerdictItem key={verdict.id ?? verdict.seq} verdict={verdict} initiallyOpen={false} />)}
+        </>
+      )}
+    </div>
+  );
+}
+
+function ArchivedHistory({ model }: { model: SmartTodoModel }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  if (model.archivedNodes === 0) return null;
+  const completed = model.archivedNodeList.filter((node) => node.status === "completed").length;
+  const dropped = model.archivedNodeList.filter((node) => node.status === "dropped").length;
+  return (
+    <div className="stodo-archived" data-smart-todo-archived-history="true" data-smart-todo-archived-count={model.archivedNodes}>
+      <button type="button" className="stodo-linkbtn" aria-expanded={open} data-smart-todo-archived-toggle="true" onClick={() => setOpen((value) => !value)}>
+        {open ? t("smartTodo.archivedHide") : t("smartTodo.archivedShow")} · {t("smartTodo.archivedHistory", { count: model.archivedNodes })}
+        {model.archivedNodeList.length > 0 && model.archivedNodeList.length === model.archivedNodes ? ` · ${t("smartTodo.archivedBreakdown", { completed, dropped })}` : ""}
+      </button>
+      {open && (
+        <div data-smart-todo-archived-list="true" aria-label={t("smartTodo.archivedReadOnly")}>
+          {model.archivedNodeList.length === 0 && <div className="stodo-dim">{t("smartTodo.archivedNoNodes")}</div>}
+          {model.archivedNodeList.map((node: SmartTodoNode) => (
+            <div key={node.id} className="stodo-archived-row" data-smart-todo-archived-node={node.id} data-status={node.status} data-readonly="true">
+              <SmartTodoStatusIcon status={node.status} label={t(`smartTodo.status.${node.status}`)} />
+              <span className="stodo-id">{node.id}</span>
+              <span className="stodo-title">{node.title}</span>
+              <span className="stodo-badge">{t(`smartTodo.status.${node.status}`)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Folded BTW side-track: off the task tree, answers and a promote affordance.
+ *  Promotion is an explicit owner instruction, so the button only prefills the
+ *  `/smart-todo promote` command — the agent never promotes on its own. */
+function BtwSection({ model, onPrefill, initialOpen = false }: { model: SmartTodoModel; onPrefill?: (text: string) => void; initialOpen?: boolean }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(initialOpen);
+  if (model.btw.length === 0 && !model.mainline) return null;
+  return (
+    <div className="stodo-btw" data-smart-todo-btw="true" data-smart-todo-btw-count={model.btw.length}>
+      <button type="button" className="stodo-linkbtn" aria-expanded={open} data-smart-todo-btw-toggle="true" onClick={() => setOpen((value) => !value)}>
+        {open ? t("smartTodo.btw.hide") : t("smartTodo.btw.show")} · {t("smartTodo.btw.title", { count: model.btw.length })}
+      </button>
+      {model.mainline && (
+        <div className="stodo-btw-mainline" data-smart-todo-mainline="true">
+          <span className="stodo-dim">{t("smartTodo.mainline")}: </span>
+          {model.mainline.text}
+        </div>
+      )}
+      {open && (
+        <div data-smart-todo-btw-list="true">
+          {model.btw.length === 0 && <div className="stodo-dim">{t("smartTodo.btw.none")}</div>}
+          {model.btw.map((entry) => (
+            <div key={entry.id} className="stodo-btw-row" data-smart-todo-btw-entry={entry.id} data-status={entry.status}>
+              <span className="stodo-mono stodo-dim" style={{ marginRight: 6 }}>{entry.id}</span>
+              {entry.question}
+              <span className="stodo-badge">{t(`smartTodo.btw.${entry.status}`)}</span>
+              {entry.answer && (
+                <div className="stodo-btw-answer" data-smart-todo-btw-answer={entry.id}>
+                  <span className="stodo-dim">{t("smartTodo.btw.answer")}: </span>
+                  {entry.answer}
+                </div>
+              )}
+              {entry.status === "open" || entry.status === "answered" ? (
+                <div className="stodo-actions">
+                  <button type="button" className="stodo-btn" data-smart-todo-btw-promote={entry.id} title={t("smartTodo.btw.promoteHint")} onClick={() => onPrefill?.(`/smart-todo promote ${entry.id} `)}>
+                    {t("smartTodo.btw.promote")}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -258,14 +450,16 @@ function readOpenPreference(): boolean {
   return window.innerWidth >= 900 && window.innerHeight >= 720;
 }
 
-export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initialOpen, decisionsExpanded = false, popover = false, onClose }: {
+export function SmartTodoPanel({ model, sessionId, onPrefill, initialTab = "tasks", initialOpen, popover = false, onClose, btwInitialOpen = false }: {
   model: SmartTodoModel;
-  /** Put a command into the composer (the answer affordance). */
+  /** Session the answer route belongs to; without it answers fall back to the /smart-todo command. */
+  sessionId?: string | null;
+  /** Put a command into the composer (the answer fallback). */
   onPrefill?: (text: string) => void;
   initialTab?: SmartTodoTab;
   initialOpen?: boolean;
-  /** Open decisions start with their reason and options shown. */
-  decisionsExpanded?: boolean;
+  /** Test seam: render the folded BTW area open. */
+  btwInitialOpen?: boolean;
   /** Rendered as a popover anchored to the status bar. */
   popover?: boolean;
   onClose?: () => void;
@@ -274,6 +468,7 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
   const [open, setOpen] = useState(() => initialOpen ?? readOpenPreference());
   const [tab, setTab] = useState<SmartTodoTab>(initialTab);
   const [runningOnly, setRunningOnly] = useState(false);
+  const [verdictVisible, setVerdictVisible] = useState(12);
   // User choices on top of the state-derived default; they survive a refresh.
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const [detailed, setDetailed] = useState<ReadonlySet<string>>(() => new Set());
@@ -369,17 +564,20 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
   const answered = model.decisions.filter((decision) => !decision.open);
   const focusNode = model.focus ? model.nodes.get(model.focus) : undefined;
   const runningView = useMemo(() => {
+    // Only a real subagent dispatch counts: in_progress alone is not running.
+    const ids = [...model.nodes.values()].filter((node) => node.parentId !== null && isSmartTodoRunning(node)).map((node) => node.id);
     const visible = new Set<string>();
-    let count = 0;
-    for (const node of model.nodes.values()) {
-      if (node.parentId === null) continue;
-      if (node.status !== "in_progress" && node.reportState !== "running") continue;
-      count += 1;
-      visible.add(node.id);
-      for (const ancestor of smartTodoAncestors(model, node.id)) visible.add(ancestor);
+    for (const nodeId of ids) {
+      visible.add(nodeId);
+      for (const ancestor of smartTodoAncestors(model, nodeId)) visible.add(ancestor);
     }
-    return { visible, count };
+    return { visible, ids, count: ids.length };
   }, [model]);
+  const awaitingIds = useMemo(
+    () => [...model.nodes.values()].filter((node) => node.parentId !== null && isSmartTodoAwaitingReport(node)).map((node) => node.id),
+    [model],
+  );
+  const verdictGroups = useMemo(() => groupSmartTodoVerdicts(model.verdicts), [model]);
   const treeExpanded = useMemo(() => {
     if (!runningOnly) return expanded;
     const set = new Set(expanded);
@@ -393,7 +591,7 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
   const tabs: { id: SmartTodoTab; label: string; count: string }[] = [
     { id: "tasks", label: t("smartTodo.panel.tasks"), count: `${model.closedNodes}/${model.totalNodes}` },
     { id: "ledger", label: t("smartTodo.panel.ledger"), count: `${model.metRequirements}/${model.requirements.length}` },
-    { id: "judge", label: t("smartTodo.panel.judge"), count: String(model.verdicts.length) },
+    { id: "judge", label: t("smartTodo.panel.judge"), count: String(model.totalVerdicts) },
   ];
 
   const needsYou = openDecisions.length > 0 && (
@@ -403,7 +601,7 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
             <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 1.5l6 10.5H1z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" /><path d="M7 5.5v3M7 10.2v.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
             {t("smartTodo.decisions", { count: openDecisions.length })}
           </div>
-          {openDecisions.map((decision) => <DecisionCard key={decision.id} decision={decision} compact={!open} initiallyExpanded={decisionsExpanded} onPrefill={onPrefill} onShowNode={showNode} />)}
+          {openDecisions.map((decision) => <DecisionCard key={decision.id} decision={decision} compact={!open} sessionId={sessionId} onPrefill={onPrefill} onShowNode={showNode} />)}
         </div>
       );
 
@@ -419,7 +617,10 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
         <SmartTodoCaret className="stodo-caret" open={open} />
         <span className="stodo-bar-title">{t("smartTodo.title")}</span>
         <span className="stodo-meter" aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
-        <span className="stodo-mono" title={t("smartTodo.panel.progress", { done: model.closedNodes, total: model.totalNodes })}>{model.closedNodes}/{model.totalNodes}</span>
+        <span className="stodo-mono" title={model.archivedNodes > 0 ? t("smartTodo.panel.progressWithArchived", { done: model.closedNodes, total: model.totalNodes, archived: model.archivedNodes }) : t("smartTodo.panel.progress", { done: model.closedNodes, total: model.totalNodes })}>{model.closedNodes}/{model.totalNodes}</span>
+        {model.archivedNodes > 0 && <span className="stodo-pill" data-smart-todo-archived-total={model.archivedNodes}>{t("smartTodo.archived", { count: model.archivedNodes })}</span>}
+        {runningView.count > 0 && <span className="stodo-pill" data-tone="accent" data-smart-todo-running={runningView.count} title={t("smartTodo.panel.runningIds", { ids: runningView.ids.join(", ") })}>{t("smartTodo.panel.running", { count: runningView.count })}</span>}
+        {awaitingIds.length > 0 && <span className="stodo-pill" data-tone="warn" data-smart-todo-awaiting={awaitingIds.length} title={t("smartTodo.panel.awaitingIds", { ids: awaitingIds.join(", ") })}>{t("smartTodo.panel.awaiting", { count: awaitingIds.length })}</span>}
         {model.requirements.length > 0 && (
           <span className="stodo-pill" data-tone={model.metRequirements === model.requirements.length ? "ok" : undefined} title={t("smartTodo.requirements", { met: model.metRequirements, total: model.requirements.length })}>
             R {model.metRequirements}/{model.requirements.length}
@@ -429,6 +630,7 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
         {model.undecidedNodes > 0 && <span className="stodo-pill stodo-hide-narrow" data-tone="accent">{t("smartTodo.panel.undecided", { count: model.undecidedNodes })}</span>}
         {model.blockedNodes > 0 && <span className="stodo-pill" data-tone="danger">{t("smartTodo.panel.blocked", { count: model.blockedNodes })}</span>}
         {model.disabled && <span className="stodo-pill">{t("smartTodo.disabled")}</span>}
+        {model.btw.length > 0 && <span className="stodo-pill" data-smart-todo-btw-count={model.btw.length}>{t("smartTodo.btw.title", { count: model.btw.length })}</span>}
         <span className="stodo-bar-focus">
           {focusNode ? `${t("smartTodo.focusLabel")}: ${focusNode.id} ${focusNode.title}` : !open ? model.goalText : ""}
         </span>
@@ -476,6 +678,8 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
                     {t("smartTodo.tree.expandAll")}
                   </button>
                   <button type="button" className="stodo-linkbtn" onClick={() => { setOverrides(new Map()); setDetailed(new Set()); }}>{t("smartTodo.tree.reset")}</button>
+                  {runningView.count > 0 && <span data-smart-todo-running-ids="true">{t("smartTodo.panel.runningIds", { ids: runningView.ids.join(", ") })}</span>}
+                  {awaitingIds.length > 0 && <span data-smart-todo-awaiting-ids="true">{t("smartTodo.panel.awaitingIds", { ids: awaitingIds.join(", ") })}</span>}
                   {model.archivedNodes > 0 && <span style={{ marginLeft: "auto" }}>{t("smartTodo.archivedTotal", { count: model.archivedNodes })}</span>}
                 </div>
                 {runningOnly && runningView.count === 0 ? (
@@ -494,6 +698,8 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
                     onShowRequirement={showRequirement}
                   />
                 )}
+                <ArchivedHistory model={model} />
+                <BtwSection model={model} onPrefill={onPrefill} initialOpen={btwInitialOpen} />
               </>
             )}
             {tab === "ledger" && (
@@ -519,7 +725,21 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
             {tab === "judge" && (
               <div>
                 {model.verdicts.length === 0 && <div className="stodo-empty">{t("smartTodo.noVerdicts")}</div>}
-                {model.verdicts.map((verdict, index) => <VerdictItem key={verdict.id ?? index} verdict={verdict} initiallyOpen={index === 0} />)}
+                {model.verdicts.length > 0 && (
+                  <div className="stodo-dim" data-smart-todo-verdicts-total={model.totalVerdicts}>
+                    {t("smartTodo.verdictsTotal", { total: model.totalVerdicts })}
+                    {model.totalVerdicts !== model.verdicts.length && ` · ${t("smartTodo.verdictsShowing", { shown: verdictGroups.slice(0, verdictVisible).reduce((sum, group) => sum + 1 + group.earlier.length, 0), total: model.totalVerdicts })}`}
+                  </div>
+                )}
+                {verdictGroups.slice(0, verdictVisible).map((group, index) => (
+                  <VerdictGroup key={group.key} group={group} index={index} initiallyOpen={index === 0} />
+                ))}
+                {(verdictVisible < verdictGroups.length || (model.hasMoreVerdicts && verdictVisible >= verdictGroups.length)) && (
+                  <button type="button" className="stodo-linkbtn" data-smart-todo-verdicts-load-more="true" disabled={verdictVisible >= verdictGroups.length}
+                    onClick={() => setVerdictVisible((value) => value + 12)}>
+                    {t("smartTodo.verdictsLoadMore")}
+                  </button>
+                )}
                 {model.spend && (
                   <div className="stodo-spend" data-smart-todo-spend="true">
                     {t("smartTodo.spend", { calls: model.spend.calls, input: compactCount(model.spend.inputTokens), output: compactCount(model.spend.outputTokens) })}
@@ -539,17 +759,17 @@ export function SmartTodoPanel({ model, onPrefill, initialTab = "tasks", initial
  * widget: the bar stays a single line, and the full tree opens as a popover
  * above it only when clicked.
  */
-export function SmartTodoStatus({ model, onPrefill }: { model: SmartTodoModel; onPrefill?: (text: string) => void }) {
+export function SmartTodoStatus({ model, sessionId, onPrefill }: { model: SmartTodoModel; sessionId?: string | null; onPrefill?: (text: string) => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const runningCount = useMemo(() => {
-    let count = 0;
-    for (const node of model.nodes.values()) {
-      if (node.parentId === null) continue;
-      if (node.status === "in_progress" || node.reportState === "running") count += 1;
-    }
-    return count;
-  }, [model]);
+  const runningCount = useMemo(
+    () => [...model.nodes.values()].filter((node) => node.parentId !== null && isSmartTodoRunning(node)).length,
+    [model],
+  );
+  const awaitingCount = useMemo(
+    () => [...model.nodes.values()].filter((node) => node.parentId !== null && isSmartTodoAwaitingReport(node)).length,
+    [model],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -579,13 +799,19 @@ export function SmartTodoStatus({ model, onPrefill }: { model: SmartTodoModel; o
             {t("smartTodo.panel.running", { count: runningCount })}
           </span>
         )}
+        {awaitingCount > 0 && (
+          <span className="stodo-pill" data-tone="warn" data-smart-todo-awaiting={awaitingCount}>
+            {t("smartTodo.panel.awaiting", { count: awaitingCount })}
+          </span>
+        )}
+        {model.archivedNodes > 0 && <span className="stodo-pill stodo-hide-narrow" data-smart-todo-archived-total={model.archivedNodes}>{t("smartTodo.archived", { count: model.archivedNodes })}</span>}
         {model.openDecisions > 0 && <span className="stodo-pill" data-tone="warn" data-smart-todo-needs-you={model.openDecisions}>{t("smartTodo.panel.needsYou", { count: model.openDecisions })}</span>}
         {model.undecidedNodes > 0 && <span className="stodo-pill stodo-hide-narrow" data-tone="accent">{t("smartTodo.panel.undecided", { count: model.undecidedNodes })}</span>}
         {model.blockedNodes > 0 && <span className="stodo-pill" data-tone="danger">{t("smartTodo.panel.blocked", { count: model.blockedNodes })}</span>}
       </button>
       {open && (
         <div className="stodo-popover" role="dialog" aria-label={t("smartTodo.panel.label")}>
-          <SmartTodoPanel model={model} onPrefill={onPrefill} initialOpen popover onClose={() => setOpen(false)} />
+          <SmartTodoPanel model={model} sessionId={sessionId} onPrefill={onPrefill} initialOpen popover onClose={() => setOpen(false)} />
         </div>
       )}
     </div>

@@ -3,9 +3,17 @@
 import { useCallback, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import {
+  formatSmartTodoDuration,
+  isSmartTodoAwaitingReport,
   isSmartTodoClosed,
+  isSmartTodoRunning,
+  isSmartTodoStartedNoSubagent,
   isSmartTodoUndecided,
+  smartTodoAuditStatus,
+  smartTodoFindingSection,
+  smartTodoTriageCounts,
   smartTodoVerdictFor,
+  type SmartTodoFinding,
   type SmartTodoModel,
   type SmartTodoNode,
   type SmartTodoStatus,
@@ -78,21 +86,137 @@ function formatClock(iso: string | undefined): string | undefined {
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-/** A judge verdict's reasoning, per-question findings and quotes. */
+function findingStatusKey(finding: SmartTodoFinding): string {
+  const value = (finding.status ?? finding.finding ?? "").toLowerCase().replace(/-/g, "_");
+  return value;
+}
+
+function statusTone(status: string): string | undefined {
+  if (status === "satisfied" || status === "required" || status === "pass" || status === "passed") return "ok";
+  if (status === "not_satisfied" || status === "failed") return "danger";
+  if (status === "cannot_tell" || status === "pending" || status === "timeout") return "warn";
+  if (status === "owner" || status === "for_owner") return "accent";
+  return undefined;
+}
+
+const KNOWN_FINDING_STATUSES: readonly string[] = ["satisfied", "not_satisfied", "cannot_tell", "not_in_scope", "owner", "failed", "timeout", "pending", "required", "not_required", "for_owner"];
+
+function FindingStatus({ finding }: { finding: SmartTodoFinding }) {
+  const { t } = useI18n();
+  const key = findingStatusKey(finding);
+  const label = key === "none" ? t("smartTodo.finding.none") : KNOWN_FINDING_STATUSES.includes(key) ? t(`smartTodo.findingStatus.${key}`) : key;
+  return <span className="stodo-badge" data-tone={statusTone(key)} data-smart-todo-finding-status={key}>{label}</span>;
+}
+
+/** Structured verdict body: requirement checks, M1–M7 audits, owner
+ *  questions and triage as tables/chips; raw reasoning collapsed. */
 export function SmartTodoVerdictBody({ verdict }: { verdict: SmartTodoVerdict }) {
   const { t } = useI18n();
+  const requirements = verdict.findings.filter((finding) => smartTodoFindingSection(finding) === "requirement");
+  const audits = verdict.findings.filter((finding) => smartTodoFindingSection(finding) === "audit")
+    .sort((a, b) => (a.auditId ?? "").localeCompare(b.auditId ?? ""));
+  const ownerFindings = verdict.findings.filter((finding) => smartTodoFindingSection(finding) === "owner");
+  const triageFindings = verdict.findings.filter((finding) => smartTodoFindingSection(finding) === "triage");
+  const other = verdict.findings.filter((finding) => {
+    const section = smartTodoFindingSection(finding);
+    return section === "other";
+  });
+  const showRequirements = requirements.length > 0 || ["requirement", "ledger", "acceptance", "stop"].includes(verdict.kind);
+  const showTriage = verdict.kind === "triage" || triageFindings.length > 0 || Boolean(verdict.triageCounts);
+  const triage = smartTodoTriageCounts(verdict);
+  const ownerQuestions = [...verdict.ownerQuestions];
+  for (const finding of ownerFindings) {
+    const question = finding.finding ?? finding.question ?? finding.subject;
+    if (question && !ownerQuestions.some((entry) => entry.question === question)) {
+      ownerQuestions.push({ question, options: [], ...(finding.reasoning && { why: finding.reasoning }), ...(finding.subject && { from: finding.subject }) });
+    }
+  }
   return (
     <>
-      {verdict.reasoning && (
-        <div data-smart-todo-reasoning="true">
-          <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.reasoning")}</div>
-          <div className="stodo-reasoning">{verdict.reasoning}</div>
+      {showRequirements && (
+        <div style={{ marginTop: 6 }} data-smart-todo-checks="requirements">
+          <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.checks.requirements")}</div>
+          {requirements.length === 0 ? (
+            <div className="stodo-dim">{t("smartTodo.checks.none")}</div>
+          ) : (
+            <table className="stodo-table">
+              <thead><tr><th scope="col">{t("smartTodo.linkedNodes")}</th><th scope="col">{t("smartTodo.checks.status")}</th><th scope="col">{t("smartTodo.checks.reason")}</th></tr></thead>
+              <tbody>
+                {requirements.map((finding, index) => (
+                  <tr key={index} data-smart-todo-check={finding.subject ?? index}>
+                    <td className="stodo-mono">{finding.subject ?? finding.question ?? ""}</td>
+                    <td><FindingStatus finding={finding} /></td>
+                    <td>
+                      {finding.missing ? <span><b>{t("smartTodo.checks.missing")}:</b> {finding.missing}</span> : finding.reasoning}
+                      {finding.ms ? <span className="stodo-dim" style={{ marginLeft: 6 }}>⏱ {formatSmartTodoDuration(finding.ms)}</span> : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       )}
-      {verdict.findings.length > 0 && (
+      {audits.length > 0 && (
+        <div style={{ marginTop: 6 }} data-smart-todo-audits="true">
+          <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.audit.section")}</div>
+          {audits.map((finding, index) => {
+            const status = smartTodoAuditStatus(finding);
+            const tone = status === "pass" ? "ok" : status === "gap" || status === "failed" ? "danger" : status === "owner" ? "accent" : status === "pending" ? "warn" : undefined;
+            const auditId = finding.auditId;
+            return (
+              <div key={index} className="stodo-audit-row" data-smart-todo-audit={auditId ?? finding.question ?? index} data-smart-todo-audit-status={status}>
+                <span className="stodo-mono">{auditId ?? finding.question ?? ""}</span>
+                {auditId && <span title={t(`smartTodo.auditDesc.${auditId}`)}>{t(`smartTodo.audit.${auditId}`)}</span>}
+                <span className="stodo-badge" data-tone={tone}>{t(`smartTodo.auditStatus.${status}`)}</span>
+                {finding.subject && !auditId && <span className="stodo-dim">{finding.subject}</span>}
+                {finding.reasoning && <span style={{ flex: "1 1 12em" }}>{finding.reasoning}</span>}
+                {finding.ms ? <span className="stodo-mono stodo-dim">⏱ {formatSmartTodoDuration(finding.ms)}</span> : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {ownerQuestions.length > 0 && (
+        <div style={{ marginTop: 6 }} data-smart-todo-owner-questions="true">
+          <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.ownerQuestions")}</div>
+          {ownerQuestions.map((question, index) => (
+            <div key={index} className="stodo-finding">
+              <div className="stodo-finding-q">{question.question}</div>
+              {question.why && <div><span className="stodo-dim">{t("smartTodo.ownerWhy")}: </span>{question.why}</div>}
+              {question.options.length > 0 && <div className="stodo-links">{question.options.map((option, optionIndex) => <span key={optionIndex} className="stodo-badge">{option}</span>)}</div>}
+              {question.from && <div className="stodo-mono stodo-dim">{question.from}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+      {showTriage && (
+        <div style={{ marginTop: 6 }} data-smart-todo-triage="true">
+          <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.triage.section")}</div>
+          {(triage.required || triage.notRequired || triage.forOwner || triageFindings.length > 0) ? (
+            <>
+              <div className="stodo-links">
+                <span className="stodo-badge" data-tone="ok">{t("smartTodo.triage.required", { count: triage.required })}</span>
+                <span className="stodo-badge">{t("smartTodo.triage.notRequired", { count: triage.notRequired })}</span>
+                <span className="stodo-badge" data-tone="accent">{t("smartTodo.triage.forOwner", { count: triage.forOwner })}</span>
+              </div>
+              {triageFindings.map((finding, index) => (
+                <div key={index} className="stodo-finding">
+                  {(finding.subject || finding.question) && <div className="stodo-finding-q">{finding.subject && <span className="stodo-mono stodo-dim" style={{ marginRight: 6 }}>{finding.subject}</span>}{finding.question}</div>}
+                  <FindingStatus finding={finding} />
+                  {finding.reasoning && <div style={{ marginTop: 3 }}>{finding.reasoning}</div>}
+                </div>
+              ))}
+            </>
+          ) : (
+            <div className="stodo-dim">{t("smartTodo.triage.none")}</div>
+          )}
+        </div>
+      )}
+      {other.length > 0 && (
         <div style={{ marginTop: 6 }}>
           <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.findings")}</div>
-          {verdict.findings.map((finding, index) => (
+          {other.map((finding, index) => (
             <div key={index} className="stodo-finding" data-smart-todo-finding={index}>
               {(finding.question || finding.subject) && (
                 <div className="stodo-finding-q">
@@ -100,11 +224,18 @@ export function SmartTodoVerdictBody({ verdict }: { verdict: SmartTodoVerdict })
                   {finding.question}
                 </div>
               )}
-              {finding.finding && <div style={{ color: "var(--text)" }}>{finding.finding}</div>}
+              {finding.finding && finding.finding !== "none" && <div style={{ color: "var(--text)" }}>{finding.finding}</div>}
+              {finding.finding === "none" && <div>{t("smartTodo.finding.none")}</div>}
               {finding.reasoning && <div>{finding.reasoning}</div>}
             </div>
           ))}
         </div>
+      )}
+      {verdict.reasoning && (
+        <details className="stodo-reasoning-wrap" data-smart-todo-reasoning-wrap="true">
+          <summary className="stodo-dim" style={{ fontSize: 11, cursor: "pointer" }}>{t("smartTodo.reasoning")}</summary>
+          <div className="stodo-reasoning">{verdict.reasoning}</div>
+        </details>
       )}
       {verdict.quotes.length > 0 && (
         <div style={{ marginTop: 6 }}>
@@ -124,8 +255,17 @@ export function SmartTodoVerdictMeta({ verdict }: { verdict: SmartTodoVerdict })
       {verdict.id && <span className="stodo-mono">{verdict.id}</span>}
       <span className="stodo-badge" data-tone="accent">{SMART_TODO_VERDICT_KINDS.includes(verdict.kind) ? t(`smartTodo.verdictKind.${verdict.kind}`) : verdict.kind}</span>
       {verdict.subject && <span className="stodo-mono">{verdict.subject}</span>}
+      {verdict.wallMs !== undefined && (
+        <span className="stodo-walltime" data-smart-todo-walltime={verdict.wallMs} title={t("smartTodo.verdict.walltime", { duration: formatSmartTodoDuration(verdict.wallMs) })}>
+          {t("smartTodo.verdict.walltime", { duration: formatSmartTodoDuration(verdict.wallMs) })}
+        </span>
+      )}
+      {verdict.calls !== undefined && <span data-smart-todo-verdict-calls={verdict.calls}>{t("smartTodo.verdict.calls", { count: verdict.calls })}</span>}
+      {verdict.parallel !== undefined && <span data-smart-todo-verdict-parallel={verdict.parallel}>{t("smartTodo.verdict.parallel", { count: verdict.parallel })}</span>}
+      {verdict.lagMs !== undefined && <span data-smart-todo-verdict-lag={verdict.lagMs}>{t("smartTodo.verdict.lag", { duration: formatSmartTodoDuration(verdict.lagMs) })}</span>}
+      {verdict.partial && <span className="stodo-badge" data-tone="warn">{t("smartTodo.verdict.partial")}</span>}
       {verdict.model && <span title={t("smartTodo.model")}>{verdict.model}</span>}
-      {time && <span>{time}</span>}
+      {time && <span data-smart-todo-journal-time={verdict.time}>{t("smartTodo.verdict.recordedAt", { time })}</span>}
     </>
   );
 }
@@ -137,6 +277,7 @@ function NodeDetail({ model, node }: { model: SmartTodoModel; node: SmartTodoNod
   const rows: [string, ReactNode][] = [];
   if (node.purpose) rows.push([t("smartTodo.purpose"), node.purpose]);
   if (node.acceptance) rows.push([t("smartTodo.acceptance"), node.acceptance]);
+  if (node.whyHere) rows.push([t("smartTodo.whyHere"), node.whyHere]);
   if (node.rationale) rows.push([t("smartTodo.rationale"), node.rationale]);
   if (node.evidence) rows.push([t("smartTodo.evidence"), node.evidence]);
   const origin = node.origin && ORIGINS.includes(node.origin) ? t(`smartTodo.origin.${node.origin}`) : node.origin;
@@ -172,6 +313,10 @@ function NodeDetail({ model, node }: { model: SmartTodoModel; node: SmartTodoNod
             <span style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}><SmartTodoVerdictMeta verdict={verdict} /></span>
           </div>
           {verdict.conclusion && <div style={{ color: "var(--text)", fontWeight: 600, marginBottom: 4 }}>{verdict.conclusion}</div>}
+          {(() => {
+            const earlierCount = model.verdicts.filter((entry) => entry !== verdict && (entry.subject === node.id || (node.verdictId && entry.id === node.verdictId))).length;
+            return earlierCount > 0 ? <div className="stodo-dim" data-smart-todo-earlier-verdicts={earlierCount}>{t("smartTodo.earlierVerdictsForNode", { count: earlierCount })}</div> : null;
+          })()}
           <SmartTodoVerdictBody verdict={verdict} />
         </div>
       )}
@@ -235,7 +380,10 @@ function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number;
         data-smart-todo-node-id={node.id}
         data-status={node.status}
         data-kind={node.kind}
-        data-running={node.reportState === "running" || node.status === "in_progress" ? "true" : undefined}
+        data-running={isSmartTodoRunning(node) ? "true" : undefined}
+        data-smart-todo-dispatch={node.dispatchState}
+        data-awaiting-report={isSmartTodoAwaitingReport(node) ? "true" : undefined}
+        data-started-no-subagent={isSmartTodoStartedNoSubagent(node) ? "true" : undefined}
         data-closed={closed ? "true" : undefined}
         data-undecided={undecided ? "true" : undefined}
         data-focus={isFocus ? "true" : undefined}
@@ -257,12 +405,16 @@ function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number;
         <SmartTodoStatusIcon status={node.status} label={statusLabel} />
         <span className="stodo-id">{node.id}</span>
         <span className="stodo-title">{node.title}</span>
+        {(node.parentId === null || node.parentId === "t0") && node.whyHere && <span className="stodo-why-here" data-smart-todo-why-here={node.id}>{t("smartTodo.whyHere")}: {node.whyHere}</span>}
         <span className="stodo-meta">
           {undecided && <span className="stodo-badge" data-tone="dashed" title={t("smartTodo.notAccepted")}>{statusLabel}</span>}
           {node.status === "blocked" && <span className="stodo-badge" data-tone="danger">{statusLabel}</span>}
           {isFocus && <span className="stodo-badge" data-tone="accent">{t("smartTodo.focusLabel")}</span>}
           {node.ownerCheck && <span className="stodo-badge" data-tone="warn" data-smart-todo-owner-check="true">{t("smartTodo.ownerCheck")}</span>}
-          {node.reportState && (
+          {isSmartTodoRunning(node) && <span className="stodo-badge" data-tone="accent" data-smart-todo-report="running">{t("smartTodo.report.running")}</span>}
+          {isSmartTodoAwaitingReport(node) && <span className="stodo-badge" data-tone="warn" data-smart-todo-report="awaiting_report">{t("smartTodo.dispatch.awaitingReport")}</span>}
+          {isSmartTodoStartedNoSubagent(node) && <span className="stodo-badge" data-smart-todo-report="started">{t("smartTodo.dispatch.startedNoSubagent")}</span>}
+          {!isSmartTodoRunning(node) && node.reportState && node.reportState !== "running" && (
             <span className="stodo-badge" data-tone={REPORT_TONE[node.reportState]} data-smart-todo-report={node.reportState}>
               {t(`smartTodo.report.${node.reportState}`)}
             </span>
@@ -289,7 +441,12 @@ function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number;
               {node.closedDescendants}/{node.descendants}
             </span>
           )}
-          {node.archived > 0 && <span className="stodo-count" data-smart-todo-archived={node.archived}>{t("smartTodo.archived", { count: node.archived })}</span>}
+          {node.archived > 0 && (
+            <span className="stodo-count" data-smart-todo-archived={node.archived} data-smart-todo-archived-completed={node.archivedCompleted} data-smart-todo-archived-dropped={node.archivedDropped}
+              title={node.archivedCompleted !== undefined || node.archivedDropped !== undefined ? t("smartTodo.archivedBreakdown", { completed: node.archivedCompleted ?? 0, dropped: node.archivedDropped ?? 0 }) : undefined}>
+              {t("smartTodo.archived", { count: node.archived })}
+            </span>
+          )}
         </span>
       </div>
       {showDetail && <NodeDetail model={model} node={node} />}

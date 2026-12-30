@@ -17,6 +17,10 @@ export type SmartTodoVerdictKind = string;
 export const SMART_TODO_VERDICT_KINDS: readonly string[] = ["ledger", "triage", "acceptance", "stop", "requirement", "audit", "owner_need"];
 /** What is known about a node's subagent report. */
 export type SmartTodoReportState = "running" | "stored" | "incomplete" | "failed";
+/** Dispatch lifecycle, distinct from a node's plan status: only `running`
+ *  means a subagent is actually in flight. `awaiting_report` means the
+ *  dispatch finished but no report is stored yet. */
+export type SmartTodoDispatchState = "running" | "awaiting_report" | "done" | "lost";
 
 export interface SmartTodoReport {
   result?: string;
@@ -47,6 +51,13 @@ export interface SmartTodoNode {
   verdictId?: string;
   /** Closed children compacted away by the plugin under size pressure. */
   archived: number;
+  /** Breakdown of `archived` when the payload carries completed/dropped counts. */
+  archivedCompleted?: number;
+  archivedDropped?: number;
+  /** Planning rationale for why this node sits at its level (whyHere / planRationale). */
+  whyHere?: string;
+  /** Subagent dispatch state, when the payload carries one. */
+  dispatchState?: SmartTodoDispatchState;
   children: SmartTodoNode[];
   /** Descendant counts (the node itself excluded). */
   descendants: number;
@@ -69,6 +80,27 @@ export interface SmartTodoFinding {
   subject?: string;
   finding?: string;
   reasoning?: string;
+  /** Structured kind when present: requirement | audit | owner_need | scope | triage. */
+  type?: string;
+  /** Normalised status when present (satisfied, not_satisfied, required, …). */
+  status?: string;
+  /** Audit applicability: applies | not_applicable. */
+  applicability?: "applies" | "not_applicable";
+  /** M1–M7 audit id, extracted from question/subject when present. */
+  auditId?: "M1" | "M2" | "M3" | "M4" | "M5" | "M6" | "M7";
+  /** Per-question wall time in ms, when present. */
+  ms?: number;
+  /** What evidence/work is missing (requirement checks). */
+  missing?: string;
+  /** Who has to act (agent | owner) for owner-need findings. */
+  who?: string;
+}
+
+export interface SmartTodoOwnerQuestion {
+  question: string;
+  why?: string;
+  options: string[];
+  from?: string;
 }
 
 export interface SmartTodoVerdict {
@@ -83,6 +115,22 @@ export interface SmartTodoVerdict {
   seq: number;
   /** ISO time the verdict first appeared in the journal, when the server knows it. */
   time?: string;
+  /** Judge wall time in ms — distinct from `time` (journal appearance). */
+  wallMs?: number;
+  /** Number of judge calls behind this verdict. */
+  calls?: number;
+  /** Peak calls in flight inside one judgement. */
+  parallel?: number;
+  /** Async lag in ms (report captured → verdict applied). */
+  lagMs?: number;
+  /** A partial judgement: some questions got no answer. */
+  partial?: boolean;
+  /** Stored language of this verdict's free text, when present. */
+  language?: string;
+  /** Owner questions raised by this verdict, when structured. */
+  ownerQuestions: SmartTodoOwnerQuestion[];
+  /** Triage tallies when structured (required / not required / for the owner). */
+  triageCounts?: { required: number; notRequired: number; forOwner: number };
 }
 
 export interface SmartTodoDecision {
@@ -102,9 +150,26 @@ export interface SmartTodoSpend {
   outputTokens: number;
 }
 
+export type SmartTodoBtwStatus = "open" | "answered" | "promoted" | "superseded";
+
+export interface SmartTodoBtw {
+  id: string;
+  question: string;
+  answer?: string;
+  status: SmartTodoBtwStatus;
+  createdSeq?: number;
+  updatedSeq?: number;
+  promotedFrom?: string;
+  model?: string;
+}
+
 export interface SmartTodoModel {
   version: 1 | 2;
   goalText?: string;
+  /** Exactly one mainline (v2): the current direction of work. */
+  mainline?: { text: string; seq?: number; btwId?: string };
+  /** BTW side-track entries: off the task tree, never blocking. */
+  btw: SmartTodoBtw[];
   requestExcerpt?: string;
   focus: string | null;
   revision?: number;
@@ -127,6 +192,16 @@ export interface SmartTodoModel {
   metRequirements: number;
   /** Newest first. */
   verdicts: SmartTodoVerdict[];
+  /** Total verdicts known (state + history), when the API exposes it; else `verdicts.length`. */
+  totalVerdicts: number;
+  /** Whether the API reports more verdict history than `verdicts` holds. */
+  hasMoreVerdicts: boolean;
+  /** Archived node payloads, when the API provides them (read-only history). */
+  archivedNodeList: SmartTodoNode[];
+  /** Non-root nodes with a subagent actually running. */
+  runningNodeIds: string[];
+  /** Non-root nodes whose dispatch finished without a stored report. */
+  awaitingReportNodeIds: string[];
   /** Open first. */
   decisions: SmartTodoDecision[];
   openDecisions: number;
@@ -141,17 +216,27 @@ export interface SmartTodoExtras {
   verdictTimes?: Readonly<Record<string, string>>;
   /** Verdicts the newest state has already trimmed, recovered from older journal entries. */
   earlierVerdicts?: readonly unknown[];
+  /** Archived (closed) node payloads, when the API provides them. */
+  archivedNodes?: readonly unknown[];
+  /** Node ids whose dispatch finished without a stored report. */
+  awaitingReport?: readonly string[];
+  /** Total verdict count known to the server, when exposed. */
+  totalVerdicts?: number;
+  verdictTotal?: number;
+  /** Whether more verdict history exists beyond what was returned. */
+  hasMoreVerdicts?: boolean;
 }
 
 export const SMART_TODO_MAX_NODES = 160;
 export const SMART_TODO_MAX_DEPTH = 8;
 export const SMART_TODO_MAX_REQUIREMENTS = 48;
-export const SMART_TODO_MAX_VERDICTS = 12;
+export const SMART_TODO_MAX_VERDICTS = 64;
 export const SMART_TODO_MAX_DECISIONS = 32;
-export const SMART_TODO_MAX_FINDINGS = 12;
+export const SMART_TODO_MAX_FINDINGS = 64;
 
 const MAX_INPUT_NODES = 512;
-const MAX_INPUT_ITEMS = 128;
+const MAX_INPUT_ITEMS = 256;
+const MAX_ARCHIVED_NODES = 200;
 const MAX_ID_CHARS = 64;
 const MAX_TITLE_CHARS = 240;
 const MAX_DETAIL_CHARS = 700;
@@ -190,6 +275,24 @@ function count(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
+/** A non-negative integer field, or undefined. */
+function num(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+}
+
+/** A duration in ms from any of the shapes verdicts use, or undefined. */
+function msField(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.round(value);
+    if (isRecord(value)) {
+      const nested = msField(value, ["wallMs", "ms", "durationMs", "lagMs"]);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
 function strings(value: unknown, maxItems: number, maxChars: number): string[] {
   if (!Array.isArray(value)) return [];
   return value.slice(0, maxItems).flatMap((item) => {
@@ -224,6 +327,9 @@ function parseNode(value: unknown): FlatNode | null {
   if (typeof value.kind !== "string" || !KINDS.includes(value.kind)) return null;
   if (typeof value.status !== "string" || !STATUSES.includes(value.status)) return null;
   if (value.parentId !== null && value.parentId !== undefined && typeof value.parentId !== "string") return null;
+  const archivedDetail = isRecord(value.archived) ? value.archived : undefined;
+  const archivedCompleted = archivedDetail ? num(archivedDetail.completed) : undefined;
+  const archivedDropped = archivedDetail ? num(archivedDetail.dropped) : undefined;
   const node: FlatNode = {
     id: nodeId,
     parentId: typeof value.parentId === "string" ? value.parentId : null,
@@ -232,8 +338,15 @@ function parseNode(value: unknown): FlatNode | null {
     status: value.status as SmartTodoStatus,
     serves: ids(value.serves, MAX_SERVES),
     ownerCheck: value.ownerCheck === true,
-    archived: isRecord(value.archived) ? count(value.archived.completed) + count(value.archived.dropped) : 0,
+    archived: archivedDetail ? (archivedCompleted ?? 0) + (archivedDropped ?? 0) : num(value.archived) ?? 0,
+    ...(archivedCompleted !== undefined && { archivedCompleted }),
+    ...(archivedDropped !== undefined && { archivedDropped }),
   };
+  const dispatchState = (() => {
+    const raw = isRecord(value.dispatch) ? value.dispatch.state : (value.dispatchState ?? value.dispatch);
+    return raw === "running" || raw === "awaiting_report" || raw === "done" || raw === "lost" ? raw as SmartTodoDispatchState : undefined;
+  })();
+  if (dispatchState) node.dispatchState = dispatchState;
   const origin = text(value.origin, 16);
   if (origin) node.origin = origin;
   const priority = text(value.priority, 16);
@@ -242,6 +355,8 @@ function parseNode(value: unknown): FlatNode | null {
     const parsed = text(value[field], MAX_DETAIL_CHARS);
     if (parsed) node[field] = parsed;
   }
+  const whyHere = text(value.whyHere ?? value.planRationale ?? value.plan_rationale, MAX_DETAIL_CHARS);
+  if (whyHere) node.whyHere = whyHere;
   if (isRecord(value.report)) {
     const report: SmartTodoReport = {
       caveats: strings(value.report.caveats, MAX_LIST_ITEMS, 300),
@@ -261,6 +376,28 @@ function parseNode(value: unknown): FlatNode | null {
   return node;
 }
 
+export function smartTodoAuditIdFrom(raw: Record<string, unknown>): SmartTodoFinding["auditId"] | undefined {
+  const haystack = `${typeof raw.question === "string" ? raw.question : ""} ${typeof raw.subject === "string" ? raw.subject : ""}`;
+  const match = /(?:^|[^A-Za-z0-9])(M[1-7])(?:[^0-9]|$)/.exec(haystack);
+  return match ? (match[1] as SmartTodoFinding["auditId"]) : undefined;
+}
+
+function parseOwnerQuestions(value: unknown): SmartTodoOwnerQuestion[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 8).flatMap((raw) => {
+    if (typeof raw === "string") {
+      const question = text(raw, MAX_DETAIL_CHARS);
+      return question ? [{ question, options: [] }] : [];
+    }
+    if (!isRecord(raw)) return [];
+    const question = text(raw.question ?? raw.title, MAX_DETAIL_CHARS);
+    if (!question) return [];
+    const why = text(raw.why ?? raw.reasoning, MAX_DETAIL_CHARS);
+    const from = id(raw.from);
+    return [{ question, options: strings(raw.options, MAX_OPTIONS, MAX_OPTION_CHARS), ...(why && { why }), ...(from && { from }) }];
+  });
+}
+
 function parseVerdict(value: unknown): SmartTodoVerdict | null {
   if (!isRecord(value) || typeof value.kind !== "string" || !/^[a-z_]{1,24}$/.test(value.kind)) return null;
   const conclusion = text(value.conclusion, MAX_DETAIL_CHARS);
@@ -272,6 +409,7 @@ function parseVerdict(value: unknown): SmartTodoVerdict | null {
     quotes: strings(value.quotes, 6, 300),
     findings: [],
     seq: typeof value.seq === "number" && Number.isFinite(value.seq) ? value.seq : -1,
+    ownerQuestions: parseOwnerQuestions(value.ownerQuestions ?? value.owner ?? value.ownerQuestionsList),
   };
   const verdictId = id(value.id);
   if (verdictId) verdict.id = verdictId;
@@ -280,18 +418,70 @@ function parseVerdict(value: unknown): SmartTodoVerdict | null {
   if (reasoning) verdict.reasoning = reasoning;
   const model = text(value.model, 120);
   if (model) verdict.model = model;
+  const wallMs = msField(value, ["wallMs", "ms", "durationMs", "judgement", "timing", "stats"]);
+  if (wallMs !== undefined) verdict.wallMs = wallMs;
+  const calls = num(value.calls) ?? (isRecord(value.spend) ? num(value.spend.calls) : undefined) ?? (isRecord(value.judgement) ? num(value.judgement.calls) : undefined);
+  if (calls !== undefined && calls > 0) verdict.calls = calls;
+  const parallel = num(value.parallel) ?? num(value.maxParallel) ?? (isRecord(value.judgement) ? num(value.judgement.parallel) : undefined);
+  if (parallel !== undefined && parallel > 0) verdict.parallel = parallel;
+  const lagMs = msField(value, ["lagMs", "lag", "timing"]);
+  if (lagMs !== undefined) verdict.lagMs = lagMs;
+  if (value.partial === true || (isRecord(value.judgement) && value.judgement.partial === true)) verdict.partial = true;
+  const language = text(value.language, 16);
+  if (language) verdict.language = language;
+  const triage = isRecord(value.triage) ? value.triage : undefined;
+  const triageCounts = triage ? {
+    required: num(triage.required) ?? 0,
+    notRequired: num(triage.notRequired ?? triage.not_required) ?? 0,
+    forOwner: num(triage.forOwner ?? triage.for_owner ?? triage.owner) ?? 0,
+  } : undefined;
+  if (triageCounts && (triageCounts.required || triageCounts.notRequired || triageCounts.forOwner)) verdict.triageCounts = triageCounts;
   if (Array.isArray(value.findings)) {
     for (const raw of value.findings.slice(0, SMART_TODO_MAX_FINDINGS)) {
       if (!isRecord(raw)) continue;
       const finding: SmartTodoFinding = {};
       for (const field of ["question", "subject", "finding", "reasoning"] as const) {
-        const parsed = text(raw[field], field === "subject" ? MAX_ID_CHARS : MAX_DETAIL_CHARS);
+        const parsed = text(raw[field], field === "subject" ? 120 : MAX_DETAIL_CHARS);
         if (parsed) finding[field] = parsed;
       }
-      if (finding.question || finding.finding || finding.reasoning) verdict.findings.push(finding);
+      const type = text(raw.type, 24);
+      if (type) finding.type = type;
+      const status = text(raw.status ?? raw.verdict, 24);
+      if (status) finding.status = status;
+      if (raw.applicability === "applies" || raw.applicability === "not_applicable") finding.applicability = raw.applicability;
+      const auditId = smartTodoAuditIdFrom(raw);
+      if (auditId) finding.auditId = auditId;
+      const ms = num(raw.ms ?? raw.durationMs ?? raw.wallMs);
+      if (ms !== undefined && ms > 0) finding.ms = ms;
+      const missing = text(raw.missing, MAX_DETAIL_CHARS);
+      if (missing) finding.missing = missing;
+      const who = text(raw.who, 16);
+      if (who) finding.who = who;
+      if (finding.question || finding.finding || finding.reasoning || finding.status) verdict.findings.push(finding);
     }
   }
   return verdict;
+}
+
+const BTW_STATUSES: readonly string[] = ["open", "answered", "promoted", "superseded"];
+
+function parseBtw(value: unknown): SmartTodoBtw | null {
+  if (!isRecord(value)) return null;
+  const btwId = id(value.id);
+  const question = text(value.question, 400);
+  if (!btwId || !question) return null;
+  const entry: SmartTodoBtw = { id: btwId, question, status: BTW_STATUSES.includes(value.status as string) ? (value.status as SmartTodoBtwStatus) : "open" };
+  const answer = text(value.answer, 1000);
+  if (answer) entry.answer = answer;
+  const createdSeq = num(value.createdSeq);
+  if (createdSeq !== undefined) entry.createdSeq = createdSeq;
+  const updatedSeq = num(value.updatedSeq);
+  if (updatedSeq !== undefined) entry.updatedSeq = updatedSeq;
+  const promotedFrom = id(value.promotedFrom);
+  if (promotedFrom) entry.promotedFrom = promotedFrom;
+  const model = text(value.model, 120);
+  if (model) entry.model = model;
+  return entry;
 }
 
 function parseDecision(value: unknown): SmartTodoDecision | null {
@@ -343,9 +533,11 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
   if (flat.length === 0) return null;
 
   const running = new Set(extras.running ?? []);
+  const awaitingReport = new Set(extras.awaitingReport ?? []);
   const childrenOf = new Map<string | null, FlatNode[]>();
   for (const node of flat) {
     if (running.has(node.id) && !isSmartTodoClosed(node.status) && node.reportState !== "stored") node.reportState = "running";
+    if (awaitingReport.has(node.id) && !isSmartTodoClosed(node.status) && node.dispatchState !== "running" && node.dispatchState !== "done") node.dispatchState = "awaiting_report";
     const parentKey = node.parentId !== null && seen.has(node.parentId) && node.parentId !== node.id ? node.parentId : null;
     const siblings = childrenOf.get(parentKey);
     if (siblings) siblings.push(node);
@@ -419,6 +611,23 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
   const decisions = items(details.decisions, parseDecision).slice(-SMART_TODO_MAX_DECISIONS);
   const openDecisions = decisions.filter((decision) => decision.open);
 
+  const archivedSource = extras.archivedNodes ?? (Array.isArray(details.archivedNodes) ? details.archivedNodes : undefined) ?? (Array.isArray(details.archived) ? details.archived : undefined);
+  const archivedSeen = new Set<string>();
+  const archivedNodeList: SmartTodoNode[] = [];
+  for (const raw of Array.isArray(archivedSource) ? archivedSource.slice(0, MAX_ARCHIVED_NODES) : []) {
+    const parsed = parseNode(raw);
+    if (!parsed || archivedSeen.has(parsed.id) || seen.has(parsed.id)) continue;
+    archivedSeen.add(parsed.id);
+    archivedNodeList.push({ ...parsed, children: [], descendants: 0, closedDescendants: 0 });
+  }
+  const totalVerdicts = Math.max(
+    verdicts.length,
+    num(extras.totalVerdicts) ?? 0,
+    num(extras.verdictTotal) ?? 0,
+    num(details.totalVerdicts) ?? 0,
+    num(details.verdictTotal) ?? 0,
+    num(details.verdictsTotal) ?? 0,
+  );
   const model: SmartTodoModel = {
     version: details.version === 1 ? 1 : 2,
     focus: typeof details.focus === "string" && nodes.has(details.focus) ? details.focus : null,
@@ -429,14 +638,28 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     closedNodes: nonRoots.filter((node) => isSmartTodoClosed(node.status)).length,
     undecidedNodes: nonRoots.filter((node) => isSmartTodoUndecided(node.status)).length,
     blockedNodes: nonRoots.filter((node) => node.status === "blocked").length,
-    archivedNodes: rendered.reduce((sum, node) => sum + node.archived, 0),
+    archivedNodes: Math.max(rendered.reduce((sum, node) => sum + node.archived, 0), archivedNodeList.length),
     truncatedNodes: seen.size - nodes.size,
     requirements: [...requirements.filter((r) => r.status === "open"), ...requirements.filter((r) => r.status !== "open")],
     metRequirements,
     verdicts,
+    totalVerdicts,
+    hasMoreVerdicts: extras.hasMoreVerdicts === true || totalVerdicts > verdicts.length,
+    archivedNodeList,
+    runningNodeIds: nonRoots.filter((node) => isSmartTodoRunning(node)).map((node) => node.id),
+    awaitingReportNodeIds: nonRoots.filter((node) => isSmartTodoAwaitingReport(node)).map((node) => node.id),
     decisions: [...openDecisions, ...decisions.filter((decision) => !decision.open).reverse()],
     openDecisions: openDecisions.length,
+    btw: items(details.btw, parseBtw, 64),
   };
+  if (isRecord(details.mainline)) {
+    const mainlineText = text(details.mainline.text, 400);
+    if (mainlineText) {
+      const seq = num(details.mainline.seq);
+      const btwId = id(details.mainline.btwId);
+      model.mainline = { text: mainlineText, ...(seq !== undefined && { seq }), ...(btwId && { btwId }) };
+    }
+  }
   if (isRecord(details.goal)) {
     const goalText = text(details.goal.text, MAX_GOAL_CHARS);
     if (goalText) model.goalText = goalText;
@@ -499,6 +722,97 @@ export function smartTodoDefaultExpanded(model: SmartTodoModel): Set<string> {
 export function smartTodoVerdictFor(model: SmartTodoModel, node: SmartTodoNode): SmartTodoVerdict | undefined {
   return model.verdicts.find((verdict) => verdict.subject === node.id)
     ?? (node.verdictId ? model.verdicts.find((verdict) => verdict.id === node.verdictId) : undefined);
+}
+
+/** A subagent is actually running: dispatch state, or the journal's running set via reportState. */
+export function isSmartTodoRunning(node: SmartTodoNode): boolean {
+  return node.dispatchState === "running" || node.reportState === "running";
+}
+
+/** Dispatch finished but no report is stored yet. */
+export function isSmartTodoAwaitingReport(node: SmartTodoNode): boolean {
+  return node.dispatchState === "awaiting_report" && !isSmartTodoRunning(node);
+}
+
+/** Claimed/started but no subagent is running and no report is awaited. */
+export function isSmartTodoStartedNoSubagent(node: SmartTodoNode): boolean {
+  return node.status === "in_progress" && !isSmartTodoClosed(node.status) && !isSmartTodoRunning(node) && !isSmartTodoAwaitingReport(node);
+}
+
+/** Human duration for walltimes: 850ms, 38.4s, 1m 5s. */
+export function formatSmartTodoDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1000);
+  return seconds === 60 ? `${minutes + 1}m` : `${minutes}m ${seconds}s`;
+}
+
+/** Which structured section a finding belongs to. */
+export function smartTodoFindingSection(finding: SmartTodoFinding): "requirement" | "audit" | "owner" | "triage" | "other" {
+  if (finding.auditId || finding.type === "audit") return "audit";
+  if (finding.type === "owner_need" || finding.type === "owner") return "owner";
+  if (finding.type === "triage") return "triage";
+  const value = (finding.status ?? finding.finding ?? "").toLowerCase();
+  if (["satisfied", "not_satisfied", "not-satisfied", "cannot_tell", "not_in_scope", "not-in-scope"].includes(value)) return "requirement";
+  if (finding.type === "requirement" || finding.type === "scope" || /^R\d+$/i.test(finding.subject ?? "")) return "requirement";
+  if (value === "owner" || finding.who === "owner") return "owner";
+  if (["required", "not_required", "not-required", "for_owner", "for-owner"].includes(value)) return "triage";
+  return "other";
+}
+
+/** Audit verdict: pass / not applicable / gap / owner / pending / failed. */
+export function smartTodoAuditStatus(finding: SmartTodoFinding): "pass" | "not_applicable" | "gap" | "owner" | "pending" | "failed" {
+  if (finding.applicability === "not_applicable") return "not_applicable";
+  const value = (finding.status ?? finding.finding ?? "").toLowerCase().replace(/-/g, "_");
+  if (["none", "not_applicable", "n_a", "na", "not_applicable_"].includes(value)) return "not_applicable";
+  if (["gap", "not_satisfied", "fail", "failed_gap"].includes(value)) return "gap";
+  if (value === "owner" || finding.who === "owner") return "owner";
+  if (value === "pending") return "pending";
+  if (value === "failed" || value === "timeout" || value === "error") return "failed";
+  if (finding.applicability === "applies") return "pass";
+  if (["ok", "pass", "passed", "satisfied", "no_gap", "no_gaps", "clean", "none_applies"].includes(value)) return "pass";
+  // A finding with a reason but no gap/owner signal reads as checked-and-clean.
+  return finding.reasoning ? "pass" : "pending";
+}
+
+export interface SmartTodoVerdictGroup {
+  /** Subject node id, or a unique key for verdicts without a subject. */
+  key: string;
+  latest: SmartTodoVerdict;
+  earlier: SmartTodoVerdict[];
+}
+
+/** Group newest-first verdicts by subject; the latest per subject leads, earlier ones fold under it. */
+export function groupSmartTodoVerdicts(verdicts: readonly SmartTodoVerdict[]): SmartTodoVerdictGroup[] {
+  const groups: SmartTodoVerdictGroup[] = [];
+  const byKey = new Map<string, SmartTodoVerdictGroup>();
+  for (const verdict of verdicts) {
+    const key = verdict.subject || `__${verdict.id ?? verdict.seq}`;
+    const group = byKey.get(key);
+    if (group) group.earlier.push(verdict);
+    else {
+      const created: SmartTodoVerdictGroup = { key, latest: verdict, earlier: [] };
+      byKey.set(key, created);
+      groups.push(created);
+    }
+  }
+  return groups;
+}
+
+/** Triage tallies from structured counts, or counted from findings. */
+export function smartTodoTriageCounts(verdict: SmartTodoVerdict): { required: number; notRequired: number; forOwner: number } {
+  if (verdict.triageCounts) return verdict.triageCounts;
+  const counts = { required: 0, notRequired: 0, forOwner: 0 };
+  for (const finding of verdict.findings) {
+    if (smartTodoFindingSection(finding) !== "triage") continue;
+    const value = (finding.status ?? finding.finding ?? "").toLowerCase().replace(/-/g, "_");
+    if (value === "required") counts.required += 1;
+    else if (value === "not_required") counts.notRequired += 1;
+    else if (value === "for_owner" || value === "owner") counts.forOwner += 1;
+  }
+  return counts;
 }
 
 export function compactCount(value: number): string {

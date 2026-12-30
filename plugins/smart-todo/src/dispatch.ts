@@ -34,6 +34,8 @@ export interface TaskItem {
 	/** The assignment text: `task`, or the `steps` joined by newlines. */
 	task: string;
 	name?: string;
+	/** The subagent kind requested (`task`, `scout`, …), when the call names one. */
+	agent?: string;
 	/** Set for a `steps`-style spawn: how many steps it has. */
 	steps?: number;
 }
@@ -54,6 +56,7 @@ export function taskItems(input: unknown): TaskItem[] {
 		out.push({
 			index, task: steps ? steps.join("\n") : item.task as string,
 			...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
+			...(typeof item.agent === "string" && item.agent.trim() ? { agent: item.agent.trim() } : {}),
 			...(steps ? { steps: steps.length } : {}),
 		});
 	});
@@ -65,11 +68,29 @@ export function findMarker(text: string): string | undefined {
 	return MARKER.exec(text)?.[1];
 }
 
-/** A short title for an unbound dispatch: the spawn name or its first line. */
+const SCAFFOLD_HEADINGS: Record<string, true> = { target: true, context: true, goal: true, task: true, objective: true, scope: true, purpose: true, background: true, summary: true, instructions: true, instruction: true, assignment: true, node: true, id: true, details: true, requirements: true, acceptance: true, brief: true };
+function isScaffoldLine(line: string): boolean {
+	const bare = line.replace(/^[#>*\-\s]+/, "").trim();
+	if (!bare) return true;
+	// Exactly a scaffold word, optionally with a trailing colon ("Target:", "# Goal").
+	if (/^(target|context|goal|task|objective|scope|purpose|background|summary|instructions?|assignment|node|id|details|requirements|acceptance|brief)\s*[:：]?$/i.test(bare)) return true;
+	// A short markdown heading row ("# Target") is scaffold.
+	if (/^#{1,6}\s/.test(line) && [...bare].length <= 48) return true;
+	return false;
+}
+
+/** A short title for an unbound dispatch: the first substantive line,
+ *  skipping scaffold headings (`# Target`, `Context:`…); else the spawn
+ *  name; else a fallback. */
 export function dispatchTitle(item: TaskItem): string {
-	const line = item.task.split(/\r?\n/).map((l) => l.replace(/^[#>*\-\s]+/, "").trim()).find(Boolean);
-	const title = line || item.name || "Delegated task";
-	return [...title].slice(0, 96).join("");
+	const line = item.task.split(/\r?\n/).map((l) => l.replace(/^[#>*\-\s]+/, "").trim()).find((l) => l && !isScaffoldLine(l));
+	return [...(line || item.name || "Delegated task")].slice(0, 96).join("");
+}
+
+/** Whether an assignment claims execution work (verify / build / deploy /
+ *  edit / test / run) that a read-only `scout` cannot do. */
+export function scoutValidationClaim(text: string): boolean {
+	return /\b(?:verify|verified|verification|build|deploy|edit|modify|fix|run|execute|test)\b|验证|构建|部署|修改|编辑|修复|运行|执行|测试/u.test(text);
 }
 
 function cut(text: string, max: number): string {
