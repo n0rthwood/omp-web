@@ -728,3 +728,99 @@ test("proxied static create rejects a malformed projectRoot before forwarding", 
     globalThis.fetch = original;
   }
 });
+/**
+ * Same-input proxy tests for the Smart TODO panel (t8.9): every request below
+ * uses the exact method, path, headers and JSON body the browser sends —
+ * `answerSmartTodoDecision` (components/SmartTodoPanel.tsx) POSTs
+ * `application/json` `{ decisionId, answer: trimmed }` to
+ * `/api/sessions/<id>/smart-todo/answer`, and `useSmartTodoState` GETs
+ * `/api/sessions/<id>/smart-todo` with no body. The caller is the granted
+ * non-admin user, because that is exactly the fleet-gateway scenario the
+ * owner reported (proxy error answering a question on a remote session).
+ */
+test("the panel's exact answer POST is forwarded byte-for-byte for a granted non-admin", async (t) => {
+  t.after(restoreEnv);
+  const dir = freshStores();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await seed();
+  const cookie = await loginAs("granted");
+  const { POST } = await loadRoute();
+  const decisionId = "d-1";
+  const answer = "host A"; // trimmed, as answerSmartTodoDecision sends it
+  const path = "/api/machines/gpu-1/api/sessions/sess-1/smart-todo/answer";
+  const context = params({ machineId: "gpu-1", path: ["api", "sessions", "sess-1", "smart-todo", "answer"] });
+  const request = new Request(`http://localhost${path}`, {
+    method: "POST",
+    headers: { host: "localhost", cookie, "content-type": "application/json" },
+    body: JSON.stringify({ decisionId, answer }),
+  });
+
+  const remote = new Response(JSON.stringify({ success: true, data: { decisionId, handled: true } }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+  const { result, calls } = await withStubbedRawResponse(remote, () => POST(request, context));
+  assert.equal(calls.length, 1, "the answer must reach the stubbed remote transport");
+  assert.equal(calls[0].url, "http://gpu-1.local/api/sessions/sess-1/smart-todo/answer");
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers.get("content-type"), "application/json", "the remote route requires application/json");
+  assert.deepEqual(
+    JSON.parse(await new Response(calls[0].init.body).text()),
+    { decisionId, answer },
+    "the forwarded body is exactly the panel's JSON, no added or dropped fields",
+  );
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { success: true, data: { decisionId, handled: true } });
+});
+
+test("the panel's state GET is forwarded for a granted non-admin", async (t) => {
+  t.after(restoreEnv);
+  const dir = freshStores();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await seed();
+  const cookie = await loginAs("granted");
+  const { GET } = await loadRoute();
+
+  const { result, calls } = await withStubbedFetch(() =>
+    GET(
+      apiRequest("/api/machines/gpu-1/api/sessions/sess-1/smart-todo", { cookie }),
+      params({ machineId: "gpu-1", path: ["api", "sessions", "sess-1", "smart-todo"] }),
+    ),
+  );
+  assert.equal(calls.length, 1, "the state poll must reach the stubbed remote transport");
+  assert.equal(calls[0].url, "http://gpu-1.local/api/sessions/sess-1/smart-todo");
+  assert.equal(calls[0].init.method, "GET");
+  assert.equal(calls[0].init.body, undefined, "a state poll carries no body");
+  assert.equal(result.status, 200);
+});
+
+test("other methods and extra segments on the Smart TODO routes are refused before forwarding", async (t) => {
+  t.after(restoreEnv);
+  const dir = freshStores();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await seed();
+  const cookie = await loginAs("granted");
+  const route = await loadRoute();
+  const cases = [
+    { method: "DELETE", path: ["api", "sessions", "sess-1", "smart-todo", "answer"] },
+    { method: "PUT", path: ["api", "sessions", "sess-1", "smart-todo", "answer"] },
+    { method: "POST", path: ["api", "sessions", "sess-1", "smart-todo"] },
+    { method: "PATCH", path: ["api", "sessions", "sess-1", "smart-todo"] },
+    { method: "POST", path: ["api", "sessions", "sess-1", "smart-todo", "answer", "extra"] },
+    { method: "POST", path: ["api", "sessions", "sess-1", "smart-todo", "other"] },
+  ];
+  for (const { method, path } of cases) {
+    const request = new Request(`http://localhost/api/machines/gpu-1/${path.join("/")}`, {
+      method,
+      headers: { host: "localhost", cookie, "content-type": "application/json" },
+      body: method === "GET" ? undefined : JSON.stringify({ decisionId: "d-1", answer: "x" }),
+    });
+    const response = await withStubbedFetch(() =>
+      route[method](request, params({ machineId: "gpu-1", path })),
+    );
+    assert.equal(response.result.status, 403, `${method} /${path.join("/")} must be refused by the allow-list`);
+    assert.deepEqual(await response.result.json(), { error: "Proxy path not allowed" });
+    assert.equal(response.result.headers.get("cache-control"), "no-store");
+    assert.equal(response.calls.length, 0, `${method} /${path.join("/")} must never reach the remote`);
+  }
+});

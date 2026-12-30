@@ -21,6 +21,9 @@ const OWNER = { finding: "owner", reasoning: "It doubles the unit cost.", gap: {
 
 async function session({ answers = {}, items = [], settings = {}, models = TWO_TIERS } = {}) {
 	const f = await started({ raw: true, judge: scripted(answers, (kind) => (kind === "ledger" ? LEDGER : undefined)), settings, models }, GOAL, items);
+	// Onboarding always commits at least one phase node; an empty item list
+	// means "nothing open", so drop the fallback phase node.
+	if (items.length === 0) await f.tool({ op: "drop", id: "t1", rationale: "fixture: no work nodes" });
 	await tick(12);
 	f.setIdle(false);
 	await f.emit("agent_start");
@@ -64,9 +67,9 @@ test("tiers: requirement checks and the ledger on the fast list, method audits o
 	assert.equal(new Set(calls.map(prefix)).size, 1, "one shared, cacheable prefix");
 	assert.equal(new Set(calls.map((c) => c.system)).size, 1, "and one system prompt");
 	assert.equal(new Set(calls.map((c) => c.q.judgement)).size, 1, "one judgement id");
-	const ledger = f.calls.find((c) => c.kind === "ledger");
-	assert.equal(ledger.model.id, "fast");
-	assert.equal(ledger.options.reasoning, "low");
+	// The confirmed plan already seeded R1, so no separate ledger-seed call
+	// runs; the R1 requirement check itself is on the fast tier (loop above).
+	assert.equal(f.calls.find((c) => c.kind === "ledger"), undefined, "plan requirement supersedes ledger seeding");
 	// The verdict is computed, and says which question said what.
 	const [verdict] = stopVerdicts(f);
 	assert.match(verdict.conclusion, /^done/);
@@ -167,7 +170,7 @@ test("budget: the late answers add nothing → no second verdict, no message", a
 	await tick(20);
 	assert.deepEqual(f.sent.slice(before), []);
 	assert.equal(stopVerdicts(f).length, 1);
-	assert.equal(f.spend().calls >= 9, true, "the late call is still charged");
+	assert.equal(f.spend().calls >= 8, true, "the late call is still charged (8 stop questions, no separate ledger seed)");
 });
 
 test("budget: settled for the owner → a late gap is shown and stored, never resumed", async () => {
@@ -188,7 +191,7 @@ test("budget: settled for the owner → a late gap is shown and stored, never re
 	assert.match(cards[0].payload.content, /Late findings: .*not started — waiting for the owner/);
 	assert.match(cards[0].payload.content, /"Compare the results on both boards"/);
 	assert.equal(f.state().nodes.find((n) => n.title === "Compare the results on both boards").status, "proposed");
-	assert.deepEqual(f.state().decisions.map((d) => d.status), ["open"]);
+	assert.deepEqual(f.state().decisions.map((d) => d.status), ["waiting_owner"]);
 });
 
 test("budget: no late resume after a newer human message, nor while a run is active", async () => {
@@ -259,13 +262,15 @@ test("response time: what the main agent waited for is booked as blocking, per q
 
 test("a long ledger: one scope question on the fast list decides which requirements are checked; the newest request's are always checked", async () => {
 	const texts = ["Run on the board", "Keep x86 working", "Reach thirty fps", "Report per-stage timings", "Use the release build", "Write the hand-off note"];
-	const first = { reasoning: "The owner's goal.", add: texts.map((text, i) => ({ text, quote: i === 0 ? "run on the Jetson" : "Make the detector" })), modify: [], waive: [], answers: [] };
 	const later = { reasoning: "A new request.", add: [{ text: "Add a power measurement", quote: "measure the power" }], modify: [], waive: [], answers: [] };
-	let ledgers = 0;
 	const f = await started({
 		raw: true, models: TWO_TIERS,
-		judge: scripted({ scope: (q) => ({ in_scope: ["R3"], reasoning: `asked about ${q.ids.length}` }) }, (kind) => (kind === "ledger" ? (ledgers++ === 0 ? first : later) : undefined)),
+		judge: scripted({ scope: (q) => ({ in_scope: ["R3"], reasoning: `asked about ${q.ids.length}` }) }, (kind) => (kind === "ledger" ? later : undefined)),
 	}, GOAL, []);
+	// Onboarding already seeded R1 (the goal); the six ledger requirements
+	// become R2..R7, and the prompt below adds R8 via the ledger judge.
+	await f.tool({ op: "drop", id: "t1", rationale: "fixture: no work nodes" });
+	for (const text of texts) await f.tool({ op: "req_add", text, quote: text, source: "goal" });
 	await tick(12);
 	f.setIdle(false);
 	await f.emit("agent_start");
@@ -274,13 +279,13 @@ test("a long ledger: one scope question on the fast list decides which requireme
 	await f.emit("before_agent_start", { reason: "prompt", prompt: "Also measure the power draw, please measure the power.", systemPrompt: [] });
 	await tick(20);
 	const open = f.state().requirements.filter((r) => r.status === "open").map((r) => r.id);
-	assert.ok(open.length > 4 && open.includes("R7"), `open requirements: ${open.join(",")}`);
+	assert.ok(open.length > 4 && open.includes("R8"), `open requirements: ${open.join(",")}`);
 	await f.emit("turn_start");
 	assert.equal(await f.emit("session_stop", stopEvent("All done.")), undefined);
 	const calls = asked(f);
 	assert.equal(calls.find((c) => c.q.key === "SCOPE").model.id, "fast");
-	assert.match(calls.find((c) => c.q.key === "SCOPE").user, /R7 \(from the newest request\): Add a power measurement/);
-	assert.deepEqual(calls.filter((c) => c.q.type === "requirement").map((c) => c.q.key).sort(), ["R3", "R7"], "the newest request's requirement and what the scope answer named");
+	assert.match(calls.find((c) => c.q.key === "SCOPE").user, /R8 \(from the newest request\): Add a power measurement/);
+	assert.deepEqual(calls.filter((c) => c.q.type === "requirement").map((c) => c.q.key).sort(), ["R3", "R8"], "the newest request's requirement and what the scope answer named");
 	const verdict = stopVerdicts(f).at(-1);
 	assert.equal(verdict.findings.find((x) => x.question === "SCOPE").finding, `1 of ${open.length}`);
 });

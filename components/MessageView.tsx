@@ -209,6 +209,10 @@ interface Props {
   showTimestamp?: boolean;
   prevTimestamp?: number;
   sessionId?: string;
+  /** Authoritative Smart TODO control mode (ChatWindow-derived); absent on non-smart views. */
+  smartTodoControlMode?: "active" | "paused_by_owner" | "scope_uncertain" | "completed";
+  /** Count of waiting_owner Smart TODO decisions (ChatWindow-derived). */
+  smartTodoPendingOwnerDecisions?: number;
   /** Host-meter generation rate (same source as the composer badge); streaming messages only. */
   tokensPerSecond?: number | null;
   /**
@@ -247,12 +251,12 @@ function haveSameRelevantToolResults(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, onFork, forking, onNavigate, prevAssistantEntryId, onEditContent, showTimestamp, prevTimestamp, sessionId, tokensPerSecond, writtenFiles }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, onFork, forking, onNavigate, prevAssistantEntryId, onEditContent, showTimestamp, prevTimestamp, sessionId, smartTodoControlMode, smartTodoPendingOwnerDecisions, tokensPerSecond, writtenFiles }: Props) {
   if (message.role === "user") {
     return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forking={forking} onNavigate={onNavigate} prevAssistantEntryId={prevAssistantEntryId} onEditContent={onEditContent} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} tokensPerSecond={tokensPerSecond} entryId={entryId} writtenFiles={writtenFiles} />;
+    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} smartTodoControlMode={smartTodoControlMode} smartTodoPendingOwnerDecisions={smartTodoPendingOwnerDecisions} tokensPerSecond={tokensPerSecond} entryId={entryId} writtenFiles={writtenFiles} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -274,7 +278,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     // #209: Smart TODO cards and its hidden context are compact notes.
     if (isSmartTodoCustomType((message as CustomMessage).customType)) {
       const custom = message as CustomMessage;
-      return <SmartTodoNote customType={custom.customType} body={getMessageText(custom.content)} hidden={custom.display === false} time={formatTime(custom.timestamp)} />;
+      return <SmartTodoNote customType={custom.customType} body={getMessageText(custom.content)} hidden={custom.display === false} time={formatTime(custom.timestamp)} controlMode={smartTodoControlMode} pendingOwnerDecisions={smartTodoPendingOwnerDecisions} />;
     }
     return <CustomMessageView message={message as CustomMessage} cwd={cwd} onOpenFile={onOpenFile} />;
   }
@@ -301,6 +305,8 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.showTimestamp === next.showTimestamp
     && prev.prevTimestamp === next.prevTimestamp
     && prev.sessionId === next.sessionId
+    && prev.smartTodoControlMode === next.smartTodoControlMode
+    && prev.smartTodoPendingOwnerDecisions === next.smartTodoPendingOwnerDecisions
     && prev.tokensPerSecond === next.tokensPerSecond;
 });
 
@@ -508,6 +514,8 @@ function AssistantMessageView({
   showTimestamp,
   prevTimestamp,
   sessionId,
+  smartTodoControlMode,
+  smartTodoPendingOwnerDecisions,
   tokensPerSecond,
   entryId,
   writtenFiles,
@@ -521,6 +529,8 @@ function AssistantMessageView({
   showTimestamp?: boolean;
   prevTimestamp?: number;
   sessionId?: string;
+  smartTodoControlMode?: "active" | "paused_by_owner" | "scope_uncertain" | "completed";
+  smartTodoPendingOwnerDecisions?: number;
   tokensPerSecond?: number | null;
   entryId?: string;
   writtenFiles?: WrittenFile[];
@@ -688,7 +698,7 @@ function AssistantMessageView({
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {blockItems.map(({ block, originalIndex }) => (
-          <BlockView key={`${entryId ?? "stream"}-${originalIndex}`} block={block} toolResults={toolResults} isStreaming={isStreaming} streamingDuration={streamingDurations.get(originalIndex) ?? (block.type === "thinking" ? thinkingDurationFromFile : undefined)} toolCallDurations={toolCallDurations} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} />
+          <BlockView key={`${entryId ?? "stream"}-${originalIndex}`} block={block} toolResults={toolResults} isStreaming={isStreaming} streamingDuration={streamingDurations.get(originalIndex) ?? (block.type === "thinking" ? thinkingDurationFromFile : undefined)} toolCallDurations={toolCallDurations} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} smartTodoControlMode={smartTodoControlMode} smartTodoPendingOwnerDecisions={smartTodoPendingOwnerDecisions} entryId={entryId} blockIndex={originalIndex} />
         ))}
       </div>
 
@@ -766,7 +776,7 @@ function AssistantMessageView({
   );
 }
 
-function BlockView({ block, toolResults, isStreaming, streamingDuration, toolCallDurations, cwd, onOpenFile, sessionId, entryId, blockIndex }: { block: AssistantContentBlock; toolResults?: Map<string, ToolResultMessage>; isStreaming?: boolean; streamingDuration?: number; toolCallDurations?: Map<string, number>; cwd?: string; onOpenFile?: (filePath: string) => void; sessionId?: string; entryId?: string; blockIndex: number }) {
+function BlockView({ block, toolResults, isStreaming, streamingDuration, toolCallDurations, cwd, onOpenFile, sessionId, smartTodoControlMode, smartTodoPendingOwnerDecisions, entryId, blockIndex }: { block: AssistantContentBlock; toolResults?: Map<string, ToolResultMessage>; isStreaming?: boolean; streamingDuration?: number; toolCallDurations?: Map<string, number>; cwd?: string; onOpenFile?: (filePath: string) => void; sessionId?: string; smartTodoControlMode?: "active" | "paused_by_owner" | "scope_uncertain" | "completed"; smartTodoPendingOwnerDecisions?: number; entryId?: string; blockIndex: number }) {
   if (block.type === "text") {
     return <TextBlock block={block as TextContent} isStreaming={isStreaming} cwd={cwd} onOpenFile={onOpenFile} />;
   }
@@ -777,7 +787,7 @@ function BlockView({ block, toolResults, isStreaming, streamingDuration, toolCal
     const tc = block as ToolCallContent;
     const result = toolResults?.get(tc.toolCallId);
     const duration = toolCallDurations?.get(tc.toolCallId);
-    return <ToolCallBlock block={tc} result={result} duration={duration} />;
+    return <ToolCallBlock block={tc} result={result} duration={duration} smartTodoControlMode={smartTodoControlMode} smartTodoPendingOwnerDecisions={smartTodoPendingOwnerDecisions} />;
   }
   return null;
 }
@@ -955,7 +965,7 @@ function AskToolCallView({ block, result }: { block: ToolCallContent; result?: T
   );
 }
 
-function ToolCallBlock({ block, result, duration }: { block: ToolCallContent; result?: ToolResultMessage; duration?: number }) {
+function ToolCallBlock({ block, result, duration, smartTodoControlMode, smartTodoPendingOwnerDecisions }: { block: ToolCallContent; result?: ToolResultMessage; duration?: number; smartTodoControlMode?: "active" | "paused_by_owner" | "scope_uncertain" | "completed"; smartTodoPendingOwnerDecisions?: number }) {
   const { t } = useI18n();
   const normalizedToolName = block.toolName.toLowerCase();
   const isEditTool = normalizedToolName === "edit" ||
@@ -973,7 +983,7 @@ function ToolCallBlock({ block, result, duration }: { block: ToolCallContent; re
   // `_todo` suffix check below, which would otherwise swallow `smart_todo`
   // into the native checklist preview.
   if (isSmartTodoToolName(normalizedToolName)) {
-    return <SmartTodoToolNote input={block.input} resultText={result ? getMessageText(result.content) : undefined} isError={result?.isError} pending={!result} />;
+    return <SmartTodoToolNote input={block.input} resultText={result ? getMessageText(result.content) : undefined} isError={result?.isError} pending={!result} controlMode={smartTodoControlMode} pendingOwnerDecisions={smartTodoPendingOwnerDecisions} />;
   }
 
   const inputStr = JSON.stringify(block.input, null, 2);

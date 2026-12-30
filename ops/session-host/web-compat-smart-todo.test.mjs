@@ -6,9 +6,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createWebCompat, buildSmartTodoAnswerText, buildSmartTodoStartText } from "./web-compat.ts";
+import { createWebCompat, buildSmartTodoAnswerText, buildSmartTodoStartText, parseSmartTodoAnswerText } from "./web-compat.ts";
 
-function makeCompat(t, { commands = {} } = {}) {
+function makeCompat(t, { commands = {}, goalState = null, goalRuntime, entries = [] } = {}) {
   const savedRunDir = process.env.OMP_WEB_HOST_RUN_DIR;
   const runDir = mkdtempSync(join(tmpdir(), "omp212-"));
   process.env.OMP_WEB_HOST_RUN_DIR = runDir;
@@ -22,7 +22,8 @@ function makeCompat(t, { commands = {} } = {}) {
     reloadFromDisk: async () => {},
   };
   const sessionManager = {
-    getEntries: () => [],
+    getEntries: () => entries,
+    appendCustomEntry: (customType, data) => { const entry = { type: "custom", customType, data }; entries.push(entry); return entry; },
     getHeader: () => ({ id: "212-session", cwd: runDir, timestamp: new Date().toISOString() }),
     getSessionName: () => undefined,
     getSessionFile: () => "",
@@ -56,7 +57,8 @@ function makeCompat(t, { commands = {} } = {}) {
     getPlanModeState: () => undefined,
     isFastModeEnabled: () => false,
     getUsageLimitState: () => null,
-    getGoalModeState: () => null,
+    getGoalModeState: () => goalState,
+    goalRuntime,
     tokenRate: { rate: () => null },
     sessionId: "212-session",
     sessionFile: "",
@@ -108,6 +110,23 @@ test("smart-todo answer text: validated, whitespace-collapsed, single-token id",
   assert.equal(buildSmartTodoStartText(), "/smart-todo start");
 });
 
+test("smart-todo answer text carries the owner-input flags; parse inverts it", () => {
+  const text = buildSmartTodoAnswerText("d1", "line one\nline two", { inputEventId: "evt-9", expectedThreadSeq: 41 });
+  assert.equal(text, "/smart-todo answer d1 line one line two --input-event-id=evt-9 --owner-message-id=evt-9 --expected-thread-seq=41");
+  const parsed = parseSmartTodoAnswerText(text);
+  assert.deepEqual(parsed, {
+    decisionId: "d1",
+    answer: "line one line two",
+    meta: { inputEventId: "evt-9", ownerMessageId: "evt-9", expectedThreadSeq: 41 },
+  });
+  const explicitOwner = buildSmartTodoAnswerText("d2", "go", { inputEventId: "evt-2", ownerMessageId: "m-7", expectedThreadSeq: 0 });
+  assert.deepEqual(parseSmartTodoAnswerText(explicitOwner).meta, { inputEventId: "evt-2", ownerMessageId: "m-7", expectedThreadSeq: 0 });
+  assert.deepEqual(parseSmartTodoAnswerText("/smart-todo answer d3 plain"), { decisionId: "d3", answer: "plain", meta: {} });
+  assert.throws(() => buildSmartTodoAnswerText("d1", "say --input-event-id=x"), /answer flags/);
+  assert.throws(() => buildSmartTodoAnswerText("d1", "go", { inputEventId: "e 1" }), /inputEventId/);
+  assert.throws(() => buildSmartTodoAnswerText("d1", "go", { inputEventId: "e1", expectedThreadSeq: -2 }), /expectedThreadSeq/);
+});
+
 test("smart_todo_answer dispatches an extension command and emits state-changed", async (t) => {
   const calls = [];
   const { compat, frames } = makeCompat(t, {
@@ -122,6 +141,153 @@ test("smart_todo_answer dispatches an extension command and emits state-changed"
   assert.deepEqual(response.data, { handled: true, decisionId: "d1" });
   assert.deepEqual(calls, ["answer d1 yes, go"]);
   assert.ok(frames.some((frame) => frame.type === "smart-todo:state-changed" && frame.decisionId === "d1"));
+});
+
+test("smart_todo_answer passes inputEventId / expectedThreadSeq as flags and echoes them", async (t) => {
+  const calls = [];
+  const { compat, frames } = makeCompat(t, {
+    commands: {
+      "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } },
+    },
+  });
+  compat.handleInboundFrame({
+    type: "smart_todo_answer", id: "a2", decisionId: "d1", answer: "use 24 fps",
+    inputEventId: "evt-9", expectedThreadSeq: 41, ownerMessageId: "m-7",
+  });
+  await until(() => frames.some((frame) => frame.type === "response" && frame.id === "a2"), "answer response");
+  const response = frames.find((frame) => frame.type === "response" && frame.id === "a2");
+  assert.equal(response.success, true);
+  assert.deepEqual(response.data, { handled: true, decisionId: "d1", inputEventId: "evt-9", ownerMessageId: "m-7", expectedThreadSeq: 41 });
+  assert.deepEqual(parseSmartTodoAnswerText(calls[0]), {
+    decisionId: "d1",
+    answer: "use 24 fps",
+    meta: { inputEventId: "evt-9", ownerMessageId: "m-7", expectedThreadSeq: 41 },
+  });
+});
+
+test("smart_todo_answer rejects an invalid inputEventId host-side without dispatching", async (t) => {
+  const calls = [];
+  const { compat, frames } = makeCompat(t, {
+    commands: {
+      "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } },
+    },
+  });
+  compat.handleInboundFrame({ type: "smart_todo_answer", id: "a3", decisionId: "d1", answer: "go", inputEventId: "has space" });
+  await until(() => frames.some((frame) => frame.type === "response" && frame.id === "a3"), "answer response");
+  const response = frames.find((frame) => frame.type === "response" && frame.id === "a3");
+  assert.equal(response.success, false);
+  assert.match(response.error, /inputEventId/);
+  assert.deepEqual(calls, []);
+});
+
+test("the async thread judge completion flushes a second state-changed on run settle", async (t) => {
+  const calls = [];
+  const { compat, frames } = makeCompat(t, {
+    commands: {
+      "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } },
+    },
+  });
+  compat.handleInboundFrame({ type: "smart_todo_answer", id: "a4", decisionId: "d1", answer: "go", inputEventId: "evt-9" });
+  await until(() => frames.some((frame) => frame.type === "response" && frame.id === "a4"), "answer response");
+  const syncFrames = frames.filter((frame) => frame.type === "smart-todo:state-changed");
+  assert.equal(syncFrames.length, 1, "exactly one synchronous broadcast at command time");
+  assert.equal(syncFrames[0].async, undefined);
+
+  compat.handleOutboundFrame({ type: "message_end" });
+  const asyncFrames = frames.filter((frame) => frame.type === "smart-todo:state-changed" && frame.async === true);
+  assert.equal(asyncFrames.length, 1, "the queued async broadcast lands when the run settles");
+  assert.equal(asyncFrames[0].decisionId, "d1");
+  assert.equal(asyncFrames[0].phase, "thread_judge_complete");
+  compat.handleOutboundFrame({ type: "message_end" });
+  assert.equal(frames.filter((frame) => frame.type === "smart-todo:state-changed").length, 2, "the queue is empty after the flush");
+});
+
+test("smart_todo_start queues an async state-change flushed on agent_end", async (t) => {
+  const calls = [];
+  const { compat, frames } = makeCompat(t, {
+    commands: {
+      "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } },
+    },
+  });
+  compat.handleInboundFrame({ type: "smart_todo_start", id: "s1" });
+  await until(() => frames.some((frame) => frame.type === "response" && frame.id === "s1"), "start response");
+  assert.deepEqual(calls, ["start"]);
+  assert.ok(frames.some((frame) => frame.type === "smart-todo:state-changed" && frame.async === undefined && frame.phase === undefined));
+  compat.handleOutboundFrame({ type: "agent_end" });
+  const asyncFrames = frames.filter((frame) => frame.type === "smart-todo:state-changed" && frame.async === true);
+  assert.equal(asyncFrames.length, 1);
+  assert.equal(asyncFrames[0].phase, "start_complete");
+  assert.equal(asyncFrames[0].decisionId, undefined);
+});
+
+test("smart_todo_complete_goal drains the journal payload once and refuses pre-ack / wrong goal", async (t) => {
+  const payload = { goalId: "g1", completionId: "completion-2", completionVersion: 2, attemptId: "att-1", acknowledged: true, source: "smart-todo:completion-acked", idempotencyKey: "completeGoal:completion-2:att-1" };
+  let completions = 0;
+  const entries = [{ type: "custom", customType: "smart-todo-completion", data: { payload } }];
+  const { compat, frames } = makeCompat(t, {
+    goalState: { enabled: true, mode: "active", goal: { id: "g1", objective: "Ship", status: "active" } },
+    goalRuntime: { completeGoalFromTool: async () => { completions++; return { id: "g1", status: "complete" }; } },
+    entries,
+  });
+  // Pre-ack shape (acknowledged !== true) is refused even when explicit.
+  compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c0", payload: { ...payload, acknowledged: false } });
+  await until(() => frames.some((f) => f.type === "response" && f.id === "c0"), "pre-ack response");
+  assert.equal(frames.find((f) => f.id === "c0").success, false);
+  assert.equal(completions, 0);
+  // Journal drain closes the goal exactly once; a retry dedupes.
+  compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c1" });
+  await until(() => frames.some((f) => f.type === "response" && f.id === "c1"), "drain response");
+  assert.equal(frames.find((f) => f.id === "c1").data.completed, true);
+  assert.equal(completions, 1);
+  compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c2" });
+  await until(() => frames.some((f) => f.type === "response" && f.id === "c2"), "retry response");
+  assert.equal(frames.find((f) => f.id === "c2").data.deduped, true);
+  assert.equal(completions, 1, "completeGoalFromTool must not run twice for one completionId");
+  // A payload for a different goal never fires.
+  const other = makeCompat(t, {
+    goalState: { enabled: true, mode: "active", goal: { id: "g2", objective: "Other", status: "active" } },
+    goalRuntime: { completeGoalFromTool: async () => { completions++; return { id: "g2" }; } },
+  });
+  other.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c3", payload });
+  await until(() => other.frames.some((f) => f.type === "response" && f.id === "c3"), "wrong-goal response");
+  assert.equal(other.frames.find((f) => f.id === "c3").success, false);
+  assert.equal(completions, 1);
+  // The successful close left a durable marker in the shared journal.
+  assert.deepEqual(
+    entries.filter((e) => e.customType === "smart-todo-native-goal-completed").map((e) => e.data),
+    [{ completionId: "completion-2", goalId: "g1" }],
+  );
+});
+
+test("smart_todo_complete_goal dedupes across a simulated host restart via the journal marker", async (t) => {
+  const payload = { goalId: "g1", completionId: "completion-restart", completionVersion: 2, attemptId: "att-1", acknowledged: true, source: "smart-todo:completion-acked", idempotencyKey: "completeGoal:completion-restart:att-1" };
+  const sharedEntries = [{ type: "custom", customType: "smart-todo-completion", data: { payload } }];
+  let completions = 0;
+  const first = makeCompat(t, {
+    goalState: { enabled: true, mode: "active", goal: { id: "g1", objective: "Ship", status: "active" } },
+    goalRuntime: { completeGoalFromTool: async () => { completions++; return { id: "g1", status: "complete" }; } },
+    entries: sharedEntries,
+  });
+  first.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "r1" });
+  await until(() => first.frames.some((f) => f.type === "response" && f.id === "r1"), "first drain response");
+  assert.equal(completions, 1);
+  // Restart: a fresh WebCompat with an empty in-memory set, reading the
+  // same durable journal. The goal still reads active, as a re-drain
+  // before the completion is re-applied would.
+  const second = makeCompat(t, {
+    goalState: { enabled: true, mode: "active", goal: { id: "g1", objective: "Ship", status: "active" } },
+    goalRuntime: { completeGoalFromTool: async () => { completions++; return { id: "g1", status: "complete" }; } },
+    entries: sharedEntries,
+  });
+  second.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "r2" });
+  await until(() => second.frames.some((f) => f.type === "response" && f.id === "r2"), "restart drain response");
+  assert.equal(second.frames.find((f) => f.id === "r2").data.deduped, true);
+  assert.equal(completions, 1, "completeGoalFromTool must not re-fire after a host restart");
+  // An explicit payload for the same completionId dedupes too.
+  second.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "r3", payload });
+  await until(() => second.frames.some((f) => f.type === "response" && f.id === "r3"), "restart explicit response");
+  assert.equal(second.frames.find((f) => f.id === "r3").data.deduped, true);
+  assert.equal(completions, 1);
 });
 
 test("steer admission emits a queued receipt; failure emits failed", async (t) => {

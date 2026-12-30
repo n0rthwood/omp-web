@@ -26,6 +26,7 @@ export function kindOf(context) {
   if (system.includes("is the PURPOSE of this node achieved")) return "acceptance";
   if (system.includes("about to stop")) return "stop";
   if (system.includes("review the initial plan")) return "plan";
+  if (system.includes("classify the owner's latest reply on ONE owner thread")) return "thread";
   if (system.includes("answer ONE side-track (BTW) question")) return "btw";
   const question = questionOf(context.messages[0].content);
   if (question) return question.type;
@@ -145,15 +146,65 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   };
 }
 
-/** A started session with a plugin goal and an optional tree. */
+/**
+ * Drive the real onboarding path to a committed goal: goal_start (owner
+ * evidence) -> ground -> plan -> review -> propose -> owner confirm.
+ * `items` map onto the draft plan: top-level items become phases, items
+ * whose `parentId` names an earlier `ref` become that phase's tasks, so
+ * the atomic confirm creates the same t1/t1.1 tree the old direct `init`
+ * did. The plan seeds exactly one requirement (the goal itself); tests
+ * that need a judge-seeded ledger use the native-goal path instead.
+ * Assumes `session_start` has already been emitted.
+ */
+/**
+ * Finish an already-started draft (from `goal_start` or a plain
+ * `/smart-todo goal` slash) through ground -> plan -> review -> propose
+ * -> owner confirm, creating the committed tree from `items`.
+ */
+export async function confirmDraft(f, goal = "Ship the Jetson port", items) {
+  const must = async (input, label) => {
+    const out = await f.tool(input);
+    if (out.isError) throw new Error(`${label}: ${out.content[0].text}`);
+    return out;
+  };
+  await must({ op: "goal_ground", facts: [{ claim: goal, source: "document", locator: "fixture" }] }, "goal_ground");
+  const byRef = new Map(items?.filter((item) => item.ref).map((item) => [item.ref, item]) ?? []);
+  const tops = (items ?? []).filter((item) => !item.parentId || item.parentId === "t0" || !byRef.has(item.parentId));
+  const phases = tops.length > 0 ? tops.map((item) => ({
+    title: item.title,
+    purpose: item.purpose ?? item.title,
+    acceptance: item.acceptance ?? goal,
+    tasks: (items ?? []).filter((child) => child.parentId && byRef.get(child.parentId) === item).map((child) => child.title),
+  })) : [{ title: goal, purpose: goal, acceptance: goal }];
+  await must({
+    op: "goal_plan",
+    vision: { original: goal, successCriteria: [goal], constraints: [] },
+    phases,
+    requirements: [{ text: goal, quote: goal }],
+  }, "goal_plan");
+  await must({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" }, "goal_review");
+  await must({ op: "goal_propose" }, "goal_propose");
+  const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+  if (!draft?.proposal) throw new Error("goal_propose did not deliver a proposal");
+  await must({
+    op: "goal_confirm", proposalId: draft.proposal.proposalId,
+    ownerMessageId: "fixture-owner-confirm", inputEventId: "fixture-input-confirm",
+    text: "确认，按这个计划开始",
+  }, "goal_confirm");
+  await tick();
+  return f;
+}
+
+export async function confirmedGoal(f, goal = "Ship the Jetson port", items) {
+  const start = await f.tool({ op: "goal_start", goalText: goal, ownerMessageId: "fixture-owner-1", inputEventId: "fixture-input-1" });
+  if (start.isError) throw new Error(`goal_start: ${start.content[0].text}`);
+  return confirmDraft(f, goal, items);
+}
+
+/** A started session with a committed plugin goal and an optional tree. */
 export async function started(options = {}, goal = "Ship the Jetson port", items) {
   const f = fixture(options);
   await f.emit("session_start");
-  await f.slash(`goal ${goal}`);
-  if (items) {
-    const out = await f.tool({ op: "init", items });
-    if (out.isError) throw new Error(out.content[0].text);
-  }
-  await tick();
+  await confirmedGoal(f, goal, items);
   return f;
 }

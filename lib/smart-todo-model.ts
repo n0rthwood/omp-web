@@ -56,6 +56,8 @@ export interface SmartTodoNode {
   archivedDropped?: number;
   /** Planning rationale for why this node sits at its level (whyHere / planRationale). */
   whyHere?: string;
+  /** Node ids this node depends on, when the payload carries them. */
+  dependsOn: string[];
   /** Subagent dispatch state, when the payload carries one. */
   dispatchState?: SmartTodoDispatchState;
   children: SmartTodoNode[];
@@ -129,8 +131,22 @@ export interface SmartTodoVerdict {
   language?: string;
   /** Owner questions raised by this verdict, when structured. */
   ownerQuestions: SmartTodoOwnerQuestion[];
+  /** Why a verdict checked zero requirements (design §11): never read as “all OK”. */
+  coverageReason?: "no_open_items" | "scope_not_selected" | "decomposition_pending" | "cap_truncated" | "unknown";
   /** Triage tallies when structured (required / not required / for the owner). */
   triageCounts?: { required: number; notRequired: number; forOwner: number };
+}
+
+/** Owner-thread decision statuses (design §6.1). Legacy v1/v2 snapshots
+ *  spell the same two answerable/closed states `open` / `answered`. */
+export type SmartTodoDecisionStatus = "waiting_owner" | "waiting_agent" | "resolved" | "open" | "answered";
+
+export interface SmartTodoThreadMessage {
+  seq: number;
+  role: "judge" | "owner" | "agent";
+  text: string;
+  evidence?: string;
+  createdAt?: string;
 }
 
 export interface SmartTodoDecision {
@@ -140,9 +156,173 @@ export interface SmartTodoDecision {
   options: string[];
   recommendation?: string;
   nodeId?: string;
+  /** Normalized thread status; `open`/`answered` only from legacy snapshots. */
+  status: SmartTodoDecisionStatus;
+  /** Awaiting an owner answer (waiting_owner / legacy open). This is the
+   *  only state a panel may offer an answer for. */
+  awaitingAnswer: boolean;
+  /** Back-compat alias of `awaitingAnswer`: false for waiting_agent and
+   *  resolved decisions, which never await an answer. */
   open: boolean;
   answer?: string;
+  intentKey?: string;
+  requirementId?: string;
+  sourceVerdictId?: string;
+  whoMustAct?: "agent" | "owner";
+  resolutionType?: "objective_evidence" | "explicit_authorization" | "owner_action" | "subjective_judgement";
+  thread: SmartTodoThreadMessage[];
+  resolution?: { by: "owner" | "judge"; text: string; reasoning: string; seq: number };
+  seq?: number;
 }
+
+/** Only `waiting_owner` (legacy `open`) decisions await an answer. */
+export function smartTodoAwaitingAnswer(decision: Pick<SmartTodoDecision, "status">): boolean {
+  return decision.status === "waiting_owner" || decision.status === "open";
+}
+
+/** Inline-note control/owner props derived from the authoritative model. */
+export function smartTodoInlineState(
+  model: Pick<SmartTodoModel, "control" | "openDecisions"> | null | undefined,
+): { controlMode?: SmartTodoControl["mode"]; pendingOwnerDecisions?: number } {
+  if (!model) return {};
+  return {
+    ...(model.control ? { controlMode: model.control.mode } : {}),
+    ...(model.openDecisions > 0 ? { pendingOwnerDecisions: model.openDecisions } : {}),
+  };
+}
+
+export type SmartTodoVerificationStatus = "unverified" | "verified" | "failed" | "waived" | "inconclusive";
+export type SmartTodoVerificationKind = "deliverable" | "test_conclusion" | "product_property" | "method_compliance" | "authorization" | "subjective";
+
+export interface SmartTodoVerification {
+  requirementId: string;
+  requirementVersion: number;
+  kind: SmartTodoVerificationKind;
+  status: SmartTodoVerificationStatus;
+  evidenceRefs: { id: string; kind: "report" | "verdict" | "owner_message" | "artifact"; locator: string }[];
+  counterEvidenceRefs: string[];
+  verifiedBy: "judge" | "owner" | "evidence";
+  verifiedAt: string;
+  validForGoalVersion: number;
+  validForEvidenceVersion: number;
+  note?: string;
+}
+
+export interface SmartTodoControl {
+  mode: "active" | "paused_by_owner" | "scope_uncertain" | "completed";
+  setBy: "owner" | "system";
+  inputId: string;
+  seq: number;
+  reason: string;
+  allowedActions: string[];
+  forbiddenActions: string[];
+}
+
+export interface SmartTodoOnboardingDraft {
+  draftId: string;
+  draftVersion: number;
+  goalText: string;
+  status: string;
+  grounding?: {
+    facts: { claim: string; source: string; locator: string }[];
+    assumptions: string[];
+    unresolved: string[];
+  };
+  vision?: { original: string; successCriteria: string[]; constraints: string[]; nonGoals: string[] };
+  plan?: {
+    phases: { title: string; purpose: string; acceptance: string; tasks: string[] }[];
+    requirements: { text: string; quote?: string; kind?: string }[];
+    risks: string[];
+  };
+  proposal?: {
+    proposalId: string;
+    deliveryState: "pending" | "delivered" | "failed" | "indeterminate";
+    deliveredSeq?: number;
+    draftVersion?: number;
+    text?: string;
+  };
+  confirmation?: { proposalId: string; draftVersion: number; confirmedAt: string };
+  ownerQuestions: { id: string; question: string; why: string; answer?: string }[];
+}
+
+export interface SmartTodoCompletion {
+  summaryState: "none" | "requested" | "waiting_ack" | "acked" | "failed";
+  completionVersion: number;
+  attempts: number;
+  acknowledged: boolean;
+  summaryFailed: boolean;
+  completionId?: string;
+  summaryMessageId?: string;
+}
+
+export interface SmartTodoCycle {
+  cycleId: string;
+  startedBy: "owner_input" | "goal_change" | "reopen";
+  maxAutoWakes: number;
+  maxJudgeRetries: number;
+  noProgressLimit: number;
+  noProgress: number;
+  wakesSent: number;
+  judgeRetries: number;
+  judgeCalls: number;
+  rejudgeCalls: number;
+  autoActions: number;
+}
+
+export interface SmartTodoObligation {
+  id: string;
+  kind: string;
+  subjectId: string;
+  status: "pending" | "running" | "done" | "stale" | "failed" | "timeout";
+  attempts: number;
+  reportId?: string;
+  judgementId?: string;
+}
+
+export interface SmartTodoInput {
+  eventId: string;
+  seq: number;
+  text: string;
+  state: "queued" | "applied" | "withdrawn";
+  messageId?: string;
+}
+
+export interface SmartTodoReportRecord {
+  reportId: string;
+  nodeId: string;
+  version: number;
+  fullAvailable: boolean;
+  previewOnly: boolean;
+  dispatchId?: string;
+  attemptId?: string;
+  sourceAgentId?: string;
+}
+
+export interface SmartTodoAuthorization {
+  id: string;
+  ownerMessageId: string;
+  inputEventId: string;
+  action: string;
+  target: string;
+  scope: string[];
+  grantedAtSeq: number;
+  version: number;
+  status: "active" | "revoked" | "expired";
+  revokedBy?: string;
+}
+
+export interface SmartTodoVision {
+  original: string;
+  successCriteria: string[];
+  constraints: string[];
+  updatedSeq?: number;
+  ownerMessages: { seq: number; text: string; quote?: string }[];
+}
+
+export type SmartTodoVersionKey =
+  | "inputSeq" | "inputWatermark" | "businessVersion" | "goalVersion" | "requirementVersion"
+  | "evidenceVersion" | "threadVersion" | "controlVersion" | "completionVersion" | "projectionVersion" | "goalDraftVersion";
+export type SmartTodoVersions = Partial<Record<SmartTodoVersionKey, number>>;
 
 export interface SmartTodoSpend {
   calls: number;
@@ -164,7 +344,19 @@ export interface SmartTodoBtw {
 }
 
 export interface SmartTodoModel {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
+  /** v3 only: version counters (thread/control/completion versions). */
+  versions?: SmartTodoVersions;
+  vision?: SmartTodoVision;
+  verifications: SmartTodoVerification[];
+  control?: SmartTodoControl;
+  onboarding?: SmartTodoOnboardingDraft;
+  completion?: SmartTodoCompletion;
+  cycle?: SmartTodoCycle;
+  obligations: SmartTodoObligation[];
+  inputs: SmartTodoInput[];
+  reports: SmartTodoReportRecord[];
+  authorizations: SmartTodoAuthorization[];
   goalText?: string;
   /** Exactly one mainline (v2): the current direction of work. */
   mainline?: { text: string; seq?: number; btwId?: string };
@@ -202,8 +394,9 @@ export interface SmartTodoModel {
   runningNodeIds: string[];
   /** Non-root nodes whose dispatch finished without a stored report. */
   awaitingReportNodeIds: string[];
-  /** Open first. */
+  /** Awaiting-answer first, then waiting_agent, then resolved (newest first). */
   decisions: SmartTodoDecision[];
+  /** Decisions awaiting an owner answer only (waiting_owner / legacy open). */
   openDecisions: number;
   spend?: SmartTodoSpend;
 }
@@ -337,6 +530,7 @@ function parseNode(value: unknown): FlatNode | null {
     kind: value.kind as SmartTodoKind,
     status: value.status as SmartTodoStatus,
     serves: ids(value.serves, MAX_SERVES),
+    dependsOn: ids(value.dependsOn, MAX_SERVES),
     ownerCheck: value.ownerCheck === true,
     archived: archivedDetail ? (archivedCompleted ?? 0) + (archivedDropped ?? 0) : num(value.archived) ?? 0,
     ...(archivedCompleted !== undefined && { archivedCompleted }),
@@ -427,6 +621,10 @@ function parseVerdict(value: unknown): SmartTodoVerdict | null {
   const lagMs = msField(value, ["lagMs", "lag", "timing"]);
   if (lagMs !== undefined) verdict.lagMs = lagMs;
   if (value.partial === true || (isRecord(value.judgement) && value.judgement.partial === true)) verdict.partial = true;
+  const coverageReason = value.coverageReason ?? value.checksReason ?? (isRecord(value.coverage) ? value.coverage.reason : undefined);
+  if (coverageReason === "no_open_items" || coverageReason === "scope_not_selected" || coverageReason === "decomposition_pending" || coverageReason === "cap_truncated" || coverageReason === "unknown") {
+    verdict.coverageReason = coverageReason;
+  }
   const language = text(value.language, 16);
   if (language) verdict.language = language;
   const triage = isRecord(value.triage) ? value.triage : undefined;
@@ -484,16 +682,58 @@ function parseBtw(value: unknown): SmartTodoBtw | null {
   return entry;
 }
 
+const DECISION_STATUSES: readonly SmartTodoDecisionStatus[] = ["waiting_owner", "waiting_agent", "resolved", "open", "answered"];
+const THREAD_ROLES: readonly string[] = ["judge", "owner", "agent"];
+
+function parseThread(value: unknown): SmartTodoThreadMessage[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, MAX_LIST_ITEMS).flatMap((raw) => {
+    if (!isRecord(raw)) return [];
+    const seq = num(raw.seq);
+    const messageText = text(raw.text, MAX_DETAIL_CHARS);
+    if (seq === undefined || seq === 0 || !messageText) return [];
+    const role = typeof raw.role === "string" && THREAD_ROLES.includes(raw.role) ? raw.role as SmartTodoThreadMessage["role"] : undefined;
+    if (!role) return [];
+    const message: SmartTodoThreadMessage = { seq, role, text: messageText };
+    const evidence = id(raw.evidence);
+    if (evidence) message.evidence = evidence;
+    const createdAt = text(raw.createdAt, 40);
+    if (createdAt) message.createdAt = createdAt;
+    return [message];
+  });
+}
+
 function parseDecision(value: unknown): SmartTodoDecision | null {
   if (!isRecord(value)) return null;
   const decisionId = id(value.id);
   const question = text(value.question, MAX_DETAIL_CHARS);
   if (!decisionId || !question) return null;
+  // An unknown/missing status degrades to the legacy spelling the UI
+  // already understood (unanswered questions stayed renderable), never
+  // to a resolved one.
+  const status: SmartTodoDecisionStatus = typeof value.status === "string" && DECISION_STATUSES.includes(value.status as SmartTodoDecisionStatus)
+    ? value.status as SmartTodoDecisionStatus
+    : "open";
+  const thread = parseThread(value.thread);
+  const resolution = isRecord(value.resolution) && (value.resolution.by === "owner" || value.resolution.by === "judge")
+    && text(value.resolution.text, MAX_DETAIL_CHARS) && text(value.resolution.reasoning, MAX_REASONING_CHARS)
+    && num(value.resolution.seq) !== undefined
+    ? {
+      by: value.resolution.by as "owner" | "judge",
+      text: text(value.resolution.text, MAX_DETAIL_CHARS) as string,
+      reasoning: text(value.resolution.reasoning, MAX_REASONING_CHARS) as string,
+      seq: num(value.resolution.seq) as number,
+    }
+    : undefined;
   const decision: SmartTodoDecision = {
     id: decisionId,
     question,
     options: strings(value.options, MAX_OPTIONS, MAX_OPTION_CHARS),
-    open: value.status !== "answered",
+    status,
+    awaitingAnswer: smartTodoAwaitingAnswer({ status }),
+    open: smartTodoAwaitingAnswer({ status }),
+    thread,
+    ...(resolution ? { resolution } : {}),
   };
   const why = text(value.why, MAX_DETAIL_CHARS);
   if (why) decision.why = why;
@@ -501,9 +741,313 @@ function parseDecision(value: unknown): SmartTodoDecision | null {
   if (recommendation) decision.recommendation = recommendation;
   const nodeId = id(value.nodeId);
   if (nodeId) decision.nodeId = nodeId;
-  const answer = text(value.answer, MAX_DETAIL_CHARS);
+  const answer = text(value.answer, MAX_DETAIL_CHARS)
+    // v3: the owner's latest thread text (or the resolution) plays the
+    // legacy `answer` role so panels keep rendering the reply.
+    ?? [...thread].reverse().find((message) => message.role === "owner")?.text
+    ?? resolution?.text;
   if (answer) decision.answer = answer;
+  const intentKey = typeof value.intentKey === "string" && value.intentKey.trim() ? clip(value.intentKey.trim(), 200) : undefined;
+  if (intentKey) decision.intentKey = intentKey;
+  const requirementId = id(value.requirementId);
+  if (requirementId) decision.requirementId = requirementId;
+  const sourceVerdictId = id(value.sourceVerdictId);
+  if (sourceVerdictId) decision.sourceVerdictId = sourceVerdictId;
+  if (value.whoMustAct === "agent" || value.whoMustAct === "owner") decision.whoMustAct = value.whoMustAct;
+  if (value.resolutionType === "objective_evidence" || value.resolutionType === "explicit_authorization"
+    || value.resolutionType === "owner_action" || value.resolutionType === "subjective_judgement") {
+    decision.resolutionType = value.resolutionType;
+  }
+  const seq = num(value.seq);
+  if (seq !== undefined && seq > 0) decision.seq = seq;
   return decision;
+}
+
+const VERIFICATION_KINDS: readonly SmartTodoVerificationKind[] = ["deliverable", "test_conclusion", "product_property", "method_compliance", "authorization", "subjective"];
+const VERIFICATION_STATUSES: readonly SmartTodoVerificationStatus[] = ["unverified", "verified", "failed", "waived", "inconclusive"];
+const EVIDENCE_REF_KINDS: readonly string[] = ["report", "verdict", "owner_message", "artifact"];
+
+function parseVerification(value: unknown): SmartTodoVerification | null {
+  if (!isRecord(value)) return null;
+  const requirementId = id(value.requirementId);
+  if (!requirementId) return null;
+  // An unknown kind means the entry is not a verification record this
+  // build understands; drop it instead of mislabelling it deliverable.
+  if (!VERIFICATION_KINDS.includes(value.kind as SmartTodoVerificationKind)) return null;
+  return {
+    requirementId,
+    requirementVersion: num(value.requirementVersion) ?? 0,
+    kind: value.kind as SmartTodoVerificationKind,
+    status: VERIFICATION_STATUSES.includes(value.status as SmartTodoVerificationStatus) ? value.status as SmartTodoVerificationStatus : "unverified",
+    evidenceRefs: Array.isArray(value.evidenceRefs)
+      ? value.evidenceRefs.slice(0, MAX_LIST_ITEMS).flatMap((raw) => {
+        if (!isRecord(raw) || !id(raw.id) || !EVIDENCE_REF_KINDS.includes(raw.kind as string) || typeof raw.locator !== "string") return [];
+        return [{
+          id: id(raw.id) as string,
+          kind: raw.kind as SmartTodoVerification["evidenceRefs"][number]["kind"],
+          locator: clip(raw.locator, 200),
+        }];
+      })
+      : [],
+    counterEvidenceRefs: ids(value.counterEvidenceRefs, MAX_LIST_ITEMS),
+    verifiedBy: value.verifiedBy === "judge" || value.verifiedBy === "owner" || value.verifiedBy === "evidence" ? value.verifiedBy : "evidence",
+    verifiedAt: typeof value.verifiedAt === "string" ? clip(value.verifiedAt, 40) : "",
+    validForGoalVersion: num(value.validForGoalVersion) ?? 0,
+    validForEvidenceVersion: num(value.validForEvidenceVersion) ?? 0,
+    ...(text(value.note, MAX_DETAIL_CHARS) ? { note: text(value.note, MAX_DETAIL_CHARS) } : {}),
+  };
+}
+
+const CONTROL_MODES: readonly string[] = ["active", "paused_by_owner", "scope_uncertain", "completed"];
+
+function parseControl(value: unknown): SmartTodoControl | undefined {
+  if (!isRecord(value) || !CONTROL_MODES.includes(value.mode as string)
+    || (value.setBy !== "owner" && value.setBy !== "system") || typeof value.inputId !== "string") return undefined;
+  return {
+    mode: value.mode as SmartTodoControl["mode"],
+    setBy: value.setBy,
+    inputId: clip(value.inputId, 200),
+    seq: num(value.seq) ?? 0,
+    reason: typeof value.reason === "string" ? clip(value.reason, MAX_DETAIL_CHARS) : "",
+    allowedActions: strings(value.allowedActions, MAX_LIST_ITEMS, 120),
+    forbiddenActions: strings(value.forbiddenActions, MAX_LIST_ITEMS, 120),
+  };
+}
+
+const DRAFT_STATUSES: readonly string[] = [
+  "draft_grounding", "draft_clarifying", "draft_planning", "draft_review",
+  "draft_publishing", "draft_proposed", "draft_confirmed", "draft_blocked", "draft_cancelled",
+];
+const DELIVERY_STATES: readonly string[] = ["pending", "delivered", "failed", "indeterminate"];
+
+function parseOnboarding(value: unknown): SmartTodoOnboardingDraft | undefined {
+  if (!isRecord(value)) return undefined;
+  const draftId = id(value.draftId);
+  const goalText = text(value.goalText, MAX_GOAL_CHARS);
+  if (!draftId || typeof goalText !== "string") return undefined;
+  const draft: SmartTodoOnboardingDraft = {
+    draftId,
+    draftVersion: num(value.draftVersion) ?? 0,
+    goalText,
+    status: typeof value.status === "string" && DRAFT_STATUSES.includes(value.status) ? value.status : "draft_grounding",
+    ownerQuestions: items(value.ownerQuestions, (raw) => {
+      if (!isRecord(raw)) return null;
+      const questionId = id(raw.id);
+      const question = text(raw.question, MAX_DETAIL_CHARS);
+      const why = text(raw.why, MAX_DETAIL_CHARS);
+      if (!questionId || !question || !why) return null;
+      const answer = text(raw.answer, MAX_DETAIL_CHARS);
+      return { id: questionId, question, why, ...(answer ? { answer } : {}) };
+    }, MAX_LIST_ITEMS),
+  };
+  if (isRecord(value.proposal) && id(value.proposal.proposalId) && DELIVERY_STATES.includes(value.proposal.deliveryState as string)) {
+    draft.proposal = {
+      proposalId: id(value.proposal.proposalId) as string,
+      deliveryState: value.proposal.deliveryState as "pending" | "delivered" | "failed" | "indeterminate",
+      ...(num(value.proposal.deliveredSeq) !== undefined ? { deliveredSeq: num(value.proposal.deliveredSeq) } : {}),
+      ...(num(value.proposal.draftVersion) !== undefined ? { draftVersion: num(value.proposal.draftVersion) as number } : {}),
+      ...(text(value.proposal.text, MAX_EXCERPT_CHARS) ? { text: text(value.proposal.text, MAX_EXCERPT_CHARS) as string } : {}),
+    };
+  }
+  if (isRecord(value.grounding)) {
+    draft.grounding = {
+      facts: items(value.grounding.facts, (raw) => {
+        if (!isRecord(raw)) return null;
+        const claim = text(raw.claim, MAX_DETAIL_CHARS);
+        const source = text(raw.source, 32);
+        const locator = text(raw.locator, 300);
+        return claim && source && locator ? { claim, source, locator } : null;
+      }, MAX_LIST_ITEMS),
+      assumptions: strings(value.grounding.assumptions, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+      unresolved: strings(value.grounding.unresolved, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+    };
+  }
+  if (isRecord(value.vision)) {
+    const original = text(value.vision.original, MAX_EXCERPT_CHARS);
+    if (original) draft.vision = {
+      original,
+      successCriteria: strings(value.vision.successCriteria, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+      constraints: strings(value.vision.constraints, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+      nonGoals: strings(value.vision.nonGoals, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+    };
+  }
+  if (isRecord(value.plan)) {
+    draft.plan = {
+      phases: items(value.plan.phases, (raw) => {
+        if (!isRecord(raw)) return null;
+        const title = text(raw.title, 200);
+        if (!title) return null;
+        return { title, purpose: text(raw.purpose, MAX_DETAIL_CHARS) ?? "", acceptance: text(raw.acceptance, MAX_DETAIL_CHARS) ?? "", tasks: strings(raw.tasks, MAX_LIST_ITEMS, 200) };
+      }, MAX_LIST_ITEMS),
+      requirements: items(value.plan.requirements, (raw) => {
+        if (!isRecord(raw)) return null;
+        const body = text(raw.text, MAX_DETAIL_CHARS);
+        if (!body) return null;
+        const quote = text(raw.quote, MAX_DETAIL_CHARS);
+        const kind = text(raw.kind, 24);
+        return { text: body, ...(quote ? { quote } : {}), ...(kind ? { kind } : {}) };
+      }, SMART_TODO_MAX_REQUIREMENTS),
+      risks: strings(value.plan.risks, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+    };
+  }
+  if (isRecord(value.confirmation) && id(value.confirmation.proposalId)) {
+    draft.confirmation = {
+      proposalId: id(value.confirmation.proposalId) as string,
+      draftVersion: num(value.confirmation.draftVersion) ?? 0,
+      confirmedAt: typeof value.confirmation.confirmedAt === "string" ? value.confirmation.confirmedAt : "",
+    };
+  }
+  return draft;
+}
+
+const SUMMARY_STATES: readonly string[] = ["none", "requested", "waiting_ack", "acked", "failed"];
+
+function parseCompletion(value: unknown): SmartTodoCompletion | undefined {
+  if (!isRecord(value) || !SUMMARY_STATES.includes(value.summaryState as string)) return undefined;
+  return {
+    summaryState: value.summaryState as SmartTodoCompletion["summaryState"],
+    completionVersion: num(value.completionVersion) ?? 0,
+    attempts: num(value.attempts) ?? 0,
+    acknowledged: value.acknowledged === true,
+    summaryFailed: value.summaryFailed === true,
+    ...(id(value.completionId) ? { completionId: id(value.completionId) } : {}),
+    ...(id(value.summaryMessageId) ? { summaryMessageId: id(value.summaryMessageId) } : {}),
+  };
+}
+
+const CYCLE_STARTED_BY: readonly string[] = ["owner_input", "goal_change", "reopen"];
+
+function parseCycle(value: unknown): SmartTodoCycle | undefined {
+  if (!isRecord(value) || !id(value.cycleId) || !CYCLE_STARTED_BY.includes(value.startedBy as string)) return undefined;
+  return {
+    cycleId: id(value.cycleId) as string,
+    startedBy: value.startedBy as SmartTodoCycle["startedBy"],
+    maxAutoWakes: num(value.maxAutoWakes) ?? 0,
+    maxJudgeRetries: num(value.maxJudgeRetries) ?? 0,
+    noProgressLimit: num(value.noProgressLimit) ?? 0,
+    noProgress: num(value.noProgress) ?? 0,
+    wakesSent: num(value.wakesSent) ?? 0,
+    judgeRetries: num(value.judgeRetries) ?? 0,
+    judgeCalls: num(value.judgeCalls) ?? 0,
+    rejudgeCalls: num(value.rejudgeCalls) ?? 0,
+    autoActions: num(value.autoActions) ?? 0,
+  };
+}
+
+const OBLIGATION_STATUSES: readonly string[] = ["pending", "running", "done", "stale", "failed", "timeout"];
+
+function parseObligation(value: unknown): SmartTodoObligation | null {
+  if (!isRecord(value)) return null;
+  const obligationId = id(value.id);
+  const subjectId = id(value.subjectId);
+  if (!obligationId || !subjectId) return null;
+  // Statuses are a closed set; an unknown one is malformed data, not a
+  // pending obligation (which would read as open work).
+  if (!OBLIGATION_STATUSES.includes(value.status as string)) return null;
+  return {
+    id: obligationId,
+    kind: typeof value.kind === "string" ? clip(value.kind, 40) : "unknown",
+    subjectId,
+    status: value.status as SmartTodoObligation["status"],
+    attempts: num(value.attempts) ?? 0,
+    ...(id(value.reportId) ? { reportId: id(value.reportId) as string } : {}),
+    ...(typeof value.judgementId === "string" && value.judgementId.trim() ? { judgementId: clip(value.judgementId.trim(), 200) } : {}),
+  };
+}
+
+const INPUT_STATES: readonly string[] = ["queued", "applied", "withdrawn"];
+
+function parseInput(value: unknown): SmartTodoInput | null {
+  if (!isRecord(value)) return null;
+  const eventId = typeof value.eventId === "string" && value.eventId.trim() ? clip(value.eventId.trim(), 200) : undefined;
+  if (!eventId) return null;
+  return {
+    eventId,
+    seq: num(value.seq) ?? 0,
+    text: typeof value.text === "string" ? clip(value.text, MAX_DETAIL_CHARS) : "",
+    state: INPUT_STATES.includes(value.state as string) ? value.state as SmartTodoInput["state"] : "queued",
+    ...(typeof value.messageId === "string" && value.messageId.trim() ? { messageId: clip(value.messageId.trim(), 200) } : {}),
+  };
+}
+
+function parseReportRecord(value: unknown): SmartTodoReportRecord | null {
+  if (!isRecord(value)) return null;
+  const reportId = id(value.reportId);
+  const nodeId = id(value.nodeId);
+  const version = num(value.version);
+  if (!reportId || !nodeId || version === undefined) return null;
+  return {
+    reportId,
+    nodeId,
+    version,
+    fullAvailable: value.fullAvailable === true,
+    previewOnly: value.previewOnly === true,
+    ...(id(value.dispatchId) ? { dispatchId: id(value.dispatchId) as string } : {}),
+    ...(id(value.attemptId) ? { attemptId: id(value.attemptId) as string } : {}),
+    ...(id(value.sourceAgentId) ? { sourceAgentId: id(value.sourceAgentId) as string } : {}),
+  };
+}
+
+function parseAuthorization(value: unknown): SmartTodoAuthorization | null {
+  if (!isRecord(value)) return null;
+  const authId = typeof value.id === "string" && value.id.trim() ? clip(value.id.trim(), 64) : undefined;
+  const ownerMessageId = typeof value.ownerMessageId === "string" && value.ownerMessageId.trim() ? clip(value.ownerMessageId.trim(), 200) : undefined;
+  const inputEventId = typeof value.inputEventId === "string" && value.inputEventId.trim() ? clip(value.inputEventId.trim(), 200) : undefined;
+  const action = typeof value.action === "string" && value.action.trim() ? clip(value.action.trim(), MAX_DETAIL_CHARS) : undefined;
+  const target = typeof value.target === "string" && value.target.trim() ? clip(value.target.trim(), 200) : undefined;
+  if (!authId || !ownerMessageId || !inputEventId || !action || !target) return null;
+  const status = value.status === "revoked" || value.status === "expired" ? value.status : "active";
+  return {
+    id: authId,
+    ownerMessageId,
+    inputEventId,
+    action,
+    target,
+    scope: strings(value.scope, MAX_LIST_ITEMS, 120),
+    grantedAtSeq: num(value.grantedAtSeq) ?? 0,
+    version: num(value.version) ?? 0,
+    status,
+    ...(id(value.revokedBy) ? { revokedBy: id(value.revokedBy) as string } : {}),
+  };
+}
+
+const VERSION_KEYS: readonly SmartTodoVersionKey[] = [
+  "inputSeq", "inputWatermark", "businessVersion", "goalVersion", "requirementVersion",
+  "evidenceVersion", "threadVersion", "controlVersion", "completionVersion", "projectionVersion", "goalDraftVersion",
+];
+
+function parseVersions(value: unknown): SmartTodoVersions | undefined {
+  if (!isRecord(value)) return undefined;
+  const versions: SmartTodoVersions = {};
+  let any = false;
+  for (const key of VERSION_KEYS) {
+    const parsed = num(value[key]);
+    if (parsed !== undefined) {
+      versions[key] = parsed;
+      any = true;
+    }
+  }
+  return any ? versions : undefined;
+}
+
+function parseVision(value: unknown): SmartTodoVision | undefined {
+  if (!isRecord(value)) return undefined;
+  const original = text(value.original, MAX_EXCERPT_CHARS);
+  if (!original) return undefined;
+  return {
+    original,
+    successCriteria: strings(value.successCriteria, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+    constraints: strings(value.constraints, MAX_LIST_ITEMS, MAX_DETAIL_CHARS),
+    ...(num(value.updatedSeq) !== undefined ? { updatedSeq: num(value.updatedSeq) } : {}),
+    ownerMessages: items(value.ownerMessages, (raw) => {
+      if (!isRecord(raw)) return null;
+      const seq = num(raw.seq);
+      const messageText = text(raw.text, MAX_DETAIL_CHARS);
+      if (seq === undefined || seq === 0 || !messageText) return null;
+      const quote = text(raw.quote, MAX_DETAIL_CHARS);
+      return { seq, text: messageText, ...(quote ? { quote } : {}) };
+    }, MAX_LIST_ITEMS),
+  };
 }
 
 function items<T>(value: unknown, parse: (item: unknown) => T | null, max = MAX_INPUT_ITEMS): T[] {
@@ -609,7 +1153,10 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     });
 
   const decisions = items(details.decisions, parseDecision).slice(-SMART_TODO_MAX_DECISIONS);
-  const openDecisions = decisions.filter((decision) => decision.open);
+  // Only waiting_owner (legacy open) decisions await an answer; a
+  // waiting_agent decision is mid-judgement and must never be shown with
+  // an answer box, a resolved one is closed.
+  const openDecisions = decisions.filter(smartTodoAwaitingAnswer);
 
   const archivedSource = extras.archivedNodes ?? (Array.isArray(details.archivedNodes) ? details.archivedNodes : undefined) ?? (Array.isArray(details.archived) ? details.archived : undefined);
   const archivedSeen = new Set<string>();
@@ -629,7 +1176,49 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     num(details.verdictsTotal) ?? 0,
   );
   const model: SmartTodoModel = {
-    version: details.version === 1 ? 1 : 2,
+    version: details.version === 1 ? 1 : details.version === 3 ? 3 : 2,
+    verifications: items(details.verifications, parseVerification, 64),
+    obligations: items(details.obligations, parseObligation, 64),
+    inputs: items(details.inputs, parseInput, 64),
+    reports: items(details.reports, parseReportRecord, 64),
+    authorizations: items(details.authorizations, parseAuthorization, 32),
+    // The core shape below (tree, ledger, verdicts, decisions) fills the
+    // remaining required fields via Object.assign.
+    focus: null,
+    disabled: false,
+    roots: [],
+    nodes: new Map(),
+    totalNodes: 0,
+    closedNodes: 0,
+    undecidedNodes: 0,
+    blockedNodes: 0,
+    archivedNodes: 0,
+    truncatedNodes: 0,
+    requirements: [],
+    metRequirements: 0,
+    verdicts: [],
+    totalVerdicts: 0,
+    hasMoreVerdicts: false,
+    archivedNodeList: [],
+    runningNodeIds: [],
+    awaitingReportNodeIds: [],
+    decisions: [],
+    openDecisions: 0,
+    btw: [],
+  };
+  const versions = parseVersions(details.versions);
+  if (versions) model.versions = versions;
+  const vision = parseVision(details.vision);
+  if (vision) model.vision = vision;
+  const control = parseControl(details.control);
+  if (control) model.control = control;
+  const onboarding = parseOnboarding(details.onboarding);
+  if (onboarding) model.onboarding = onboarding;
+  const completion = parseCompletion(details.completion);
+  if (completion) model.completion = completion;
+  const cycle = parseCycle(details.cycle);
+  if (cycle) model.cycle = cycle;
+  const legacyModel = {
     focus: typeof details.focus === "string" && nodes.has(details.focus) ? details.focus : null,
     disabled: details.disabled === true,
     roots,
@@ -652,6 +1241,7 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     openDecisions: openDecisions.length,
     btw: items(details.btw, parseBtw, 64),
   };
+  Object.assign(model, legacyModel);
   if (isRecord(details.mainline)) {
     const mainlineText = text(details.mainline.text, 400);
     if (mainlineText) {
@@ -666,6 +1256,11 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     const excerpt = text(details.goal.requestExcerpt, MAX_EXCERPT_CHARS);
     if (excerpt) model.requestExcerpt = excerpt;
   }
+  // Stale scaffold root titles ("Target" / "# Target") are not a goal: fall
+  // back to the goal text so the bar/tree never show a placeholder label.
+  for (const root of model.roots) {
+    if (isSmartTodoScaffoldTitle(root.title) && model.goalText) root.title = model.goalText;
+  }
   if (typeof details.revision === "number" && Number.isFinite(details.revision)) model.revision = details.revision;
   if (isRecord(details.spend)) {
     // v1 counted `reviews`; v2 counts judge `calls`.
@@ -677,6 +1272,69 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     if (note) model.flag = { kind: details.flag.kind, note };
   }
   return model;
+}
+
+/** A scaffold/heading word left over from a template, not a real title. */
+export function isSmartTodoScaffoldTitle(title: string): boolean {
+  return /^\s*#*\s*(target|goal|context)\s*:?\s*$/i.test(title);
+}
+
+/** The last committed thread seq a client should echo as expectedThreadSeq (0 when empty). */
+export function smartTodoThreadSeq(decision: Pick<SmartTodoDecision, "thread">): number {
+  let max = 0;
+  for (const message of decision.thread) if (message.seq > max) max = message.seq;
+  return max;
+}
+
+/** Owner-language detection for the panel chrome: CJK text is zh-CN, else en. */
+export function detectSmartTodoLanguage(text: string | undefined): "zh-CN" | "en" {
+  return text && /[\u4e00-\u9fff]/.test(text) ? "zh-CN" : "en";
+}
+
+export interface SmartTodoVerdictStats {
+  total: number;
+  checked: number;
+  satisfied: number;
+  notSatisfied: number;
+  cannotTell: number;
+  owner: number;
+  notInScope: number;
+  failed: number;
+  timeout: number;
+  pending: number;
+  auditTotal: number;
+  auditGaps: number;
+  coverageReason?: SmartTodoVerdict["coverageReason"];
+}
+
+/** Structured counts for a verdict's requirement checks and method audits (design §11). */
+export function smartTodoVerdictStats(verdict: SmartTodoVerdict): SmartTodoVerdictStats {
+  const stats: SmartTodoVerdictStats = {
+    total: verdict.findings.length, checked: 0, satisfied: 0, notSatisfied: 0, cannotTell: 0,
+    owner: 0, notInScope: 0, failed: 0, timeout: 0, pending: 0, auditTotal: 0, auditGaps: 0,
+    ...(verdict.coverageReason ? { coverageReason: verdict.coverageReason } : {}),
+  };
+  for (const finding of verdict.findings) {
+    const section = smartTodoFindingSection(finding);
+    const value = (finding.status ?? finding.finding ?? "").toLowerCase().replace(/-/g, "_");
+    if (value === "failed") stats.failed += 1;
+    if (value === "timeout") stats.timeout += 1;
+    if (value === "pending") stats.pending += 1;
+    if (section === "audit") {
+      stats.auditTotal += 1;
+      const auditStatus = smartTodoAuditStatus(finding);
+      if (auditStatus === "gap" || auditStatus === "failed") stats.auditGaps += 1;
+    }
+    if (section === "requirement") {
+      stats.checked += 1;
+      if (value === "satisfied") stats.satisfied += 1;
+      else if (value === "not_satisfied") stats.notSatisfied += 1;
+      else if (value === "cannot_tell") stats.cannotTell += 1;
+      else if (value === "owner") stats.owner += 1;
+      else if (value === "not_in_scope") stats.notInScope += 1;
+    }
+  }
+  return stats;
 }
 
 /** Ancestors of a node, root first (the node itself excluded). */

@@ -297,7 +297,7 @@ test("review#3: judge failed + the final message asks the owner => settle and fi
   assert.deepEqual(outs, Array(8).fill(undefined));
   const decisions = f.state().decisions;
   assert.equal(decisions.length, 1);
-  assert.equal(decisions[0].status, "open");
+  assert.equal(decisions[0].status, "waiting_owner");
   assert.match(decisions[0].question, /Which one do you want\? Please confirm before I proceed\.$/);
   assert.match(decisions[0].why, /the judge could not review it/);
   const card = f.sent.find(s => s.payload.customType === "smart-todo:owner");
@@ -564,33 +564,39 @@ test("review#9: a `steps` spawn (task.steps schema) is bound like a `task` spawn
 // review#10 — an errored ask
 // ---------------------------------------------------------------------------
 
-test("review#10: an ask that failed, was cancelled or timed out does not leave its decision open forever", async () => {
+test("review#10: a failed, cancelled or timed-out ask writes no placeholder answer; the decision stays waiting_owner", async () => {
   const html = (q) => `<form><p>${q}</p><input name="a"></form>`;
   const cases = [
-    ["Ship on the Jetson only?", { isError: true, content: [{ type: "text", text: "Ask tool was cancelled by the user" }] }, /the ask failed or was cancelled/],
-    ["Keep the x86 build?", { isError: false, details: { answers: [], timedOut: true }, content: [{ type: "text", text: "(timed out)" }] }, /the ask timed out/],
-    ["Which camera?", { isError: false, details: {}, content: [] }, /the ask returned nothing/],
+    ["Ship on the Jetson only?", { isError: true, content: [{ type: "text", text: "Ask tool was cancelled by the user" }] }],
+    ["Keep the x86 build?", { isError: false, details: { answers: [], timedOut: true }, content: [{ type: "text", text: "(timed out)" }] }],
+    ["Which camera?", { isError: false, details: {}, content: [] }],
   ];
   const f = await started({ settings: { judgeTokenBudget: 0 } }, GOAL, []);
   let n = 0;
-  for (const [question, result, why] of cases) {
+  for (const [question, result] of cases) {
     const id = `a${++n}`;
     await f.emit("tool_call", { toolName: "ask", toolCallId: id, input: { html: html(question) } });
     const filed = f.state().decisions.find(d => d.question === question);
-    assert.equal(filed.status, "open");
+    assert.equal(filed.status, "waiting_owner");
     assert.ok(completionBlockers(f.state()).some(line => line.includes(filed.id)));
     await f.emit("tool_result", { toolName: "ask", toolCallId: id, input: {}, ...result });
-    const closed = f.state().decisions.find(d => d.id === filed.id);
-    assert.equal(closed.status, "answered", question);
-    assert.match(closed.answer, why);
-    assert.match(closed.answer, /^\(no answer:/);
+    const still = f.state().decisions.find(d => d.id === filed.id);
+    assert.equal(still.status, "waiting_owner", question);
+    assert.equal(still.answer, undefined, `${question}: no placeholder answer`);
+    assert.equal(still.resolution, undefined, question);
+    assert.deepEqual(still.thread, [], `${question}: no fabricated owner thread message`);
+    // Still unanswered, so it still blocks completion; the owner can answer it later.
+    assert.ok(completionBlockers(f.state()).some(line => line.includes(filed.id)), question);
   }
-  assert.deepEqual(completionBlockers(f.state()), []);
+  // The owner can still answer a decision whose ask failed.
+  await f.slash(`answer d1 Ship on the Jetson only`);
+  assert.equal(f.state().decisions.find(d => d.id === "d1").status, "resolved");
+  assert.equal(f.state().decisions.find(d => d.id === "d1").answer, "Ship on the Jetson only");
   // A decision the agent filed on purpose is not closed by a failed ask that repeats it.
   await f.tool({ op: "owner", question: "Buy the Orin module?", why: "cost" });
   await f.emit("tool_call", { toolName: "ask", toolCallId: "a9", input: { html: html("Buy the Orin module?") } });
   await f.emit("tool_result", { toolName: "ask", toolCallId: "a9", input: {}, isError: true, content: [{ type: "text", text: "cancelled" }] });
-  assert.equal(f.state().decisions.find(d => d.question === "Buy the Orin module?").status, "open");
+  assert.equal(f.state().decisions.find(d => d.question === "Buy the Orin module?").status, "waiting_owner");
 });
 
 // ---------------------------------------------------------------------------

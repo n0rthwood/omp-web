@@ -352,11 +352,16 @@ test("owner answer POST: body, error and empty handling", async () => {
       calls.push({ url, init });
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     };
-    await answerSmartTodoDecision("s 1", "d1", "  Keep 30 fps  ");
+    await answerSmartTodoDecision("s 1", "d1", "  Keep 30 fps  ", { expectedThreadSeq: 3 });
     assert.equal(calls.length, 1);
     assert.match(calls[0].url, /\/api\/sessions\/s%201\/smart-todo\/answer$/);
     assert.equal(calls[0].init.method, "POST");
-    assert.deepEqual(JSON.parse(calls[0].init.body), { decisionId: "d1", answer: "Keep 30 fps" });
+    const sent = JSON.parse(calls[0].init.body);
+    assert.equal(sent.decisionId, "d1");
+    assert.equal(sent.answer, "Keep 30 fps");
+    assert.equal(sent.expectedThreadSeq, 3);
+    assert.equal(typeof sent.inputEventId, "string");
+    assert.ok(sent.inputEventId.length > 0, "a stable inputEventId is always sent");
 
     globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({ error: "boom" }) });
     await assert.rejects(() => answerSmartTodoDecision("s1", "d1", "x"), /boom/);

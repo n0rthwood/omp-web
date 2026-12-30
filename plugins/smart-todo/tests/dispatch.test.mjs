@@ -116,8 +116,10 @@ test("bound dispatch rewrites the real single-spawn input with the brief and the
   assert.match(out.input.task, /\[Smart TODO brief — node:t1\.1\]/);
   assert.match(out.input.task, /Goal: "Ship the Jetson port"/);
   assert.match(out.input.task, /t1 "Port the detector" — purpose: "Find a way to run on the Jetson"/);
-  assert.match(out.input.task, /Accepted when: "fps measured on the board"/);
-  assert.match(out.input.task, /R1 "Must run on the Jetson" — owner said: "it has to run on the Jetson"/);
+  // Phase tasks carry titles only (onboarding plan shape), so the child's
+  // old acceptance text is not on the brief; the node line itself is.
+  assert.match(out.input.task, /t1\.1 "Benchmark on the Jetson"/);
+  assert.match(out.input.task, /R2 "Must run on the Jetson" — owner said: "it has to run on the Jetson"/);
   assert.equal(input.task, "Benchmark the detector. node:t1.1", "the event input is not mutated");
   assert.equal(f.state().nodes.find(n => n.id === "t1.1").status, "in_progress", "a bound pending node is started");
   assert.equal(f.calls.filter(c => ["triage", "acceptance", "stop", "scope", "requirement", "audit", "owner_need"].includes(c.kind)).length, 0, "a tool_call handler never calls a model");
@@ -406,21 +408,24 @@ test("ask is never blocked: the question is filed, the dialog's answer closes it
   let state = f.state();
   assert.equal(state.decisions.length, 1);
   assert.equal(state.decisions[0].question, "Ship on the Jetson only, or keep x86?");
-  assert.equal(state.decisions[0].status, "open");
+  assert.equal(state.decisions[0].status, "waiting_owner");
   await f.emit("tool_result", { toolName: "ask", toolCallId: "a1", input: { html }, isError: false, details: { answers: [] },
     content: [{ type: "text", text: "choice: Jetson first, but keep x86 as a fallback" }] });
   await tick(12);
   state = f.state();
-  assert.equal(state.decisions[0].status, "answered");
+  assert.equal(state.decisions[0].status, "resolved");
   assert.equal(state.decisions[0].answer, "choice: Jetson first, but keep x86 as a fallback");
-  assert.deepEqual(state.requirements.map(r => [r.text, r.quote, r.origin]), [["Keep x86 as the fallback", "keep x86 as a fallback", "judge"]]);
+  assert.equal(state.decisions[0].resolution.by, "owner");
+  assert.equal(state.decisions[0].resolution.text, "choice: Jetson first, but keep x86 as a fallback");
+  assert.deepEqual(state.decisions[0].thread.at(-1), { seq: state.decisions[0].thread.at(-1).seq, role: "owner", text: "choice: Jetson first, but keep x86 as a fallback", messageId: `d1:${state.decisions[0].thread.at(-1).seq}`, createdAt: "" });
+  assert.deepEqual(state.requirements.map(r => [r.text, r.quote, r.origin]), [["Ship the Jetson port", "Ship the Jetson port", "owner"], ["Keep x86 as the fallback", "keep x86 as a fallback", "judge"]], "seeded plan requirement first, then the ledger judge's addition");
   const asked = f.calls.find(c => c.kind === "ledger" && c.user.includes("Owner's answer"));
   assert.match(asked.user, /Question the agent asked the owner/);
   // "Chat about this" is not an answer: the decision stays open.
   await f.emit("tool_call", { toolName: "ask", toolCallId: "a2", input: { html: "<form><p>Which camera?</p></form>" } });
   await f.emit("tool_result", { toolName: "ask", toolCallId: "a2", input: {}, isError: false, details: { chatRedirect: true }, content: [{ type: "text", text: "let us discuss" }] });
   await tick(12);
-  assert.equal(f.state().decisions.find(d => d.question === "Which camera?").status, "open");
+  assert.equal(f.state().decisions.find(d => d.question === "Which camera?").status, "waiting_owner");
 });
 
 test("the brief is rendered from state only and stays bounded", async () => {

@@ -24,7 +24,7 @@ mock.module("@/hooks/useAgentSession", () => ({
       modelThinkingLevels: {}, modelThinkingLevelMaps: {}, modelRoles: [], toolPreset: null, thinkingLevel: null,
       retryInfo: null, contextUsage: null, tokensPerSecond: null, forkingEntryId: null,
       isCompacting: false, compactError: null, compactResult: null, displayModel: null, modelSwitching: false, sessionStats: null,
-      slashCommands: [], slashCommandsLoading: false, queuedMessages: null, subagents: [], planMode: null,
+      slashCommands: [], slashCommandsLoading: false, queuedMessages: null, activeWaits: [], subagents: [], planMode: null,
       notices: [], recapNotices: [], extensionDialog: null, extensionCustomUi: null, extensionStatuses: [], extensionWidgets: [],
       respondToExtensionUi: () => {}, sendExtensionCustomInput: () => {},
       isAutoModelSelection: false, agentPhase: null, isNew: false,

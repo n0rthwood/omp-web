@@ -37,7 +37,7 @@ const snapshot = (state) => JSON.stringify(state);
 const agent = (state, params, limits = LIMITS) => mutate(state, params, limits, "agent");
 const user = (state, params, limits = LIMITS) => mutate(state, params, limits, "user");
 const verdict = (state, kind, output, meta = {}, limits = LIMITS) => applyVerdict(state, kind, output, meta, limits);
-/** Every returned state must be a valid, input-preserving v2 snapshot. */
+/** Every returned state must be a valid, input-preserving v3 snapshot. */
 function checked(state) {
 	assert.equal(isState(state), true, "state must satisfy isState");
 	return state;
@@ -81,7 +81,7 @@ function withCandidate() {
 
 test("syncGoal seeds a native root and no requirements", () => {
 	const state = checked(nativeSeed());
-	assert.equal(state.version, 2);
+	assert.equal(state.version, 3);
 	assert.equal(state.goal.source, "native");
 	assert.deepEqual(state.requirements, []);
 	assert.deepEqual(state.verdicts, []);
@@ -238,16 +238,18 @@ test("owner files a decision and only the user can answer it", () => {
 	let state = tree();
 	state = checked(agent(state, { op: "owner", question: "Accept 2x slower for half the cost?", why: "A cost trade-off", options: ["yes", "no"], recommendation: "yes", nodeId: "t1" }));
 	assert.deepEqual(decision(state, "d1"), {
-		id: "d1", question: "Accept 2x slower for half the cost?", why: "A cost trade-off", options: ["yes", "no"],
-		recommendation: "yes", nodeId: "t1", status: "open", seq: state.seq,
+		id: "d1", intentKey: "decision::t1:", question: "Accept 2x slower for half the cost?", why: "A cost trade-off", options: ["yes", "no"],
+		recommendation: "yes", nodeId: "t1", whoMustAct: "owner", resolutionType: "explicit_authorization", status: "waiting_owner", thread: [], seq: state.seq,
 	});
 	assert.equal(agent(state, { op: "owner", question: "accept 2X slower  for half the cost?", why: "again" }), state, "an open duplicate is a no-op");
 	assert.throws(() => agent(state, { op: "owner", question: "q" }), /why is required/);
 	assert.throws(() => agent(state, { op: "owner", question: "q", why: "w", nodeId: "t9" }), /unknown node id/);
 	assert.throws(() => agent(state, { op: "answer", id: "d1", answer: "yes" }), /owner's call/);
 	const answered = checked(user(state, { op: "answer", id: "d1", answer: "yes, go" }));
-	assert.equal(decision(answered, "d1").status, "answered");
+	assert.equal(decision(answered, "d1").status, "resolved");
 	assert.equal(decision(answered, "d1").answer, "yes, go");
+	assert.equal(decision(answered, "d1").resolution.by, "owner");
+	assert.equal(decision(answered, "d1").thread.at(-1).role, "owner");
 	assert.throws(() => user(answered, { op: "answer", id: "d1", answer: "again" }), /already answered/);
 	assert.throws(() => user(state, { op: "answer", id: "d7", answer: "x" }), /unknown owner decision/);
 });
@@ -262,7 +264,7 @@ test("answering an owner decision unblocks the node waiting on it", () => {
 	const answered = checked(user(blocked, { op: "answer", id: "d1", answer: "buy" }));
 	assert.equal(node(answered, "t1.1.1").status, "pending");
 	assert.equal(node(answered, "t1.1.1").rationale, undefined);
-	assert.equal(decision(answered, "d1").status, "answered");
+	assert.equal(decision(answered, "d1").status, "resolved");
 });
 
 // ---------------------------------------------------------------------------
@@ -379,6 +381,7 @@ test("invariant: a plugin root completes only when nothing blocks completion", (
 	state = agent(state, { op: "done", id: "t1", evidence: "e" });
 	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "e" }), /cannot complete the goal: requirement R1 is not met/);
 	state = agent(state, { op: "req_met", id: "R1", evidence: "p95 12 ms", nodes: ["t1"] });
+	state = agent(state, { op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: state.versions.goalVersion, validForEvidenceVersion: state.versions.evidenceVersion, requirementVersion: state.versions.requirementVersion, evidenceRefs: [{ id: "bench", kind: "artifact", locator: "p95 12 ms" }] });
 	const closed = checked(agent(state, { op: "done", id: "t0", evidence: "everything delivered" }));
 	assert.equal(node(closed, "t0").status, "completed");
 });
@@ -634,7 +637,7 @@ test("triage verdict: required becomes proposed, not_required is dropped with th
 	assert.equal(node(state, "t1.1.3").status, "blocked");
 	assert.deepEqual(
 		(({ question, why, options, nodeId, status }) => ({ question, why, options, nodeId, status }))(decision(state, "d1")),
-		{ question: "Buy an Orin NX?", why: "Costs a new board", options: ["buy", "skip"], nodeId: "t1.1.3", status: "open" },
+		{ question: "Buy an Orin NX?", why: "Costs a new board", options: ["buy", "skip"], nodeId: "t1.1.3", status: "waiting_owner" },
 	);
 	assert.deepEqual(result.applied, [
 		"triage t1.1.1: required → proposed",
@@ -882,6 +885,7 @@ test("openWork and completionBlockers name everything that is still open, by id"
 		'node t1.1 is in_progress: "Run Jetson benchmark"',
 		'node t1.2 is blocked: "Run 5060 benchmark"',
 		'owner decision d1 is unanswered: "Buy a board?"',
+		'unhandled report for node t1.1: "unhandled report for node t1.1: node is in_progress and the report has not been reflected in its status/evidence"',
 	]);
 	const clean = agent(undefined, { op: "init", goal: "Nothing to track" });
 	assert.deepEqual(completionBlockers(clean), []);
@@ -947,7 +951,7 @@ test("a report near the byte cap sheds candidates but is never lost", () => {
 	assert.equal(node(reported.state, "t2").report.caveats.length, 8);
 });
 
-test("isState accepts only well-formed version 2 snapshots", () => {
+test("isState accepts only well-formed version 3 snapshots (v2 snapshots validate for migration)", () => {
 	let state = withCandidate().state;
 	state = agent(state, { op: "owner", question: "q?", why: "w", nodeId: "t1" });
 	state = agent(state, { op: "done", id: "t2", evidence: "e" });
@@ -1001,8 +1005,8 @@ test("isState accepts only well-formed version 2 snapshots", () => {
 		"too many verdicts": (s) => { s.verdicts = Array.from({ length: 13 }, (_, i) => ({ ...s.verdicts[0], id: `v${i + 1}` })); },
 		"verdict bad kind": (s) => { s.verdicts[0].kind = "review"; },
 		"verdict reasoning too long": (s) => { s.verdicts[0].reasoning = "r".repeat(1501); },
-		"decision answered without answer": (s) => { s.decisions[0].status = "answered"; },
-		"decision open with answer": (s) => { s.decisions[0].answer = "x"; },
+		"decision resolved without resolution": (s) => { s.decisions[0].status = "resolved"; },
+		"decision waiting_owner with resolution": (s) => { s.decisions[0].status = "waiting_owner"; s.decisions[0].resolution = { by: "owner", text: "x", reasoning: "x", seq: 1 }; },
 		"decision on a missing node": (s) => { s.decisions[0].nodeId = "t9"; },
 		"negative seq": (s) => { s.seq = -1; },
 		"pendingContext not boolean": (s) => { s.pendingContext = "yes"; },
@@ -1123,24 +1127,24 @@ test("renderFull is the uncapped tree and ledger for judge materials", () => {
 		'? t1.1.1 [task, candidate, by report, from t1.1] "5060 side not broken down"',
 		'✗ t2 [task, dropped, by agent] "Check result parity"',
 		'rationale: "merged into t1"',
-		'd1 [answered] "Buy a board?"',
+		'd1 [resolved] "Buy a board?"',
 		'options: "yes" | "no"',
-		'answer: "yes"',
+		'resolution: "yes"',
 		'v1 ledger: "2 added, 0 modified, 0 waived, 0 answered"',
 		'reasoning: "Both are stated by the owner."',
 	]) assert.ok(text.includes(expected), expected);
 });
 
-test("parameters is the v2 tool schema with only op required", () => {
+test("parameters is the v3 tool schema with only op required", () => {
 	assert.deepEqual(parameters.required, ["op"]);
 	assert.equal(parameters.additionalProperties, false);
 	assert.deepEqual([...parameters.properties.op.enum].sort(), [
-		"add", "answer", "block", "btw_add", "btw_answer", "btw_promote", "decide", "done", "drop", "focus", "init", "note", "owner", "reopen", "report", "req_add", "req_met", "start", "view",
+		"add", "answer", "authorization", "block", "btw_add", "btw_answer", "btw_promote", "completion", "control", "cycle", "decide", "done", "drop", "focus", "init", "input", "note", "obligation", "onboarding", "owner", "reopen", "report", "req_add", "req_met", "resolve", "start", "verification", "view",
 	]);
-	for (const key of ["items", "decisions", "serves", "purpose", "acceptance", "ownerCheck", "caveats", "discoveries", "quote", "source", "nodes", "options", "answer", "question", "model"]) {
+	for (const key of ["items", "decisions", "serves", "purpose", "acceptance", "ownerCheck", "caveats", "discoveries", "quote", "source", "nodes", "options", "answer", "question", "model", "action", "mode", "eventId", "verifiedBy", "evidenceRefs"]) {
 		assert.ok(key in parameters.properties, key);
 	}
-	assert.equal(JSON.stringify(parameters).includes("confirm"), false);
+	assert.equal(parameters.properties.op.enum.includes("goal_confirm"), false, "confirmation only arrives through the onboarding op");
 });
 
 // ---------------------------------------------------------------------------
@@ -1209,6 +1213,7 @@ test("scenario: 'Jetson is 4.7x slower' cannot end the goal while the owner's pu
 		'node t1 is in_progress: "Benchmark the pipeline on Jetson"',
 		'node t1.1 is pending: "Per-stage breakdown on both platforms"',
 		'node t2 is pending: "Optimization study"',
+		'unhandled report for node t1: "unhandled report for node t1: node is in_progress and the report has not been reflected in its status/evidence"',
 	]);
 
 	// Work happens; requirements cannot be claimed ahead of their nodes.

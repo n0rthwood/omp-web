@@ -150,6 +150,25 @@ export interface HostWaitTimingFrame {
 	waitStartedAt: number | null;
 }
 
+/**
+ * Long `wait` tool visibility (§10): pushed when a `wait` tool starts and
+ * when its tool_execution_end lands. `runId` is the host's run generation
+ * (incremented per agent_start) owning the call, so a late `ended` frame
+ * from an old run cannot clear a new run's wait. `get_state` carries the
+ * same set as `activeWaits` for reload/re-attach recovery.
+ */
+export interface HostWaitToolFrame {
+	type: "host_wait_tool";
+	status: "waiting" | "ended";
+	toolCallId: string;
+	/** Host-stamped start (Unix ms) for `waiting`; echoed on `ended` when known. */
+	startedAt?: number;
+	/** Elapsed ms at `ended`, when the start was seen. */
+	elapsedMs?: number;
+	/** Run generation owning the call; absent on hosts predating §10. */
+	runId?: number;
+}
+
 export function isHostJournalAnchor(value: unknown): value is HostJournalAnchor {
 	if (typeof value !== "object" || value === null) return false;
 	const anchor = value as Record<string, unknown>;

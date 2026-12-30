@@ -261,7 +261,7 @@ test("live#1 a failed child and a cancelled child are recorded as failed reports
   await tick(20);
   assert.equal(judged("triage").length + judged("acceptance").length, 0);
   assert.match(status(f), /reports 0\/2 \(2 failed\)/);
-  assert.match((await f.tool({ op: "view" })).content[0].text, /t1 "Audit the data"  \[report FAILED: not a result\]/);
+  assert.match((await f.tool({ op: "view" })).content[0].text, /t1 "Audit the data".*\[report FAILED: not a result\]/);
   // The same failure reported again is not a second record.
   const revision = f.state().revision;
   assert.equal(await wait([job("BenchB", "cancelled")]), undefined);
@@ -464,7 +464,7 @@ test("live#3 the ledger prompt shows the existing requirements and forbids resta
   assert.match(call.system, /Do not add a requirement that restates an existing one/);
   assert.match(call.system, /Use "modify" only for an owner change/);
   assert.match(call.system, /add only the new, independently checkable part/);
-  assert.match(call.user, /Current requirements =====\nR1 \[open\] Must run on the Jetson — quote: "run on the Jetson"/);
+  assert.match(call.user, /Current requirements =====\nR1 \[open\] Ship the Jetson port — quote: "Ship the Jetson port"\nR2 \[open\] Must run on the Jetson — quote: "run on the Jetson"/);
   const state = mutate(undefined, { op: "init", goal: "g" }, DEFAULT_LIMITS, "user");
   assert.equal(ledgerMaterials(state, { goal: true, messages: ["m"] }).docs[0].label, "Current requirements");
 });

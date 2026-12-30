@@ -16,7 +16,7 @@ import { SmartTodoCaret } from "./SmartTodoTree";
 // plugin-rendered from untrusted node data: text nodes only, never markdown.
 
 const NOTE_KINDS: readonly string[] = ["context", "reminder", "resume", "owner", "second-opinion"];
-const OPS: readonly string[] = ["view", "init", "add", "start", "reopen", "focus", "done", "block", "drop", "note", "report", "decide", "req_add", "req_met", "owner", "answer"];
+const OPS: readonly string[] = ["view", "init", "add", "start", "reopen", "focus", "done", "block", "drop", "note", "report", "decide", "req_add", "req_met", "owner", "answer", "goal_start", "goal_ground", "goal_ask_owner", "goal_answer", "goal_plan", "goal_revise", "goal_propose", "goal_status", "goal_cancel", "goal_confirm", "pause", "resume", "disable", "btw", "btw_add", "btw_promote"];
 
 function Mark() {
   return (
@@ -46,7 +46,7 @@ function Blocks({ blocks }: { blocks: SmartTodoTextBlock[] }) {
   );
 }
 
-function Note({ kind, summary, revision, more, time, tone, hidden, blocks, fallbackText, dataAttrs }: {
+function Note({ kind, summary, revision, more, time, tone, hidden, blocks, fallbackText, dataAttrs, controlMode, pendingOwnerDecisions }: {
   kind: string;
   summary: string;
   revision?: number;
@@ -57,6 +57,8 @@ function Note({ kind, summary, revision, more, time, tone, hidden, blocks, fallb
   blocks: SmartTodoTextBlock[];
   fallbackText?: string;
   dataAttrs: Record<string, string | undefined>;
+  controlMode?: "active" | "paused_by_owner" | "scope_uncertain" | "completed";
+  pendingOwnerDecisions?: number;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -67,6 +69,12 @@ function Note({ kind, summary, revision, more, time, tone, hidden, blocks, fallb
         <Mark />
         <span className="stodo-note-name">{t("smartTodo.title")}</span>
         <span className="stodo-note-kind">{kind}</span>
+        {controlMode && controlMode !== "active" && (
+          <span className="stodo-badge" data-tone={controlMode === "completed" ? "ok" : "warn"} data-smart-todo-inline-control={controlMode}>{t(`smartTodo.control.${controlMode}`)}</span>
+        )}
+        {!!pendingOwnerDecisions && (
+          <span className="stodo-badge" data-tone="warn" data-smart-todo-inline-pending-owner={pendingOwnerDecisions}>{t("smartTodo.panel.needsYou", { count: pendingOwnerDecisions })}</span>
+        )}
         {revision !== undefined && <span className="stodo-mono stodo-dim" style={{ flex: "none" }}>{t("smartTodo.revision", { revision })}</span>}
         <span className="stodo-note-summary">{summary}</span>
         {more > 0 && <span className="stodo-note-kind">{t("smartTodo.note.more", { count: more })}</span>}
@@ -86,7 +94,7 @@ function Note({ kind, summary, revision, more, time, tone, hidden, blocks, fallb
 }
 
 /** A `smart-todo:*` custom message: reminder / owner card, or the hidden context sent to the model. */
-export function SmartTodoNote({ customType, body, hidden, time }: { customType: string; body: string; hidden?: boolean; time?: string | null }) {
+export function SmartTodoNote({ customType, body, hidden, time, controlMode, pendingOwnerDecisions }: { customType: string; body: string; hidden?: boolean; time?: string | null; controlMode?: "active" | "paused_by_owner" | "scope_uncertain" | "completed"; pendingOwnerDecisions?: number }) {
   const { t } = useI18n();
   const blocks = useMemo(() => parseSmartTodoText(body), [body]);
   const { summary, revision, more } = useMemo(() => summarizeSmartTodoText(blocks), [blocks]);
@@ -104,12 +112,14 @@ export function SmartTodoNote({ customType, body, hidden, time }: { customType: 
       blocks={blocks}
       fallbackText={body.trim() ? body.slice(0, 8000) : undefined}
       dataAttrs={{ "data-smart-todo-note": kind }}
+      controlMode={controlMode}
+      pendingOwnerDecisions={pendingOwnerDecisions}
     />
   );
 }
 
 /** A `smart_todo` tool call with its result: the operation and what it changed. */
-export function SmartTodoToolNote({ input, resultText, isError, pending }: { input: unknown; resultText?: string; isError?: boolean; pending?: boolean }) {
+export function SmartTodoToolNote({ input, resultText, isError, pending, controlMode, pendingOwnerDecisions }: { input: unknown; resultText?: string; isError?: boolean; pending?: boolean; controlMode?: "active" | "paused_by_owner" | "scope_uncertain" | "completed"; pendingOwnerDecisions?: number }) {
   const { t } = useI18n();
   const call = useMemo(() => describeSmartTodoCall(input), [input]);
   const blocks = useMemo(() => (resultText && !isError ? parseSmartTodoText(resultText) : []), [resultText, isError]);
@@ -128,6 +138,8 @@ export function SmartTodoToolNote({ input, resultText, isError, pending }: { inp
       blocks={blocks}
       fallbackText={isError ? error : resultText?.slice(0, 8000)}
       dataAttrs={{ "data-smart-todo-tool": call.op ?? "unknown", "data-smart-todo-tool-error": isError ? "true" : undefined }}
+      controlMode={controlMode}
+      pendingOwnerDecisions={pendingOwnerDecisions}
     />
   );
 }

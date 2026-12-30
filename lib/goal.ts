@@ -44,7 +44,43 @@ export type GoalAction =
   | { op: "pause" }
   | { op: "resume" }
   | { op: "drop" }
-  | { op: "get" };
+  | { op: "get" }
+  /**
+   * Smart TODO completion-acked close. Deliberately NOT a `goal` wire op:
+   * the SDK goal controller has no `complete` op; the host calls
+   * `session.goalRuntime.completeGoalFromTool()` directly (see
+   * ops/session-host/web-compat.ts `smart_todo_complete_goal`), guarded by
+   * the acked payload below and idempotent by completionId.
+   */
+  | { op: "complete"; goalId: string; completionId: string; idempotencyKey?: string };
+
+/** Acked completion payload recorded by the Smart TODO plugin
+ *  (`buildNativeGoalCompletion`, journal entry `smart-todo-completion`). */
+export interface NativeGoalCompletionPayload {
+  goalId: string;
+  completionId: string;
+  completionVersion: number;
+  attemptId?: string;
+  summaryMessageId?: string;
+  acknowledged: true;
+  source: "smart-todo:completion-acked";
+  idempotencyKey: string;
+}
+
+/** Validate an untrusted recorded completion payload. Pre-ack payloads
+ *  (acknowledged !== true) and foreign sources are rejected, so a host can
+ *  only close a native goal on a real plugin ack. */
+export function isNativeGoalCompletionPayload(value: unknown): value is NativeGoalCompletionPayload {
+  if (!isRecord(value)) return false;
+  if (value.acknowledged !== true || value.source !== "smart-todo:completion-acked") return false;
+  if (typeof value.goalId !== "string" || !value.goalId) return false;
+  if (typeof value.completionId !== "string" || !value.completionId) return false;
+  if (!Number.isInteger(value.completionVersion) || (value.completionVersion as number) < 0) return false;
+  if (value.attemptId !== undefined && typeof value.attemptId !== "string") return false;
+  if (value.summaryMessageId !== undefined && typeof value.summaryMessageId !== "string") return false;
+  if (typeof value.idempotencyKey !== "string" || !value.idempotencyKey.startsWith(`completeGoal:${value.completionId}:`)) return false;
+  return true;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

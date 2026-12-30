@@ -20,7 +20,7 @@ import { completeSimple, type AssistantMessage, type Context, type SimpleStreamO
 //   never provider or auth text.
 
 export type FocusedKind = "scope" | "requirement" | "audit" | "owner_need";
-export type JudgeKind = "ledger" | "triage" | "acceptance" | "stop" | "plan" | "btw" | FocusedKind;
+export type JudgeKind = "ledger" | "triage" | "acceptance" | "stop" | "plan" | "btw" | "thread" | FocusedKind;
 
 /**
  * The focused kinds (#209 run 3): one narrow question per call. Their system
@@ -267,7 +267,7 @@ Judgement rules:
 - When an owner statement adds detail to an existing requirement, add only the new, independently checkable part as its own requirement; leave the existing one as it is.
 - Use "modify" only for an owner change: the owner now wants something different from what the requirement says. "waive" one only when the owner explicitly withdraws or relaxes it.
 - Several sources given together (the goal objective and an owner message) are read as one statement: each demand becomes one requirement, quoted from wherever it is said best.
-- "answers": when the message answers an open owner decision, record the answer under that decision's id.
+- "answers": when the message answers a waiting_owner owner decision, record the answer under that decision's id.
 - Every "quote" must be copied VERBATIM from the owner's message or document: the exact words that carry the demand, short but sufficient. An entry whose quote is not found there is discarded.
 - "text" is your normalized one-sentence statement of the requirement. Set "ownerCheck": true when only a human can judge that it is met (look and feel, sign-off, a business decision).
 
@@ -382,6 +382,28 @@ JSON schema:
   "reasoning": "briefly, what the materials support (at most 600 characters)",
   "answer": "the side-track answer (at most 1000 characters)"
 }`,
+
+	thread: `Question: classify the owner's latest reply on ONE owner thread. The judge never answers for the owner and never grants authorization: it only classifies what the thread now needs, with the backing the decision's resolutionType demands.
+
+Rules:
+- Read the original question, the latest owner reply, the recent thread, the current state and the authorization records. Decide from those documents only.
+- "resolved" / "satisfied": only when the backing the resolutionType demands is present in the materials — objective_evidence needs verbatim evidence; explicit_authorization needs an authorization record bound to an owner message in the thread; owner_action / subjective_judgement need an owner message in the thread that actually does the act or states the judgement. Copy "evidence" verbatim from the materials and set "sourceOwnerMessageId" to the thread owner message it comes from when one exists.
+- "needs_agent": the reply asks for work, an explanation or verification the agent can do itself. Put the concrete work or explanation in "text".
+- "needs_owner": the reply is not enough and only the owner can supply what is missing (a decision, information, an act). Put the follow-up question in "text"; it goes on the same thread, never a new decision.
+- "authorization": the reply appears to authorize an action but no authorization record exists yet. Detection only: name the action in "text" and set "authorizationId" only when a matching record is already in the materials. Never present detection as a grant.
+- When backing for a resolution is missing, do NOT resolve: choose needs_agent or needs_owner instead.
+
+JSON schema:
+{
+  "reasoning": "what the latest owner reply actually says, and which backing is present or missing (at most 1000 characters)",
+  "verdict": "satisfied" | "resolved" | "needs_agent" | "needs_owner" | "authorization",
+  "text": "resolution text, agent work or follow-up question (at most 1000 characters)",
+  "evidence": "verbatim excerpt from the materials, at most 1000 characters",
+  "sourceOwnerMessageId": "<thread owner message id>",
+  "authorizationId": "<authorization record id>",
+  "action": "authorized action, when the verdict is authorization"
+}
+"evidence", "sourceOwnerMessageId", "authorizationId" and "action" are optional except where the verdict rules above require them.`,
 
 	plan: `Question: review the initial plan (the task map in the materials) before execution starts. Is the structure sound enough to execute?
 
@@ -604,6 +626,7 @@ function normalizeSpace(text: string): string {
 
 const MANDATORY_KEYS: Record<JudgeKind, readonly string[]> = {
 	btw: ["reasoning", "answer"],
+	thread: ["reasoning", "verdict", "text"],
 	ledger: ["reasoning"],
 	triage: ["reasoning", "candidates"],
 	acceptance: ["reasoning", "achieved", "method_ok"],
@@ -790,6 +813,7 @@ const QUOTE: Field = { type: "string", max: 400, required: true, verbatim: true 
 /** `optional`: the key is left out of the output when the model did not send it. */
 const LISTS: Record<Exclude<JudgeKind, FocusedKind>, Record<string, { shape: Shape; maxItems: number; optional?: boolean }>> = {
 	btw: {},
+	thread: {},
 	ledger: {
 		add: { shape: { text: { type: "string", max: 300, required: true }, quote: QUOTE, ownerCheck: { type: "boolean" } }, maxItems: 12 },
 		modify: {
@@ -1262,6 +1286,20 @@ export function parseJudgeOutput(kind: JudgeKind, text: string, materials: Judge
 	if (kind === "plan") {
 		if (parsed.verdict !== "accept" && parsed.verdict !== "revise") return { ok: false, error: "invalid output" };
 		output.verdict = parsed.verdict;
+	}
+	if (kind === "thread") {
+		if (!["satisfied", "resolved", "needs_agent", "needs_owner", "authorization"].includes(parsed.verdict as string)) return { ok: false, error: "invalid output" };
+		if (typeof parsed.text !== "string" || !parsed.text.trim()) return { ok: false, error: "invalid output" };
+		output.verdict = parsed.verdict;
+		output.text = stripUnsupported(clip(parsed.text.trim(), 1000), known, "text", dropped);
+		if (parsed.verdict === "authorization" && (typeof parsed.authorizationId !== "string" || !parsed.authorizationId.trim())) {
+			// Detection without a record id cannot be bound to a thread message.
+			return { ok: false, error: "invalid output" };
+		}
+		if (typeof parsed.evidence === "string" && parsed.evidence.trim()) output.evidence = stripUnsupported(clip(parsed.evidence.trim(), 1000), known, "evidence", dropped);
+		if (typeof parsed.sourceOwnerMessageId === "string" && parsed.sourceOwnerMessageId.trim()) output.sourceOwnerMessageId = parsed.sourceOwnerMessageId.trim().slice(0, 200);
+		if (typeof parsed.authorizationId === "string" && parsed.authorizationId.trim()) output.authorizationId = parsed.authorizationId.trim().slice(0, 200);
+		if (typeof parsed.action === "string" && parsed.action.trim()) output.action = parsed.action.trim().slice(0, 300);
 	}
 	return { ok: true, output, dropped };
 	} catch {

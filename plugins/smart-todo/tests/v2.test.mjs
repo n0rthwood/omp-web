@@ -12,7 +12,7 @@ import * as Q from "../src/questions.ts";
 import { acceptanceDelivery, buildProjection } from "../src/render.ts";
 import { appendStoreEvent, collectHistory, migrateJournalSnapshots, readStore } from "../src/store.ts";
 import { readNewestSmartTodo } from "../../../lib/smart-todo-journal.ts";
-import { started, tick } from "./fixture.mjs";
+import { fixture, started, tick } from "./fixture.mjs";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
 const agent = (state, params, limits = LIMITS) => mutate(state, params, limits, "agent");
@@ -141,13 +141,24 @@ test("plan review: parse + apply record accept and revise verdicts", () => {
 	assert.match(bad.state.verdicts.at(-1).conclusion, /not applied/);
 });
 
-test("plan review runs when a plan is created with items", async () => {
-	const f = await started({ judge: (kind) => (kind === "plan" ? { reasoning: "sound", verdict: "accept" } : undefined) }, "Ship the Jetson port", [
+test("draft review gates the plan before confirm creates the tree (no post-init plan review)", async () => {
+	const f = await started({}, "Ship the Jetson port", [
 		{ ref: "port", title: "Port the detector", kind: "subgoal", purpose: "Run on Jetson" },
 		{ title: "Benchmark", parentId: "port" },
 	]);
 	await tick(20);
-	assert.ok(f.state().verdicts.some((v) => v.kind === "plan"), "a plan verdict was recorded");
+	// §2A.5: plan review now happens on the draft (goal_review) before
+	// confirm, not as a post-init verdict over a task tree that does not
+	// exist yet. The committed draft carries the passed review and the
+	// phase tree it produced.
+	assert.equal(f.state().onboarding.review.status, "passed");
+	assert.equal(f.state().onboarding.review.draftVersion, f.state().onboarding.draftVersion);
+	assert.equal(f.state().verdicts.some((v) => v.kind === "plan"), false, "no post-init plan verdict");
+	assert.deepEqual(f.state().nodes.map((n) => [n.id, n.title, n.parentId]), [
+		["t0", "Ship the Jetson port", null],
+		["t1", "Port the detector", "t0"],
+		["t1.1", "Benchmark", "t1"],
+	]);
 });
 
 // ---------------------------------------------------------------------------
@@ -268,7 +279,11 @@ test("owner answer via /smart-todo answer resumes the mainline", async () => {
 	const resume = f.sent.slice(before).find((s) => s.options?.triggerTurn && s.payload.customType === "smart-todo:answer");
 	assert.ok(resume, "a triggerTurn resume was sent");
 	assert.match(resume.payload.content, /Ship without it/);
-	assert.equal(f.state().decisions[0].status, "answered");
+	assert.equal(f.state().decisions[0].status, "resolved");
+	assert.equal(f.state().decisions[0].answer, "Ship without it");
+	assert.equal(f.state().decisions[0].resolution.by, "owner");
+	assert.equal(f.state().decisions[0].thread.at(-1).role, "owner");
+	assert.equal(f.state().decisions[0].thread.at(-1).text, "Ship without it");
 });
 
 test("agent_end emits a deterministic progress event", async () => {
@@ -277,14 +292,22 @@ test("agent_end emits a deterministic progress event", async () => {
 	assert.ok(f.sent.some((s) => s.payload.customType === "smart-todo:progress"), "progress event present");
 });
 
-test("/smart-todo start triggers a turn; goal --no-start does not", async () => {
+test("/smart-todo start triggers a turn; plain goal (even --no-start) sends none", async () => {
 	const f = await started({ settings: { judgeTokenBudget: 0 } }, "Ship the Jetson port", [
 		{ ref: "port", title: "Port the detector", kind: "subgoal", purpose: "Run on Jetson" },
 	]);
+	// The onboarding flow itself never starts a mainline turn: only the
+	// proposal delivery (triggerTurn) is sent, never a smart-todo:start.
+	assert.equal(f.sent.some((s) => s.payload.customType === "smart-todo:start"), false, "confirm does not start a turn");
 	const before = f.sent.length;
-	await f.slash("goal Ship the Jetson port --no-start");
-	assert.equal(f.sent.slice(before).some((s) => s.options?.triggerTurn), false, "--no-start sends no turn");
 	await f.slash("start");
 	const start = f.sent.slice(before).find((s) => s.options?.triggerTurn && s.payload.customType === "smart-todo:start");
 	assert.ok(start, "start triggered a turn");
+	// A fresh plain goal is draft-only: no turn, no state.
+	const g = fixture({ settings: { judgeTokenBudget: 0 } });
+	await g.emit("session_start");
+	const gBefore = g.sent.length;
+	await g.slash("goal Ship the Jetson port --no-start");
+	assert.equal(g.state(), undefined);
+	assert.equal(g.sent.slice(gBefore).some((s) => s.options?.triggerTurn), false, "--no-start sends no turn");
 });

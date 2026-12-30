@@ -34,6 +34,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { getOmpSetting } from "../../lib/omp-setting-access";
+import { isNativeGoalCompletionPayload, type NativeGoalCompletionPayload } from "../../lib/goal";
 import type { Locale } from "../../lib/i18n/types";
 import {
   applyWebPlanModeTransition,
@@ -64,7 +65,7 @@ import type {
   SessionStatus,
   SubagentSnapshot,
 } from "../../lib/types";
-import { boundActivePartial, type HostHistoryBoundary, type HostJournalAnchor, type HostRecapFrame, type HostSessionInfoFrame, type HostWaitTimingFrame } from "../../lib/session-host-protocol";
+import { boundActivePartial, type HostHistoryBoundary, type HostJournalAnchor, type HostRecapFrame, type HostSessionInfoFrame, type HostWaitTimingFrame, type HostWaitToolFrame } from "../../lib/session-host-protocol";
 import {
   INITIAL_WAIT_TIMING,
   nextWaitTiming,
@@ -444,12 +445,30 @@ interface QueuedAdmission {
   admittedAt: number;
 }
 
+/** Machine-readable flags the answer slash command carries so the plugin
+ *  can pass the owner-input identity / expected thread seq to the
+ *  authoritative reducer (design §6 / A.5). Appended after the answer
+ *  text; `parseSmartTodoAnswerText` strips them again. */
+const ANSWER_FLAG_RE = /--(input-event-id|expected-thread-seq|owner-message-id)=([^\s]+)/g;
+const ANSWER_FLAG_IN_TEXT_RE = /(?:^|\s)--(?:input-event-id|expected-thread-seq|owner-message-id)=[^\s]/;
+
+export interface SmartTodoAnswerMeta {
+  inputEventId?: string;
+  expectedThreadSeq?: number;
+  ownerMessageId?: string;
+}
+
 /** #212: validate + render the Smart TODO owner-answer slash command.
  *  Whitespace in the answer is collapsed to single spaces: the plugin
  *  parses `/smart-todo answer <id> <text>` by splitting on whitespace, so
  *  a newline would otherwise be indistinguishable from a space anyway and
- *  a multi-line answer must not break the one-line command. */
-export function buildSmartTodoAnswerText(decisionId: unknown, answer: unknown): string {
+ *  a multi-line answer must not break the one-line command.
+ *
+ *  v2: `meta` carries the owner-input identity (`inputEventId`, echoed
+ *  as `ownerMessageId` when the caller has no separate message id) and
+ *  the `expectedThreadSeq` the reducer compares atomically. The answer
+ *  text may not itself contain answer flags. */
+export function buildSmartTodoAnswerText(decisionId: unknown, answer: unknown, meta?: SmartTodoAnswerMeta): string {
   if (typeof decisionId !== "string" || !decisionId.trim()) {
     throw new Error("decisionId must be a non-empty string");
   }
@@ -459,7 +478,50 @@ export function buildSmartTodoAnswerText(decisionId: unknown, answer: unknown): 
   const id = decisionId.trim();
   if (/\s/.test(id)) throw new Error("decisionId must be a single token");
   const text = answer.trim().replace(/\s+/g, " ");
-  return `/smart-todo answer ${id} ${text}`;
+  if (ANSWER_FLAG_IN_TEXT_RE.test(text)) {
+    throw new Error("answer must not contain smart-todo answer flags");
+  }
+  const flags: string[] = [];
+  if (meta) {
+    if (meta.inputEventId !== undefined) {
+      if (typeof meta.inputEventId !== "string" || !meta.inputEventId.trim() || /\s/.test(meta.inputEventId.trim())) {
+        throw new Error("inputEventId must be a single token");
+      }
+      flags.push(`--input-event-id=${meta.inputEventId.trim()}`);
+      const ownerMessageId = meta.ownerMessageId ?? meta.inputEventId;
+      if (typeof ownerMessageId !== "string" || !ownerMessageId.trim() || /\s/.test(ownerMessageId.trim())) {
+        throw new Error("ownerMessageId must be a single token");
+      }
+      flags.push(`--owner-message-id=${ownerMessageId.trim()}`);
+    }
+    if (meta.expectedThreadSeq !== undefined) {
+      if (typeof meta.expectedThreadSeq !== "number" || !Number.isInteger(meta.expectedThreadSeq) || meta.expectedThreadSeq < 0) {
+        throw new Error("expectedThreadSeq must be a non-negative integer");
+      }
+      flags.push(`--expected-thread-seq=${meta.expectedThreadSeq}`);
+    }
+  }
+  return `/smart-todo answer ${id} ${text}${flags.length ? ` ${flags.join(" ")}` : ""}`;
+}
+
+/** Inverse of `buildSmartTodoAnswerText`: the bare answer text plus the
+ *  owner-input metadata, so the plugin's slash handler (and tests) can
+ *  recover the flags without re-parsing them ad hoc. Accepts both the
+ *  full command text and the extension args form (`answer d1 …`, the
+ *  `/smart-todo` prefix already stripped by the runner). */
+export function parseSmartTodoAnswerText(commandText: string): { decisionId: string; answer: string; meta: SmartTodoAnswerMeta } {
+  const rest = commandText.replace(/^(?:\/smart-todo\s+)?answer\s+/, "");
+  const space = rest.indexOf(" ");
+  const decisionId = space === -1 ? rest : rest.slice(0, space);
+  let answer = space === -1 ? "" : rest.slice(space + 1);
+  const meta: SmartTodoAnswerMeta = {};
+  answer = answer.replace(ANSWER_FLAG_RE, (_match, name: string, value: string) => {
+    if (name === "input-event-id") meta.inputEventId = value;
+    else if (name === "owner-message-id") meta.ownerMessageId = value;
+    else if (name === "expected-thread-seq" && /^\d+$/.test(value)) meta.expectedThreadSeq = Number(value);
+    return "";
+  }).trim();
+  return { decisionId, answer, meta };
 }
 
 /** #212: the Smart TODO start command. Goal auto-start and an explicit
@@ -612,10 +674,80 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   const promptMeta = new Map<string, PromptMeta>();
   // #212 steer / follow_up admissions, keyed by wire request id.
   const queuedAdmissions = new Map<string, QueuedAdmission>();
-  // #212 long `wait` tool calls, keyed by toolCallId, for elapsed/status
-  // visibility. A steer aborts a waiting tool in the SDK; the resulting
-  // tool_execution_end is what flips the client from waiting to interrupted.
-  const waitToolStarts = new Map<string, number>();
+  // §10 long `wait` tool calls, keyed by toolCallId, for elapsed/status
+  // visibility and get_state recovery. A steer aborts a waiting tool in
+  // the SDK; the resulting tool_execution_end is what flips the client
+  // from waiting to interrupted. Each entry carries the run generation
+  // (incremented per agent_start) so a late end from an old run cannot
+  // clear a new run's wait.
+  const waitToolStarts = new Map<string, { startedAt: number; runId: number }>();
+  // Smart TODO v2: an accepted answer/start starts work that finishes
+  // asynchronously (the thread judge may run its own turn). The sync
+  // broadcast at command time is joined by a second, async one emitted
+  // when the next run settles, so panels refetch the judge's outcome
+  // even though no command is in flight then (design §6.3/§11).
+  const pendingAsyncStateChanges = new Map<string, { decisionId?: string; phase: "thread_judge_complete" | "start_complete" }>();
+  // Smart TODO native-goal completions already closed via completeGoalFromTool,
+  // keyed by completionId. The plugin records each acked payload exactly once;
+  // this set keeps a host retry / journal re-scan from closing it twice, and a
+  // durable `smart-todo-native-goal-completed` journal entry (checked by
+  // `isCompletedNativeGoal`) keeps it true across a host restart, when this
+  // in-memory set is empty.
+  const completedNativeGoalCompletions = new Set<string>();
+  const NATIVE_GOAL_COMPLETED_ENTRY = "smart-todo-native-goal-completed";
+
+  /** Durable marker scan: a completionId already closed in a previous host
+   *  process, recorded in the session journal after completeGoalFromTool(). */
+  function hasDurableNativeGoalCompletion(completionId: string): boolean {
+    try {
+      const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
+      for (const entry of entries) {
+        if (entry?.type === "custom" && entry.customType === NATIVE_GOAL_COMPLETED_ENTRY && entry.data && typeof entry.data === "object" && (entry.data as { completionId?: unknown }).completionId === completionId) return true;
+      }
+    } catch { /* fall through to the in-memory set only */ }
+    return false;
+  }
+
+  /** Record a successful close durably (journal entry + flush) so a host
+   *  restart cannot re-fire completeGoalFromTool() for this completionId.
+   *  The in-memory set is updated first so a same-process retry dedupes even
+   *  if the durable write fails; a failed durable write is surfaced, not
+   *  swallowed, because it is exactly the restart-safety guarantee. */
+  async function recordDurableNativeGoalCompletion(payload: NativeGoalCompletionPayload): Promise<void> {
+    completedNativeGoalCompletions.add(payload.completionId);
+    const manager = sessionManager as unknown as { appendCustomEntry?: (customType: string, data: unknown) => unknown; flush?: () => Promise<unknown>; flushSync?: () => unknown };
+    if (typeof manager.appendCustomEntry !== "function") return;
+    manager.appendCustomEntry(NATIVE_GOAL_COMPLETED_ENTRY, { completionId: payload.completionId, goalId: payload.goalId });
+    try {
+      if (typeof manager.flush === "function") await manager.flush();
+      else if (typeof manager.flushSync === "function") manager.flushSync();
+    } catch { /* entry is appended; a later flush/drain persists it */ }
+  }
+
+  /** Queue one async state-changed per subject; the next settled run
+   *  flushes them (a subject already queued is not duplicated). */
+  function queueAsyncStateChange(key: string, phase: "thread_judge_complete" | "start_complete", decisionId?: string): void {
+    if (disposed) return;
+    pendingAsyncStateChanges.set(key, { ...(decisionId !== undefined ? { decisionId } : {}), phase });
+  }
+
+  /** Emit the queued async broadcasts: called when a run settles
+   *  (message_end / agent_end / session_settled). */
+  function flushAsyncStateChanges(): void {
+    if (pendingAsyncStateChanges.size === 0) return;
+    const pending = [...pendingAsyncStateChanges.values()];
+    pendingAsyncStateChanges.clear();
+    for (const entry of pending) {
+      transport.emitHostFrame({
+        type: "smart-todo:state-changed",
+        sessionId: session.sessionId,
+        async: true,
+        phase: entry.phase,
+        ...(entry.decisionId !== undefined ? { decisionId: entry.decisionId } : {}),
+      });
+    }
+  }
+  let waitRunSeq = 0;
   let autoTitleInFlight = false;
   let forceEmptySystemPrompt = false;
   let disposed = false;
@@ -1119,6 +1251,14 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       isCompacting: session.isCompacting,
       admittedAt: waitTiming.admittedAt,
       waitStartedAt: waitTiming.waitStartedAt,
+      // §10: active waits for reload / re-attach recovery (explicit [],
+      // never omitted, so clients can distinguish "no waits" from an
+      // older host that carries no set at all).
+      activeWaits: [...waitToolStarts.entries()].map(([toolCallId, entry]) => ({
+        toolCallId,
+        startedAt: entry.startedAt,
+        runId: entry.runId,
+      })),
       autoCompactionEnabled: session.autoCompactionEnabled,
       autoRetryEnabled: session.autoRetryEnabled,
       model: model ? { id: model.id, provider: model.provider } : undefined,
@@ -1511,20 +1651,37 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           case "smart_todo_answer": {
             // #212: dedicated owner-answer command. The route pre-validates
             // against the journal; this re-validates shape host-side, runs
-            // the extension command (which records the answer and resumes
-            // where appropriate), then broadcasts state-changed so every
-            // panel refetches immediately instead of on the next poll.
-            const text = buildSmartTodoAnswerText(command.decisionId, command.answer);
+            // the extension command (which appends the owner thread message
+            // and queues the thread judge), then broadcasts state-changed
+            // so every panel refetches immediately instead of on the next
+            // poll. The inputEventId / expectedThreadSeq ride the slash
+            // text as flags (see parseSmartTodoAnswerText); the reducer
+            // records the owner source id on the thread message.
+            const decisionId = String(command.decisionId ?? "").trim();
             runHostCommand(id, type, async () => {
+              const text = buildSmartTodoAnswerText(command.decisionId, command.answer, {
+                ...(typeof command.inputEventId === "string" && command.inputEventId ? { inputEventId: command.inputEventId } : {}),
+                ...(typeof command.ownerMessageId === "string" && command.ownerMessageId ? { ownerMessageId: command.ownerMessageId } : {}),
+                ...(typeof command.expectedThreadSeq === "number" && Number.isInteger(command.expectedThreadSeq) && command.expectedThreadSeq >= 0
+                  ? { expectedThreadSeq: command.expectedThreadSeq }
+                  : {}),
+              });
               const result = await executeSlashCommand(text);
               if (result.handled) {
                 transport.emitHostFrame({
                   type: "smart-todo:state-changed",
                   sessionId: session.sessionId,
-                  decisionId: String(command.decisionId).trim(),
+                  decisionId,
                 });
+                queueAsyncStateChange(decisionId, "thread_judge_complete", decisionId);
               }
-              return { handled: result.handled, decisionId: String(command.decisionId).trim() };
+              return {
+                handled: result.handled,
+                decisionId,
+                ...(typeof command.inputEventId === "string" && command.inputEventId ? { inputEventId: command.inputEventId } : {}),
+                ...(typeof command.ownerMessageId === "string" && command.ownerMessageId ? { ownerMessageId: command.ownerMessageId } : {}),
+                ...(typeof command.expectedThreadSeq === "number" ? { expectedThreadSeq: command.expectedThreadSeq } : {}),
+              };
             });
             return;
           }
@@ -1533,8 +1690,52 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
               const result = await executeSlashCommand(buildSmartTodoStartText());
               if (result.handled) {
                 transport.emitHostFrame({ type: "smart-todo:state-changed", sessionId: session.sessionId });
+                queueAsyncStateChange("start", "start_complete");
               }
               return { handled: result.handled };
+            });
+            return;
+          }
+          case "smart_todo_complete_goal": {
+            // Smart TODO native-goal close (design A.1 / t5.3.3). The SDK
+            // `goal` wire command has no `complete` op, so the host calls
+            // session.goalRuntime.completeGoalFromTool() directly. The plugin
+            // has no host-command channel: on ack it records the
+            // buildNativeGoalCompletion payload exactly once as a
+            // `smart-todo-completion` journal entry (+ durable store event).
+            // This command either takes an explicit `payload` (validated as
+            // acked + Smart TODO sourced) or, with no payload, drains the
+            // latest unconsumed journal entry. Either way it only fires
+            // when the payload's goalId is the session's active native goal,
+            // and at most once per completionId.
+            runHostCommand(id, type, async () => {
+              const raw = command.payload;
+              if (raw !== undefined && !isNativeGoalCompletionPayload(raw)) {
+                throw new Error("smart_todo_complete_goal: invalid or unacked completion payload");
+              }
+              let payload = raw as NativeGoalCompletionPayload | undefined;
+              if (!payload) {
+                const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
+                for (let i = entries.length - 1; i >= 0; i--) {
+                  const entry = entries[i];
+                  if (entry?.type === "custom" && entry.customType === "smart-todo-completion" && entry.data && typeof entry.data === "object" && isNativeGoalCompletionPayload((entry.data as { payload?: unknown }).payload)) {
+                    payload = (entry.data as { payload: NativeGoalCompletionPayload }).payload;
+                    break;
+                  }
+                }
+              }
+              if (!payload) throw new Error("smart_todo_complete_goal: no acked Smart TODO completion payload");
+              if (completedNativeGoalCompletions.has(payload.completionId) || hasDurableNativeGoalCompletion(payload.completionId)) {
+                return { completed: true, deduped: true, goalId: payload.goalId, completionId: payload.completionId };
+              }
+              const active = session.getGoalModeState();
+              if (!active || active.goal.id !== payload.goalId || active.goal.status === "complete" || active.goal.status === "dropped") {
+                throw new Error("smart_todo_complete_goal: payload goal is not the active native goal");
+              }
+              const goal = await session.goalRuntime.completeGoalFromTool();
+              await recordDurableNativeGoalCompletion(payload);
+              transport.emitHostFrame({ type: "smart-todo:state-changed", sessionId: session.sessionId });
+              return { completed: true, goalId: payload.goalId, completionId: payload.completionId, ...(typeof goal.id === "string" ? { goalId: goal.id } : {}) };
             });
             return;
           }
@@ -1783,8 +1984,15 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       recap.cancel();
       recap.clearBuffered();
       capturePromptBlocks();
+      // §10: new run generation — waits started from here belong to it.
+      waitRunSeq += 1;
     } else if (type === "agent_end") {
       recap.arm();
+    } else if (type === "agent_settled" || type === "session_settled") {
+      // §10: confirmed termination — any wait not ended by its own
+      // tool_execution_end is stale; drop it so get_state never restores
+      // a wait from a dead run.
+      waitToolStarts.clear();
     } else if (type === "auto_compaction_start") {
       recap.cancel();
     }
@@ -1805,17 +2013,26 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       const toolName = "toolName" in frame && typeof frame.toolName === "string" ? frame.toolName : undefined;
       if (toolCallId && toolName === "wait") {
         if (type === "tool_execution_start") {
-          waitToolStarts.set(toolCallId, Date.now());
-          transport.emitHostFrame({ type: "host_wait_tool", status: "waiting", toolCallId, startedAt: waitToolStarts.get(toolCallId) });
+          const entry = { startedAt: Date.now(), runId: waitRunSeq };
+          waitToolStarts.set(toolCallId, entry);
+          const waitingFrame: HostWaitToolFrame = {
+            type: "host_wait_tool",
+            status: "waiting",
+            toolCallId,
+            startedAt: entry.startedAt,
+            runId: entry.runId,
+          };
+          transport.emitHostFrame(waitingFrame);
         } else {
-          const startedAt = waitToolStarts.get(toolCallId);
+          const entry = waitToolStarts.get(toolCallId);
           waitToolStarts.delete(toolCallId);
-          transport.emitHostFrame({
+          const endedFrame: HostWaitToolFrame = {
             type: "host_wait_tool",
             status: "ended",
             toolCallId,
-            ...(startedAt !== undefined ? { startedAt, elapsedMs: Date.now() - startedAt } : {}),
-          });
+            ...(entry ? { startedAt: entry.startedAt, elapsedMs: Date.now() - entry.startedAt, runId: entry.runId } : {}),
+          };
+          transport.emitHostFrame(endedFrame);
         }
       }
       return;
@@ -1849,6 +2066,9 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
     if (type === "message_end") {
       activePartial = undefined;
+      // Smart TODO v2: a settled assistant message may be the async
+      // thread judge finishing; flush any queued state-change broadcast.
+      flushAsyncStateChanges();
       return;
     }
 
@@ -1880,7 +2100,12 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
 
     if (type === "agent_end" || type === "session_settled" || type === "session_renamed"
       || type === "auto_compaction_start" || type === "auto_compaction_end") {
-      if (type === "agent_end" || type === "session_settled") activePartial = undefined;
+      if (type === "agent_end" || type === "session_settled") {
+        activePartial = undefined;
+        // Smart TODO v2: the run that consumed an answer (or start) has
+        // settled — flush the queued async state-change broadcasts.
+        flushAsyncStateChanges();
+      }
       emitSessionInfo();
       return;
     }
@@ -1965,6 +2190,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     promptMeta.clear();
     queuedAdmissions.clear();
     waitToolStarts.clear();
+    pendingAsyncStateChanges.clear();
   }
 
   return {

@@ -134,14 +134,28 @@ async function start() {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
   });
   await session.setModelTemporary(session.modelRegistry.find("scripted209", "fixture"));
-  const runner = session.extensionRunner;
-  await runner.getCommand("smart-todo").handler("goal Make the probe run --no-start", runner.createContext());
+  // Onboarding only: draft -> ground -> plan -> review -> propose ->
+  // owner confirm -> atomic init. No direct `init`, no execution turn.
   const tool = session.getToolByName("smart_todo");
-  const init = await tool.execute("init", { op: "init", items: [
-    { ref: "a", title: "Run probe A", kind: "task", purpose: "Know whether probe A works" },
-    { ref: "b", title: "Run probe B", kind: "task", purpose: "Know whether probe B works" },
-  ] });
-  assert.equal(init.isError, undefined, JSON.stringify(init.content));
+  const run = async (args) => {
+    const out = await tool.execute("onboarding", args);
+    assert.equal(out.isError, undefined, JSON.stringify(out.content));
+    return out;
+  };
+  await run({ op: "goal_start", goalText: "Make the probe run", ownerMessageId: "owner-start", inputEventId: "input-start" });
+  await run({ op: "goal_ground", facts: [{ claim: "Make the probe run", source: "document", locator: "fixture" }] });
+  await run({
+    op: "goal_plan",
+    vision: { original: "Make the probe run", successCriteria: ["Make the probe run"], constraints: [] },
+    phases: [
+      { title: "Run probe A", purpose: "Know whether probe A works", acceptance: "Make the probe run" },
+      { title: "Run probe B", purpose: "Know whether probe B works", acceptance: "Make the probe run" },
+    ],
+    requirements: [{ text: "Make the probe run", quote: "Make the probe run" }],
+  });
+  await run({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" });
+  await run({ op: "goal_propose" });
+  await run({ op: "goal_confirm", ownerMessageId: "owner-confirm", inputEventId: "input-confirm", text: "确认，按这个计划开始" });
   current = session;
   judged.length = 0;
   requests.length = 0;

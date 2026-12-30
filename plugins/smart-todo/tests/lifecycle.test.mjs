@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { buildIsolatedHome } from "../../../lib/live-verification/harness-support.mjs";
-import { createSmartTodo, fixture, started, tick } from "./fixture.mjs";
+import { confirmDraft, createSmartTodo, fixture, started, tick } from "./fixture.mjs";
 
 const smartTodo = (await import("../src/index.ts")).default;
 
@@ -41,9 +41,9 @@ test("real isolated AgentSession: disabled built-in is invisible; enabled, a too
     assert.equal(exitCode, 0, stderr.slice(-4000));
     const result = JSON.parse(readFileSync(resultFile, "utf8"));
     assert.equal(result.providerCalls, 3, "the judge's gap, then the undecided node, then the cap");
-    // The goal seeds the ledger, then the first owner message updates it (live#3).
-    assert.deepEqual(result.judged, ["ledger", "ledger", "stop", "stop"]);
-    assert.equal(result.traceLines, 4);
+    // The plan seeds R1; the first owner message updates the ledger (live#3).
+    assert.deepEqual(result.judged, ["ledger", "stop", "stop"]);
+    assert.equal(result.traceLines, 3, "one ledger call plus two judgement events");
   } finally {
     rmSync(home.home, { recursive: true, force: true });
     rmSync(home.cwd, { recursive: true, force: true });
@@ -125,17 +125,21 @@ test("/smart-todo on switches one session on, the switch survives a reload, off 
   f.setActiveTools(["todo"]);
   await f.emit("session_start");
   assert.deepEqual(f.active(), ["todo"], "off is remembered too");
-  // `goal <objective>` switches on as well.
+  // `goal <objective>` switches on as well, but only opens a draft.
   const g = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
   await g.emit("session_start");
   await g.slash("goal Independent map");
   assert.deepEqual(g.active(), ["todo", "smart_todo"]);
+  assert.equal(g.state(), undefined, "plain goal creates a draft only, no state");
+  assert.equal(g.sent.some(s => s.payload.customType === "smart-todo:start"), false, "no mainline turn before confirm");
+  await confirmDraft(g, "Independent map");
   assert.equal(g.state().goal.source, "plugin");
-  // /smart-todo goal starts the mainline turn immediately (§2.5), it does not
-  // just show a card: the last message is the start trigger.
+  // /smart-todo start (after confirm) starts the mainline turn and names
+  // the session; the draft alone did neither.
+  await g.slash("start");
   assert.equal(g.sent.at(-1).payload.customType, "smart-todo:start");
   assert.equal(g.sent.at(-1).options.triggerTurn, true);
-  assert.equal(g.sessionName(), "Independent map", "goal start names an unnamed session");
+  assert.equal(g.sessionName(), "Independent map", "start names an unnamed session");
 });
 
 test("double registration: the same API twice registers once; built-in and plugin copy on one session leave exactly one live instance", async () => {
@@ -197,6 +201,8 @@ test("a subagent session sees no tool and runs no handler", async () => {
   f.ctx.agent.kind = "main";
   await f.emit("session_start");
   await f.slash("goal Visible goal");
+  assert.equal(f.state(), undefined, "plain goal creates a draft only");
+  await confirmDraft(f, "Visible goal");
   assert.equal(f.state().goal.text, "Visible goal");
 });
 
@@ -354,9 +360,11 @@ test("restores the selected branch only, ignores v1 and broken snapshots, keeps 
 });
 
 test("judge spend is per session: a clear or a rewind does not buy a new budget", async () => {
+  // Ledger seeding is exercised on the native-goal path (plain /smart-todo
+  // goal now only opens an onboarding draft; see session.mjs for that flow).
   const f = fixture({ judge: ledgerJudge });
   await f.emit("session_start");
-  await f.slash("goal Make the detector run on the Jetson");
+  await f.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
   await seedRun(f);
   const spent = f.state().spend;
   const { timing, ...tokens } = spent;
@@ -364,7 +372,7 @@ test("judge spend is per session: a clear or a rewind does not buy a new budget"
   assert.equal(timing.byType.ledger.n, 1, "the response time is part of the account");
   f.entries.push({ type: "reset_boundary" });
   await f.emit("session_clear");
-  await f.slash("goal A new map after the clear");
+  await f.emit("goal_updated", { goal: { id: "g2", objective: "A new map after the clear", status: "active" } });
   await seedRun(f);
   assert.equal(f.state().spend.calls, 2);
   assert.equal(f.state().spend.inputTokens, 200);
@@ -378,7 +386,7 @@ test("judge spend is per session: a clear or a rewind does not buy a new budget"
   // A budget that is used up turns the judge off; the tool keeps working.
   const g = fixture({ judge: ledgerJudge, settings: { judgeTokenBudget: 110 } });
   await g.emit("session_start");
-  await g.slash("goal Make the detector run on the Jetson");
+  await g.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
   await tick(12);
   const calls = g.calls.length;
   await g.prompt(HUMAN);
@@ -395,13 +403,13 @@ test("with SMART_TODO_TRACE_DIR set every judge call is traced, redacted, to <di
     const quiet = fixture({ judge: ledgerJudge });
     delete process.env.SMART_TODO_TRACE_DIR;
     await quiet.emit("session_start");
-    await quiet.slash("goal Make the detector run on the Jetson");
+    await quiet.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
     await tick(12);
     assert.equal(existsSync(join(dir, `${quiet.session}.jsonl`)), false);
     process.env.SMART_TODO_TRACE_DIR = dir;
     const f = fixture({ judge: ledgerJudge });
     await f.emit("session_start");
-    await f.slash("goal Make the detector run on the Jetson");
+    await f.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
     await seedRun(f);
     await f.prompt(`${HUMAN} password=hunter2hunter2`);
     const lines = readFileSync(join(dir, `${f.session}.jsonl`), "utf8").trim().split("\n").map(line => JSON.parse(line));

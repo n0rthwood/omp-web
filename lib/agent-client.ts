@@ -67,25 +67,67 @@ export async function sendAgentCommand<T = unknown>(
   return body.data as T;
 }
 
+export interface SmartTodoAnswerResult {
+  decisionId: string;
+  handled: boolean;
+  /** True when the route returned the previously committed thread message
+   *  for this inputEventId instead of appending a duplicate. */
+  duplicate?: boolean;
+  inputEventId?: string;
+  threadMessageId?: string;
+  threadMessageSeq?: number;
+  threadVersion?: number;
+}
+
+export interface SmartTodoAnswerOptions {
+  /** Stable owner-input identity. Generate once per submit attempt and reuse
+   *  on retry so a re-delivery is idempotent (design §6 / A.5). */
+  inputEventId?: string;
+  /** Last thread seq the caller saw; the authoritative reducer 409s on a
+   *  stale value so an answer never lands on a newer question. */
+  expectedThreadSeq?: number;
+  ownerMessageId?: string;
+  branchId?: string;
+  goalId?: string;
+}
+
+/** A fresh stable input-event id for one Smart TODO answer attempt. */
+export function newSmartTodoInputEventId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+  return `input-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 /**
- * #212: answer an open Smart TODO owner decision via the dedicated route.
- * Throws AgentCommandError with the route's clear 400/404/409/422 reason;
- * success means the session host accepted the command (the host broadcasts
- * `smart-todo:state-changed`, so panels refetch immediately).
+ * #212 / Smart TODO v2 (design §6): answer a `waiting_owner` owner decision
+ * via the dedicated route, appending to its thread. The request carries a
+ * stable `inputEventId` (generated once per attempt, reused on retry) and
+ * the decision's current `expectedThreadSeq`; a 409 is thrown as an
+ * AgentCommandError with status 409 so callers can refresh and show a
+ * conflict message instead of overwriting the newer thread state. A
+ * duplicate delivery returns the original commit with `duplicate: true`.
  */
 export async function submitSmartTodoAnswer(
   sessionId: string,
   decisionId: string,
   answer: string,
-): Promise<{ decisionId: string; handled: boolean }> {
+  options: SmartTodoAnswerOptions = {},
+): Promise<SmartTodoAnswerResult> {
   const res = await fetch(apiPath(`/api/sessions/${encodeURIComponent(sessionId)}/smart-todo/answer`), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ decisionId, answer }),
+    body: JSON.stringify({
+      decisionId,
+      answer,
+      inputEventId: options.inputEventId ?? newSmartTodoInputEventId(),
+      ...(options.expectedThreadSeq !== undefined ? { expectedThreadSeq: options.expectedThreadSeq } : {}),
+      ...(options.ownerMessageId ? { ownerMessageId: options.ownerMessageId } : {}),
+      ...(options.branchId ? { branchId: options.branchId } : {}),
+      ...(options.goalId ? { goalId: options.goalId } : {}),
+    }),
   });
   const body = (await res.json().catch(() => ({}))) as {
     success?: boolean;
-    data?: { decisionId: string; handled: boolean };
+    data?: SmartTodoAnswerResult;
     error?: string;
     code?: string;
     accepted?: boolean;
@@ -98,7 +140,7 @@ export async function submitSmartTodoAnswer(
       body.accepted,
     );
   }
-  return body.data as { decisionId: string; handled: boolean };
+  return body.data as SmartTodoAnswerResult;
 }
 
 /**

@@ -132,10 +132,29 @@ const runner = session.extensionRunner;
 const action = runner.getCommand("smart-todo");
 assert.ok(action);
 await action.handler(`goal ${GOAL} --no-start`, runner.createContext());
-// The goal seeds the ledger from its objective immediately; the first
-// prompt is then read in a second ledger call (live#3).
-await Bun.sleep(150);
-assert.equal(judged.filter(j => j.kind === "ledger").length, 1, "the goal-only seed ran at goal time");
+// Plain goal is onboarding only: a draft, no state, no ledger seed.
+assert.equal(latest(session), undefined, "plain goal must not init");
+assert.equal(judged.filter(j => j.kind === "ledger").length, 0);
+// Finish the draft through the real tool path (the slash already did
+// goal_start). The plan requirement is the goal's R1; the first prompt
+// then reads in one ledger call adding R2 (live#3).
+const onboarding = session.getToolByName("smart_todo");
+const runOnboarding = async (args) => {
+  const out = await onboarding.execute("onboarding", args);
+  assert.equal(out.isError, undefined, JSON.stringify(out.content));
+  return out;
+};
+await runOnboarding({ op: "goal_ground", facts: [{ claim: GOAL, source: "document", locator: "fixture" }] });
+await runOnboarding({
+  op: "goal_plan",
+  vision: { original: GOAL, successCriteria: ["The detector runs on the Jetson"], constraints: [] },
+  phases: [{ title: "Inspect the board", purpose: "Know whether the board can run the detector", acceptance: "The detector runs on the Jetson" }],
+  requirements: [{ text: "The detector runs on the Jetson", quote: "run on the Jetson" }],
+});
+await runOnboarding({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" });
+await runOnboarding({ op: "goal_propose" });
+await runOnboarding({ op: "goal_confirm", ownerMessageId: "owner-confirm", inputEventId: "input-confirm", text: "确认，按这个计划开始" });
+assert.equal(judged.filter(j => j.kind === "ledger").length, 0, "no goal-time ledger seed under onboarding");
 assert.equal(latest(session).requirements.length, 1);
 
 // 3. A prompt whose reply has no tool call reaches session_stop; the handler
@@ -147,8 +166,8 @@ session.subscribe(event => { if (event.type === "agent_end") ends++; });
 await session.prompt(PROMPT);
 await session.waitForIdle();
 await Promise.all(sends);
-await until(() => latest(session)?.requirements.length === 2, "the ledger seeded from the goal objective and the human prompt");
-assert.equal(judged.filter(j => j.kind === "ledger").length, 2, "one ledger call for the goal objective, one for the first owner message");
+await until(() => latest(session)?.requirements.length === 2, "the plan requirement plus the ledger addition from the human prompt");
+assert.equal(judged.filter(j => j.kind === "ledger").length, 1, "one ledger call for the first owner message (R1 came from the plan)");
 // A `continue` always names its work: the gap is a proposed node. The second judgement finds nothing
 // more, but the node is still undecided, so the hook asks once more to decide it; then the cap settles.
 assert.equal(calls.length, 3, `provider calls: ${calls.length}`);
@@ -169,9 +188,9 @@ assert.ok(judged.find(j => j.kind === "stop").user.includes("Inspection noted.")
 assert.equal(session.sessionManager.getBranch().some(e => e.customType === "session-stop-continuation"), true);
 assert.equal(session.isStreaming, false);
 const spend = state.spend;
-// Two ledger calls, and two stop judgements of nine questions each (two requirement checks, seven audits).
+// One ledger call, and two stop judgements of nine questions each (two requirement checks, seven audits).
 assert.equal(questions.length, 18);
-assert.equal(spend.calls, 20);
+assert.equal(spend.calls, 19);
 assert.equal(spend.timing.judgement.n, 2);
 
 // 4. The trace: one JSON line per judge call, for this session.
@@ -180,8 +199,8 @@ assert.ok(existsSync(traceFile), traceFile);
 const trace = readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
 // The single calls and the events (a judgement finished, a verdict applied) are lines;
 // each focused question is its own file under the judgement's id.
-assert.deepEqual(trace.filter(t => !t.event).map(t => t.kind), ["ledger", "ledger"]);
-assert.ok(trace.filter(t => !t.event).every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1 && t.blocking === false && t.tier === "fast"), "the seed ledger call runs beside the first turn: nobody waited for it");
+assert.deepEqual(trace.filter(t => !t.event).map(t => t.kind), ["ledger"]);
+assert.ok(trace.filter(t => !t.event).every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1 && t.tier === "fast"), "the prompt ledger call runs on the fast tier");
 assert.equal(trace.filter(t => t.event === "judgement").length, 2);
 const judgementDirs = readdirSync(join(process.env.SMART_TODO_TRACE_DIR, session.sessionId));
 assert.equal(judgementDirs.length, 2);
@@ -216,8 +235,8 @@ assert.deepEqual(reopened.sessionManager.getBranch().filter(e => e.customType ==
 assert.deepEqual(view.details.spend, spend);
 const added = await reopened.getToolByName("smart_todo").execute("add", { op: "add", title: "Run the detector on the board", serves: ["R1"] });
 assert.equal(added.isError, undefined, JSON.stringify(added.content));
-// t1 is the gap the first stop judgement proposed.
-assert.equal(added.details.nodes.at(-1).id, "t2");
+// t1 is the onboarding phase; t2 is the gap the first stop judgement proposed.
+assert.equal(added.details.nodes.at(-1).id, "t3");
 await reopened.dispose();
 
 // 6. No tools preset: the SDK loads no inline extension. Subagent: no tool, no entry.

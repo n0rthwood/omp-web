@@ -27,12 +27,12 @@ import { SessionOutline } from "./SessionOutline";
 import type { SidePanelDialogRequest, SidePanelDialogResponder } from "./AskDialogContent";
 import { ChatInput, resolveImageMimeType, type ChatInputHandle } from "./ChatInput";
 import { ExtensionStatusBar } from "./ExtensionStatusBar";
-import { SmartTodoStatus, useSmartTodoState } from "./SmartTodoPanel";
-import { newestSmartTodoMessage } from "@/lib/smart-todo-model";
+import { SmartTodoStatus, buildSmartTodoStateSignal, useSmartTodoState } from "./SmartTodoPanel";
+import { newestSmartTodoMessage, smartTodoInlineState } from "@/lib/smart-todo-model";
 import { ProviderStatusStrip } from "./ProviderStatusStrip";
 import { OmpWordmark } from "./OmpWordmark";
 import { useI18n } from "@/hooks/useI18n";
-import { useAgentSession, recapReportMappingPath, partitionRecapNotices, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
+import { useAgentSession, recapReportMappingPath, partitionRecapNotices, type ActiveWait, type AgentPhase, type NoticeItem } from "@/hooks/useAgentSession";
 import { getCurrentMachineId } from "@/lib/api-path";
 import { aggregatePublicHref, publicPath as staticPublicPath } from "./static-content-helpers";
 import type { StaticMapping } from "@/lib/static-mappings";
@@ -108,6 +108,25 @@ function phaseLabel(phase: AgentPhase, t: (key: string, params?: Record<string, 
   return null;
 }
 
+// §10: one row per active `wait` tool. Each row owns its elapsed clock,
+// derived from the host-stamped startedAt, so intermediate agent_end /
+// prompt_done events (which never change startedAt) cannot reset it and
+// concurrent waits each keep their own timer.
+function WaitToolStatus({ wait }: { wait: ActiveWait }) {
+  const elapsedMs = useWaitElapsed(true, wait.startedAt);
+  return (
+    <div
+      data-testid="wait-tool-status"
+      data-tool-call-id={wait.toolCallId}
+      style={{ margin: "6px 0", padding: "8px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-panel)", fontSize: 13, color: "var(--text-muted)" }}
+    >
+      Waiting for a subagent or timer
+      {elapsedMs !== null && <span data-testid="wait-tool-elapsed" className="ml-1.5 tabular-nums">{formatWaitSeconds(elapsedMs)}s</span>}
+      {" "}— send a steer to interrupt.
+    </div>
+  );
+}
+
 // Matches SessionSidebar.tsx's project-group label convention: last path
 // segment, trailing slashes trimmed, falling back to the full path.
 export function projectBasename(path: string): string {
@@ -168,7 +187,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelError, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, toolPreset, thinkingLevel,
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
-    slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, longWait, smartTodoSignal, subagents, planMode, goal, goalLoading,
+    slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, activeWaits, smartTodoSignal, subagents, planMode, goal, goalLoading,
     notices, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection,
     agentPhase,
@@ -203,9 +222,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   // derived from the server waitStartedAt stamp. Model output streaming
   // ends the wait even though the phase stays waiting_model.
   const waitElapsedMs = useWaitElapsed(agentRunning && agentPhase?.kind === "waiting_model" && !streamState.streamingMessage, agentPhase?.kind === "waiting_model" ? agentPhase.waitStartedAt : undefined);
-  // #212: elapsed for a long `wait` tool call, so the chat says how long
-  // the main loop has been parked and that a steer will interrupt it.
-  const longWaitElapsedMs = useWaitElapsed(longWait !== null, longWait?.startedAt);
+  // §10: each active `wait` renders its own row/timer (see WaitToolStatus).
 
   const isEmptyNew = isNew && messages.length === 0 && !streamState.isStreaming && !sessionBusy;
   const messageCwd = session?.cwd ?? newSessionCwd ?? undefined;
@@ -654,12 +671,24 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   const smartTodoNewest = useMemo(() => newestSmartTodoMessage(messages), [messages]);
   const smartTodoWidgetText = extensionWidgets.find((widget) => widget.key === SMART_TODO_UI_KEY)?.lines.join("\n") ?? "";
   const smartTodoStatusText = extensionStatuses.find((status) => status.key === SMART_TODO_UI_KEY)?.text ?? "";
+  // A 409 from DecisionCard bumps this epoch: the signal change re-runs the
+  // authoritative GET in useSmartTodoState instead of leaving stale state.
+  const [smartTodoConflictRefresh, setSmartTodoConflictRefresh] = useState(0);
+  const handleSmartTodoConflict = useCallback(() => {
+    setSmartTodoConflictRefresh((value) => value + 1);
+  }, []);
   const smartTodoModel = useSmartTodoState({
     sessionId: smartTodoSessionId,
-    signal: `${smartTodoWidgetText}\u0000${smartTodoStatusText}\u0000${smartTodoNewest?.index ?? -1}\u0000${smartTodoSignal}`,
+    signal: buildSmartTodoStateSignal({
+      widgetText: smartTodoWidgetText,
+      statusText: smartTodoStatusText,
+      newestIndex: smartTodoNewest?.index ?? -1,
+      epoch: `${smartTodoSignal}:${smartTodoConflictRefresh}`,
+    }),
     active: sessionBusy,
     fallback: smartTodoNewest?.details,
   });
+  const smartTodoInline = smartTodoInlineState(smartTodoModel);
   const prefillComposer = useCallback((text: string) => {
     chatInputRef?.current?.prependText(text);
   }, [chatInputRef]);
@@ -1084,6 +1113,8 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                     showTimestamp={showTimestamp}
                     prevTimestamp={idx > 0 ? (messages[idx - 1] as AgentMessage & { timestamp?: number }).timestamp : undefined}
                     sessionId={session?.id ?? sessionIdRef.current ?? undefined}
+                    smartTodoControlMode={smartTodoInline.controlMode}
+                    smartTodoPendingOwnerDecisions={smartTodoInline.pendingOwnerDecisions}
                     writtenFiles={options.writtenFiles}
                   />
                 );
@@ -1192,16 +1223,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                 <div>{pending.text}</div>
               </div>
             ))}
-            {!historyBrowsing && longWait && (
-              <div
-                data-testid="wait-tool-status"
-                style={{ margin: "6px 0", padding: "8px 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-panel)", fontSize: 13, color: "var(--text-muted)" }}
-              >
-                Waiting for a subagent or timer
-                {longWaitElapsedMs !== null && <span data-testid="wait-tool-elapsed" className="ml-1.5 tabular-nums">{formatWaitSeconds(longWaitElapsedMs)}s</span>}
-                {" "}— send a steer to interrupt.
-              </div>
-            )}
+            {!historyBrowsing && (activeWaits ?? []).map((wait) => (
+              <WaitToolStatus key={wait.toolCallId} wait={wait} />
+            ))}
             {/* #175 idle recaps: ephemeral notices at the transcript tail,
                 stacked in arrival order. No sound, no scroll side-effects.
                 Height-bounded and scrollable: a long reply must not push the
@@ -1274,7 +1298,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                 content is hidden from the transcript body. Global agent
                 activity still shows in the header controls + composer. */}
             {!historyBrowsing && streamState.isStreaming && streamState.streamingMessage && (
-              <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming tokensPerSecond={tokensPerSecond} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} />
+              <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming tokensPerSecond={tokensPerSecond} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} smartTodoControlMode={smartTodoInline.controlMode} smartTodoPendingOwnerDecisions={smartTodoInline.pendingOwnerDecisions} />
             )}
 
             {!historyBrowsing && agentRunning && !streamState.streamingMessage && agentPhase && (
@@ -1397,7 +1421,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
         {chatInputElement}
         <ExtensionStatusBar
           statuses={extensionStatuses.filter((status) => status.key !== SMART_TODO_UI_KEY)}
-          leading={smartTodoModel ? <SmartTodoStatus model={smartTodoModel} sessionId={smartTodoSessionId} onPrefill={prefillComposer} /> : undefined}
+          leading={smartTodoModel ? <SmartTodoStatus model={smartTodoModel} sessionId={smartTodoSessionId} onPrefill={prefillComposer} onConflict={handleSmartTodoConflict} /> : undefined}
         />
         {sessionTitleFooter}
       </div>

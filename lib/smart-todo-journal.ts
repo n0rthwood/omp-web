@@ -25,7 +25,6 @@ const MAX_SCAN_BYTES = 256 << 20;
 /** Older state entries visited to date verdicts and recover trimmed ones. */
 const MAX_HISTORY_ENTRIES = 160;
 const MAX_HISTORY_BYTES = 12 << 20;
-const MAX_VERDICTS = 12;
 const CACHE_ENTRIES = 32;
 
 const CUSTOM_PREFIX = Buffer.from('{"type":"custom",');
@@ -180,7 +179,7 @@ async function scan(filePath: string, size: number): Promise<SmartTodoJournalSna
         for (const verdict of data.verdicts) {
           if (!isRecord(verdict) || typeof verdict.id !== "string") continue;
           // Complete history: every distinct verdict, never capped by the
-          // projection ring (MAX_VERDICTS only bounds the live state).
+          // projection ring (which only bounds the live state).
           if (!seenVerdicts.has(verdict.id)) seenVerdicts.set(verdict.id, verdict);
           if (!wanted.has(verdict.id)) {
             wanted.add(verdict.id);

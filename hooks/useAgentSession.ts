@@ -149,6 +149,9 @@ type AgentStateResponse = {
   /** Server-owned wait stamps (#186 feature B, Unix ms); absent on older hosts. */
   admittedAt?: number | null;
   waitStartedAt?: number | null;
+  /** Active long `wait` tool calls (§10); absent on older hosts. An
+   *  explicit empty array is authoritative (no waits in flight). */
+  activeWaits?: ActiveWaitSnapshot[] | null;
 };
 
 export interface QueuedMessages {
@@ -275,6 +278,130 @@ export function applyQueuedMessageStatus(
     ?? firstOpenPending(list, status.text, status.kind);
   if (!byId) return list;
   return transitionPendingQueued(list, byId.clientId, status.state, status.error);
+}
+
+// §10 wait timers: long `wait` tool calls as an activity SET, not a single
+// slot. Host frames (host_wait_tool) carry the owning run's generation
+// (`runId`, host-assigned per agent_start) alongside the toolCallId; the
+// set is keyed by toolCallId and a wait leaves only on its own `ended`
+// frame (matching runId when both sides carry one) or on confirmed
+// termination of its run (agent_settled / a poll that proves the host
+// idle). agent_end — including willContinue:false — and every prompt_done
+// (queued steer/follow-up/slash or the main prompt) are intermediate
+// events for a wait: they never clear it, so the rendered elapsed timer,
+// derived from the preserved startedAt, never resets mid-run.
+export interface ActiveWait {
+  toolCallId: string;
+  /** Host-stamped start (Unix ms); preserved across duplicate frames. */
+  startedAt: number;
+  /** Host run generation that owns the wait; absent on legacy hosts. */
+  runId?: number;
+}
+
+/** Raw get_state entry (host-shaped); validated by sanitizeActiveWaits. */
+export type ActiveWaitSnapshot = {
+  toolCallId?: unknown;
+  startedAt?: unknown;
+  runId?: unknown;
+};
+
+/** Add a wait. A duplicate frame for the same call keeps the original
+ *  startedAt (timer never restarts); a reused toolCallId from a NEW run
+ *  supersedes the stale entry for that id. */
+export function addActiveWait(
+  list: ActiveWait[],
+  wait: { toolCallId: string; startedAt: number; runId?: number },
+): ActiveWait[] {
+  if (!wait.toolCallId || !Number.isFinite(wait.startedAt) || wait.startedAt < 0) return list;
+  const existing = list.findIndex((entry) => entry.toolCallId === wait.toolCallId);
+  if (existing === -1) return [...list, { ...wait }];
+  const current = list[existing];
+  if (wait.runId === undefined || current.runId === undefined || current.runId === wait.runId) {
+    return list;
+  }
+  const next = [...list];
+  next[existing] = { ...wait };
+  return next;
+}
+
+/** Remove one wait by its own end. A late end from an old run (runId
+ *  differs from the entry's) must not clear a new run's wait; ends from
+ *  legacy hosts without a runId fall back to the unique toolCallId. */
+export function removeActiveWait(
+  list: ActiveWait[],
+  end: { toolCallId: string; runId?: number },
+): ActiveWait[] {
+  if (!list.some((entry) => entry.toolCallId === end.toolCallId
+    && (end.runId === undefined || entry.runId === undefined || entry.runId === end.runId))) {
+    return list;
+  }
+  return list.filter((entry) => !(entry.toolCallId === end.toolCallId
+    && (end.runId === undefined || entry.runId === undefined || entry.runId === end.runId)));
+}
+
+/** Validate a host get_state activeWaits snapshot; malformed entries drop. */
+export function sanitizeActiveWaits(snapshot: unknown): ActiveWait[] {
+  if (!Array.isArray(snapshot)) return [];
+  const waits: ActiveWait[] = [];
+  for (const entry of snapshot) {
+    if (!entry || typeof entry !== "object") continue;
+    const { toolCallId, startedAt, runId } = entry as ActiveWaitSnapshot;
+    if (typeof toolCallId !== "string" || toolCallId.length === 0) continue;
+    if (typeof startedAt !== "number" || !Number.isFinite(startedAt) || startedAt < 0) continue;
+    if (waits.some((wait) => wait.toolCallId === toolCallId)) continue;
+    waits.push({
+      toolCallId,
+      startedAt,
+      ...(typeof runId === "number" && Number.isFinite(runId) ? { runId } : {}),
+    });
+  }
+  return waits;
+}
+
+/** Reconnect recovery: adopt the host's active-wait set (authoritative),
+ *  keeping the local startedAt for waits already on screen so a re-attach
+ *  never resets an elapsed timer. A non-array snapshot (older host) keeps
+ *  the current set untouched. */
+export function restoreActiveWaits(current: ActiveWait[], snapshot: unknown): ActiveWait[] {
+  if (!Array.isArray(snapshot)) return current;
+  const restored = sanitizeActiveWaits(snapshot);
+  return restored.map((wait) => {
+    const existing = current.find((entry) => entry.toolCallId === wait.toolCallId
+      && (wait.runId === undefined || entry.runId === undefined || entry.runId === wait.runId));
+    return existing ? { ...wait, startedAt: existing.startedAt } : wait;
+  });
+}
+
+/** Clear every wait: only for confirmed run termination (agent_settled,
+ *  or a state poll proving the host idle). */
+export function clearActiveWaits(list: ActiveWait[]): ActiveWait[] {
+  return list.length === 0 ? list : [];
+}
+
+/** agent_settled is the only lifecycle event that proves the run ended. */
+export function applyAgentSettledToWaits(list: ActiveWait[]): ActiveWait[] {
+  return clearActiveWaits(list);
+}
+
+/** agent_end never clears a wait: willContinue ends continue the run and a
+ *  final end still leaves the run until agent_settled confirms it. */
+export function applyAgentEndToWaits(
+  list: ActiveWait[],
+  _event: { willContinue?: unknown },
+): ActiveWait[] {
+  void _event;
+  return list;
+}
+
+/** prompt_done never clears a wait: queued steer/follow-up/slash dones
+ *  concern only their own prompt, and a main prompt_done can precede a
+ *  queued continuation that still holds waits. */
+export function applyPromptDoneToWaits(
+  list: ActiveWait[],
+  _event: Record<string, unknown>,
+): ActiveWait[] {
+  void _event;
+  return list;
 }
 // State refreshes contain only live SDK entries; merge terminal frames into a bounded history.
 const MAX_SUBAGENT_HISTORY = 128;
@@ -852,9 +979,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // #212 optimistic steer / follow-up entries (chat-visible, not journaled
   // until delivered). Also seeded from server queue state on refresh.
   const [pendingQueuedMessages, setPendingQueuedMessages] = useState<PendingQueuedMessage[]>([]);
-  // #212 long `wait` tool in flight (elapsed shown in the chat; a steer
-  // aborts it in the SDK and the host's ended frame clears this).
-  const [longWait, setLongWait] = useState<{ toolCallId: string; startedAt: number } | null>(null);
+  // §10 long `wait` tools in flight, keyed by toolCallId + owning run.
+  // The set is cleared only by a wait's own ended frame or confirmed run
+  // termination; agent_end / prompt_done never clear it.
+  const [activeWaits, setActiveWaits] = useState<ActiveWait[]>([]);
+  // Earliest active wait, for consumers that only need the single-slot view.
+  const longWait = activeWaits[0] ?? null;
   // #212 Smart TODO state-changed epoch; ChatWindow folds it into the
   // panel refetch signal so an answer refreshes panels immediately.
   const [smartTodoSignal, setSmartTodoSignal] = useState(0);
@@ -2612,6 +2742,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const state = data.state;
         setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
         applyGoalFromState(state);
+        // §10: re-attach recovery — adopt the host's active waits when it
+        // reports them (explicit [] clears; absent keeps the local set).
+        if (state?.activeWaits !== undefined) {
+          setActiveWaits((current) => restoreActiveWaits(current, state.activeWaits));
+        }
         const promptActive = Boolean(data.running && state && (state.isStreaming || state.isPromptRunning));
         if (promptActive) {
           eventStreamGraceActiveRef.current = false;
@@ -2676,6 +2811,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // final message_end is still accepted after settlement and merged by
       // the idempotent durable upsert, so the answer is never lost (#124).
       const wasRunning = settleUiStage();
+      // §10: this path only runs once a poll proves the host idle, so the
+      // run (and every wait it owned) is confirmed terminated here.
+      setActiveWaits((current) => clearActiveWaits(current));
       if (promptWasPending) {
         notifyPromptStage(runId);
       } else if (agentWasActive && wasRunning) {
@@ -2765,6 +2903,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
       if (state?.planMode !== undefined) setPlanMode(state.planMode ?? null);
       applyGoalFromState(state);
+      // §10: re-attach / foreground recovery of the active-wait set.
+      if (state?.activeWaits !== undefined) {
+        setActiveWaits((current) => restoreActiveWaits(current, state.activeWaits));
+      }
       const busy = data.running && state
         && (state.isStreaming || state.isPromptRunning || state.isCompacting);
       if (busy || !agentRunningRef.current) return;
@@ -2891,7 +3033,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // willContinue:true, #124): neither settle the streaming stage nor
         // refresh — the final settlement performs the single coalesced
         // completion refresh. The stream stays open until prompt_done /
-        // agent_settled and the idle grace.
+        // agent_settled and the idle grace. §10: an agent_end never clears
+        // a wait; only agent_settled (or a wait's own ended frame) does.
+        setActiveWaits((current) => applyAgentEndToWaits(current, event));
         if (!agentRunningRef.current || agentEndContinues(event)) break;
         setAgentPhase(null);
         setRetryInfo(null);
@@ -2925,6 +3069,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         sdkAgentActiveRef.current = false;
         if (!agentWasActive || rpcPromptPendingRef.current) break;
 
+        // §10: true termination — every active wait belonged to this run
+        // (an abort confirms here, not on the abort tap).
+        setActiveWaits((current) => applyAgentSettledToWaits(current));
         const sid = sessionIdRef.current;
         const wasRunning = settleUiStage();
         setIsCompacting(false);
@@ -2940,6 +3087,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // A prompt queued into a running turn (slash command, steer / follow-up
           // behavior) finishing says nothing about the main turn: only its own
           // submission is settled and the UI stage is left to the main prompt.
+          // §10: no prompt_done clears a wait — queued dones concern only
+          // their own prompt, and a main done can precede a continuation.
+          setActiveWaits((current) => applyPromptDoneToWaits(current, event));
           if (typeof event.streamingBehavior === "string") {
             confirmPrompt(event);
             // #212: a queued prompt-path message delivered -> its optimistic
@@ -3353,13 +3503,26 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "host_wait_tool": {
-        // #212: a long `wait` tool started/ended. Steer interrupts it in
-        // the SDK; the ended frame is the interrupt confirmation.
+        // §10: a long `wait` tool started/ended. Steer interrupts it in
+        // the SDK; the ended frame is the interrupt confirmation. Keyed by
+        // toolCallId + owning run: a late end from an old run never clears
+        // a new run's wait, and a second concurrent wait no longer
+        // overwrites the first.
         if (typeof event.toolCallId === "string") {
+          const toolCallId = event.toolCallId;
+          const runId = typeof event.runId === "number" && Number.isFinite(event.runId) ? event.runId : undefined;
           if (event.status === "waiting" && typeof event.startedAt === "number") {
-            setLongWait({ toolCallId: event.toolCallId, startedAt: event.startedAt });
+            const startedAt = event.startedAt;
+            setActiveWaits((current) => addActiveWait(current, {
+              toolCallId,
+              startedAt,
+              ...(runId !== undefined ? { runId } : {}),
+            }));
           } else if (event.status === "ended") {
-            setLongWait((current) => (current?.toolCallId === event.toolCallId ? null : current));
+            setActiveWaits((current) => removeActiveWait(current, {
+              toolCallId,
+              ...(runId !== undefined ? { runId } : {}),
+            }));
           }
         }
         break;
@@ -3603,6 +3766,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         submissions.takeById(inFlight.promptId);
         inFlightPromptRef.current = null;
       }
+      // §10: do not clear active waits here — the abort is only confirmed
+      // when the run terminates (agent_settled / idle poll), which clears
+      // the waits it owned.
       await sendAgentCommand(sid, { type: "abort" });
     } catch (e) {
       console.error("Failed to abort:", e);
@@ -4183,7 +4349,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // which IS the session switch (ChatWindow remounts per session).
     setRecapNotices([]);
     setPendingQueuedMessages([]);
-    setLongWait(null);
+    setActiveWaits([]);
     outlineAnchorRef.current = null;
     const generation = historyLoadGenRef.current;
     const current = () => sessionIdRef.current === sid && historyLoadGenRef.current === generation;
@@ -4227,6 +4393,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (state.subagents !== undefined) setSubagents((currentSnapshots) => mergeSubagentSnapshots(currentSnapshots, state.subagents ?? []));
         if (state.planMode !== undefined) setPlanMode(state.planMode ?? null);
         applyGoalFromState(state);
+        // §10: reload / mid-wait attach restores the timer from the host
+        // instead of restarting it from zero.
+        if (state.activeWaits !== undefined) {
+          setActiveWaits((current) => restoreActiveWaits(current, state.activeWaits));
+        }
       }
     };
 
@@ -4431,7 +4602,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunning, modelNames, modelList, modelError, modelScopeWarnings, hiddenModelCount, hiddenByProvider, modelThinkingLevels, modelThinkingLevelMaps, modelRoles, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, fallbackInfo, contextUsage, tokensPerSecond, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats,
-    slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, longWait, smartTodoSignal, subagents, planMode, goal, goalLoading,
+    slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, longWait, activeWaits, smartTodoSignal, subagents, planMode, goal, goalLoading,
     notices: noticeState.visible, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection: isNew && newSessionModel === null,
     agentPhase,

@@ -13,6 +13,9 @@ function script(stop, extra = {}) {
 
 async function session(stop, { items = [{ title: "Benchmark on the board", purpose: "Know whether it is fast enough" }], settings = {} } = {}) {
   const f = await started({ judge: script(stop), settings }, GOAL, items);
+  // Onboarding always commits at least one phase node; an empty item list
+  // means "nothing open", so drop the fallback phase node.
+  if (items.length === 0) await f.tool({ op: "drop", id: "t1", rationale: "fixture: no work nodes" });
   await tick(12);
   f.setIdle(false);
   // The ledger is seeded at the first run start (held until then, see live#3).
@@ -49,7 +52,7 @@ test("continue: gaps become proposed nodes and the context is rendered from stat
   assert.match(context, /Position: t0 ".*" › t1 "Benchmark on the board"/, "where we are in the tree");
   assert.match(context, /Open nodes: t1 \(in_progress\)/);
   assert.match(context, new RegExp(`Undecided \\(accept or reject each with decide\\): ${gap.id.replace(".", "\\.")} \\(proposed\\)`));
-  assert.match(context, /Unmet requirements:\n- R1 "Must run on the Jetson"/);
+  assert.match(context, /Unmet requirements:\n- R1 "Make the detector run on the Jetson"/);
   assert.match(context, /TensorRT was never tried/, "the judge's reasoning");
   // The next action is the first gap, mechanically: no model words the overall verdict.
   assert.match(context, /Next action: "Try a TensorRT export — done when: fps with TensorRT measured on the board"/);
@@ -58,7 +61,7 @@ test("continue: gaps become proposed nodes and the context is rendered from stat
   const call = f.calls.find(c => c.kind === "stop");
   for (const label of ["Requirements ledger", "What the agent has claimed as evidence", "Task map", "Open owner decisions", "Owner messages", "Agent's final message", "===== YOUR QUESTION ====="]) assert.ok(call.user.includes(label), label);
   // The ledger reaches the stop judge as claims, not as facts.
-  assert.match(call.user, /R1 \[not yet claimed\] Must run on the Jetson — quote: "run on the Jetson"/);
+  assert.match(call.user, /R1 \[not yet claimed\] Make the detector run on the Jetson — quote: "Make the detector run on the Jetson"/);
   assert.match(call.user, /\(the agent has not claimed any requirement as met\)/);
   assert.doesNotMatch(call.user, /\[open\]/);
   assert.match(call.user, /The Jetson is 4\.7x slower, so it is not usable\. We keep x86\./);
@@ -74,7 +77,7 @@ test("owner: decisions are filed, the session settles and the human gets a displ
   const out = await f.emit("session_stop", stopEvent("Here is where we are."));
   assert.equal(out, undefined);
   const state = f.state();
-  assert.deepEqual(state.decisions.map(d => [d.question, d.status]), [["Buy the faster Orin module?", "open"]]);
+  assert.deepEqual(state.decisions.map(d => [d.question, d.status]), [["Buy the faster Orin module?", "waiting_owner"]]);
   const card = f.sent.slice(before).find(s => s.payload.customType === "smart-todo:owner");
   assert.equal(card.payload.display, true);
   assert.equal(card.payload.excludeFromContext, true);
@@ -207,6 +210,48 @@ test("an owner question is pending and the agent is asking: settle at once, neve
   await f.tool({ op: "owner", question: "Which board revision do we target", why: "Only the owner knows the fleet" });
   assert.equal(await f.emit("session_stop", stopEvent("I need your call: which board revision do we target?")), undefined);
   assert.equal(asked, 0);
+});
+
+test("a v2 snapshot loads and migrates to v3 on session_start", async () => {
+  const f = await session(() => "this is not JSON");
+  await f.tool({ op: "owner", question: "Which board revision do we target", why: "Only the owner knows the fleet" });
+  await f.slash("answer d1 Revision C");
+  await f.tool({ op: "owner", question: "Ship without the second camera?", why: "cost" });
+  assert.deepEqual(f.state().decisions.map(d => d.status), ["resolved", "waiting_owner"]);
+  const v2 = JSON.parse(JSON.stringify(f.state()));
+  for (const key of ["versions", "vision", "verifications", "authorizations", "control", "onboarding", "completion", "cycle", "obligations", "inputs", "reports", "goalId"]) delete v2[key];
+  v2.version = 2;
+  v2.decisions = v2.decisions.map(d => {
+    const base = { id: d.id, question: d.question, why: d.why, options: d.options, seq: d.seq,
+      ...(d.recommendation !== undefined ? { recommendation: d.recommendation } : {}),
+      ...(d.nodeId !== undefined ? { nodeId: d.nodeId } : {}) };
+    return d.status === "resolved" ? { ...base, status: "answered", answer: d.resolution.text } : { ...base, status: "open" };
+  });
+  f.pi.appendEntry("smart-todo-state", v2);
+  await f.emit("session_start");
+  const migrated = f.state();
+  assert.equal(migrated.version, 3);
+  assert.deepEqual(migrated.decisions.map(d => [d.id, d.status]), [["d1", "resolved"], ["d2", "waiting_owner"]]);
+  assert.equal(migrated.decisions[0].resolution.by, "owner");
+  assert.equal(migrated.decisions[0].thread.at(-1).text, "Revision C");
+  assert.equal(migrated.decisions[1].whoMustAct, "owner");
+  assert.ok(migrated.decisions[1].intentKey);
+  assert.ok(migrated.versions);
+  // The migrated waiting_owner decision still blocks the deterministic stop.
+  assert.equal(await f.emit("session_stop", stopEvent("I stop and wait.")), undefined);
+});
+
+test("a waiting_agent decision does not block the deterministic stop; the agent's turn to act", async () => {
+  const f = await session(() => "this is not JSON");
+  await f.tool({ op: "owner", question: "Which board revision do we target", why: "Only the owner knows the fleet" });
+  const clone = JSON.parse(JSON.stringify(f.state()));
+  // The owner answered, but the thread judge left the follow-up to the agent.
+  clone.decisions[0] = { ...clone.decisions[0], status: "waiting_agent", answer: "Revision C, but verify the pinout first",
+    thread: [{ seq: clone.decisions[0].seq, role: "owner", text: "Revision C, but verify the pinout first", createdAt: "" }] };
+  f.pi.appendEntry("smart-todo-state", clone);
+  await f.emit("session_start");
+  const out = await f.emit("session_stop", stopEvent("Stopping here."));
+  assert.equal(out.continue, true, "waiting_agent is the agent's work, not an owner block");
 });
 
 test("the hook is inert unless the root is in progress, and an aborted settle pass changes nothing", async () => {

@@ -1711,6 +1711,7 @@ span.linenumber {
   z-index: 1000;
   width: min(80vw, 1200px);
   max-width: calc(100vw - 16px);
+  height: 80dvh;
   max-height: 80dvh;
   overflow: hidden;
   display: flex;
@@ -1724,6 +1725,7 @@ span.linenumber {
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+  height: 80dvh;
   max-height: 80dvh;
   border-color: color-mix(in srgb, var(--border) 75%, var(--accent));
   background: var(--bg-panel);
@@ -1982,6 +1984,14 @@ span.linenumber {
 .stodo-archived-row .stodo-title { font-size: 12px; }
 .stodo-empty { padding: 10px 6px; color: var(--text-dim); font-size: 12px; }
 
+/* Smart TODO v2: owner threads, onboarding, control banner, verdict stats */
+.stodo-thread { margin-top: 6px; border-left: 2px solid var(--border); padding-left: 8px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.stodo-thread-message { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; overflow-wrap: anywhere; }
+.stodo-thread-resolution { padding: 4px 0; overflow-wrap: anywhere; }
+.stodo-onboarding { margin: 0 8px 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-panel); font-size: 12px; display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.stodo-control-banner { display: flex; align-items: center; gap: 8px; margin: 8px 8px 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+.stodo-check-stats { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; font-size: 11px; color: var(--text-dim); }
+
 /* Compact transcript notes */
 .stodo-note { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; margin-bottom: 10px; }
 .stodo-note[data-hidden="true"] { background: var(--bg-subtle); border-style: dashed; }
@@ -2018,8 +2028,8 @@ span.linenumber {
 }
 @media (max-width: 640px) {
   .stodo-scroll { max-height: 40vh; }
-  .stodo-popover { width: calc(100vw - 16px); max-height: 85dvh; }
-  .stodo-popover-panel { max-height: 85dvh; }
+  .stodo-popover { width: calc(100vw - 16px); height: 80dvh; max-height: 80dvh; }
+  .stodo-popover-panel { height: 80dvh; max-height: 80dvh; }
   .stodo-popover-panel .stodo-scroll { max-height: none; }
   .stodo-why-here { flex-basis: 100%; }
 }
