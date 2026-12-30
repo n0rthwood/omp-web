@@ -50,6 +50,8 @@ export interface JudgeMaterials {
 	docs: JudgeDoc[];
 	/** Focused kinds: the question block, rendered after the documents and never cut. */
 	question?: string;
+	/** Focused kinds: the exact ids this question asks about (requirement checks / scope). */
+	ids?: string[];
 }
 
 export interface JudgeRequest {
@@ -991,10 +993,11 @@ function parseFocused(kind: JudgeKind, text: string, materials: JudgeMaterials):
 		const parsed = read(["in_scope"]);
 		if (!parsed || !Array.isArray(parsed.in_scope)) return { ok: false, error: "invalid output" };
 		const question = typeof materials?.question === "string" ? materials.question : "";
+		const requested = Array.isArray(materials?.ids) ? new Set(materials.ids) : undefined;
 		const ids: string[] = [];
 		for (const raw of parsed.in_scope) {
 			const id = typeof raw === "string" ? raw.trim() : "";
-			if (!ID_RE.test(id) || !idKnown(id, question)) dropped.push(`in_scope: unknown id ${clip(id, 20)}`);
+			if (!ID_RE.test(id) || !(requested ? requested.has(id) : idKnown(id, question))) dropped.push(`in_scope: unknown id ${clip(id, 20)}`);
 			else if (!ids.includes(id) && ids.length < 256) ids.push(id);
 		}
 		return { ok: true, output: { in_scope: ids, reasoning: str(parsed.reasoning, 400, "reasoning") }, dropped };
@@ -1005,12 +1008,13 @@ function parseFocused(kind: JudgeKind, text: string, materials: JudgeMaterials):
 		if (parsed && !Array.isArray(parsed.checks) && typeof parsed.status === "string") parsed = { checks: [parsed] };
 		if (!parsed || !Array.isArray(parsed.checks)) return { ok: false, error: "invalid output" };
 		const question = typeof materials?.question === "string" ? materials.question : "";
+		const requested = Array.isArray(materials?.ids) ? new Set(materials.ids) : undefined;
 		const checks: Record<string, unknown>[] = [];
 		parsed.checks.forEach((raw, i) => {
 			if (!isRecord(raw)) return void dropped.push(`checks[${i}]: not an object`);
 			const id = typeof raw.id === "string" ? raw.id.trim() : "";
 			// Only a requirement that this very question asks about can be answered.
-			if (!ID_RE.test(id) || !idKnown(id, question)) return void dropped.push(`checks[${i}]: unknown id ${clip(id, 20)}`);
+			if (!ID_RE.test(id) || !(requested ? requested.has(id) : idKnown(id, question))) return void dropped.push(`checks[${i}]: unknown id ${clip(id, 20)}`);
 			if (checks.some((c) => c.id === id)) return void dropped.push(`checks[${i}]: duplicate id ${id}`);
 			const status = enumOf(raw.status, REQUIREMENT_STATUSES);
 			if (!status) return void dropped.push(`checks[${i}]: invalid status`);

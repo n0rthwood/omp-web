@@ -4,7 +4,7 @@ import {
 	BRIEF_MARK, agentReadDelivery, buildBrief, dispatchTitle, findMarker, fingerprint, htmlToText, isIncomplete, jobDeliveries, parseEnvelopes, parseReport,
 	procTarget, rewriteTaskInput, taskItems, textDeliveries, type ChildDelivery, type ChildStatus,
 } from "./dispatch";
-import { callJudge, fileTracer, redact, type JudgeDeps, type JudgeKind, type JudgeMaterials, type JudgeResult } from "./judge";
+import { buildJudgeRequest, callJudge, fileTracer, redact, type JudgeDeps, type JudgeKind, type JudgeMaterials, type JudgeResult } from "./judge";
 import { judgeQueue, type AskInfo, type JudgeTier, type JudgeJob, type JudgeOutcome, type JudgeQueue } from "./judge-queue";
 import { acceptanceOutput, judgementId, startJudgement, stopOutput, type Delivery, type Judgement, type JudgementRun, type Question } from "./questions";
 import {
@@ -61,6 +61,8 @@ interface StopMark {
 	owner?: boolean;
 	/** What the synchronous check decided on, when questions were still running at its deadline. */
 	partial?: Judgement;
+	/** Re-evaluated before a late continue: the session is waiting for the owner. */
+	ownerWait?: () => boolean;
 }
 /** How a bound child's result is held on the map. */
 type ReportState = "stored" | "incomplete" | "failed";
@@ -252,6 +254,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		let settings = withOverrides(settingsFor({ builtin }));
 		let switched: boolean | undefined;
 		let spend: Spend = { calls: 0, inputTokens: 0, outputTokens: 0 };
+		/** Session-wide token allowance admitted to in-flight judge calls (and spent by them). */
+		let budgetUsed = 0;
+		let pendingTokens = 0;
 		let epoch = 0;
 		let sessionId: string | undefined;
 		let cx: ExtensionContext | undefined;
@@ -319,7 +324,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		const enabled = () => !closed && !inert && on() && pi.getActiveTools().includes(TOOL);
 		const limits = () => ({ maxNodes: settings.maxNodes, maxDepth: settings.maxDepth });
 		const running = () => state !== undefined && state.nodes[0].status === "in_progress";
-		const judgeOn = () => settings.judgeTokenBudget > 0 && spend.inputTokens + spend.outputTokens < settings.judgeTokenBudget;
+		const judgeOn = () => settings.judgeTokenBudget > 0 && budgetUsed + pendingTokens < settings.judgeTokenBudget;
 		/** A live main-session event this instance owns. */
 		const mine = (ctx: ExtensionContext) => {
 			if (ctx.agent.kind !== "main" || inert) return false;
@@ -593,17 +598,33 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const ctx = cx;
 			const failed = (error: string): JudgeResult => ({ dropped: [], error, spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 });
 			if (!ctx) return failed("judge failed");
+			// Reserve this call's worst-case room (request + one answer + a
+			// truncation retry) before dispatch, so parallel calls cannot all
+			// spend the same session allowance. The unused part is released and
+			// the reported usage charged when the call returns.
+			let reserve = 0;
+			let result: JudgeResult | undefined;
 			try {
-				return await callJudge(judgeDeps(ctx), kind, materials, {
+				const room = outputRoom(kind);
+				reserve = buildJudgeRequest(kind, materials).bytes + room * 3 + 64;
+				if (settings.judgeTokenBudget - budgetUsed - pendingTokens < reserve) return failed("judge budget exhausted");
+				pendingTokens += reserve;
+				result = await callJudge(judgeDeps(ctx), kind, materials, {
 					models: tierModels(tier),
-					maxOutputTokens: outputRoom(kind),
+					maxOutputTokens: room,
 					thinking: tier === "fast" ? settings.judgeThinkingFast : settings.judgeThinking,
 					signal,
-					remainingBudget: settings.judgeTokenBudget - spend.inputTokens - spend.outputTokens,
+					remainingBudget: reserve,
 					trace: { tier, blocking: info?.blocking === true, queuedMs: info?.queuedMs ?? 0, ...trace },
 				});
+				return result;
 			} catch {
 				return failed("judge failed");
+			} finally {
+				if (reserve > 0) {
+					pendingTokens = Math.max(0, pendingTokens - reserve);
+					if (result) budgetUsed += result.spend.inputTokens + result.spend.outputTokens;
+				}
 			}
 		}
 
@@ -1039,6 +1060,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// task tree must not buy another judge budget.
 			const entries = ctx.sessionManager.getEntries();
 			spend = { calls: 0, inputTokens: 0, outputTokens: 0 };
+			budgetUsed = 0;
 			let counted = false;
 			for (let i = entries.length - 1; i >= 0; i--) {
 				const entry = entries[i];
@@ -1051,6 +1073,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				counted = true;
 				if (spend.timing) break;
 			}
+			budgetUsed = spend.inputTokens + spend.outputTokens;
 			persistedSpend = spendKey(spend);
 			if (!on()) {
 				// Off: remember what the journal holds, write nothing, show nothing.
@@ -1786,7 +1809,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// With no synchronous verdict, the late one is the stop decision itself: it also says whether the owner is waited for.
 			if (!at.partial && result.output.verdict === "owner") at.owner = true;
 			const safe = result.output.verdict === "continue" && !at.continued && at.stop === stopSerial && at.human === humanSerial &&
-				enabled() && running() && !active && ctx.isIdle() && stopContinues < settings.maxStopContinues && !planning(ctx);
+				enabled() && running() && !active && ctx.isIdle() && stopContinues < settings.maxStopContinues && !planning(ctx) && !(at.ownerWait?.() ?? false);
 			if (safe) {
 				// One late resume per stop.
 				at.continued = true;
@@ -1852,6 +1875,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const at: StopMark = { stop: ++stopSerial, human: humanSerial, continued: false };
 			/** The session settles and the owner is who it waits for. */
 			const ownerWaits = () => state !== undefined && (ownerPending(state) || ownerQuestion(last) !== undefined);
+			at.ownerWait = ownerWaits;
 			const owners = human.slice();
 			let run: JudgementRun | undefined;
 			// The judgement is decomposed (`questions.ts`): requirement checks and
@@ -1887,7 +1911,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					decision = decideStop(ctx, { status: "ok", result: judgementResult(run, partial, "stop", true) }, last);
 					at.continued = decision !== undefined;
 					at.ownerShown = partial.verdict === "owner";
-					at.owner = at.ownerShown;
+					at.owner = at.ownerShown || ownerWaits();
+					at.ownerWait = ownerWaits;
 				} else {
 					decision = deterministic(ctx, "judge timed out", last);
 					at.continued = decision !== undefined;

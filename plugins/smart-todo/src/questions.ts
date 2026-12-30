@@ -224,7 +224,7 @@ export function scopeOf(delivery: Delivery, judgement: string): Question | undef
 	if (requirements.length <= SCOPE_ABOVE) return undefined;
 	return {
 		key: "SCOPE", type: "scope", kind: "scope", tier: "fast", subject: "which requirements are due",
-		materials: { goal: delivery.goal, docs: delivery.docs, question: scopeQuestion(delivery, requirements, judgement) },
+		materials: { goal: delivery.goal, docs: delivery.docs, ids: requirements.map((r) => r.id), question: scopeQuestion(delivery, requirements, judgement) },
 	};
 }
 
@@ -253,7 +253,7 @@ export function requirementChecks(delivery: Delivery, due: readonly DeliveryRequ
 		const key = part.map((r) => r.id).join("+");
 		questions.push({
 			key, type: "requirement", kind: "requirement", tier: "fast", subject: part.map((r) => r.id).join(", "), ids: part.map((r) => r.id),
-			materials: { ...base, question: requirementQuestion(delivery, part, options.judgement, key) },
+			materials: { ...base, ids: part.map((r) => r.id), question: requirementQuestion(delivery, part, options.judgement, key) },
 		});
 	}
 	return questions;
@@ -486,6 +486,7 @@ export function aggregate(input: AggregateInput): Judgement {
 				const req = requirement.get(id);
 				if (!check || !req) {
 					notJudged.push(id);
+					failed.push({ question: q.key, error: `no answer for requirement ${id}` });
 					findings.push({ question: q.key, subject: id, finding: "failed", reasoning: "no answer for this requirement" });
 					continue;
 				}
