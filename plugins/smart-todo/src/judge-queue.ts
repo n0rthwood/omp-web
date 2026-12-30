@@ -3,9 +3,13 @@ import type { JudgeKind, JudgeMaterials, JudgeResult } from "./judge";
 // The judge queue (#209). Rules:
 // - Never await a provider inside a `tool_call` handler: jobs are enqueued
 //   and run on their own.
-// - Two tiers: `fast` (the synchronous stop check, the ledger) and `deep`
-//   (triage, acceptance, the stop second opinion). The host maps a tier to a
-//   model list and a thinking level.
+// - Two tiers: `fast` (scope, requirement checks, the owner-need check, the ledger)
+//   and `deep` (method audits, triage). The host maps a tier to a model list
+//   and a thinking level.
+// - A stop or acceptance judgement is DECOMPOSED (`questions.ts`): its job
+//   carries `run`, which asks the focused questions itself (in parallel, with
+//   its own caps) and returns the mechanical aggregate as one result. The
+//   queue still owns its place in the FIFO, its abort and its staleness.
 // - `enqueue` runs ONE job at a time, FIFO. `call` runs a job immediately,
 //   outside the FIFO (the stop hook and the awaited ledger update have their
 //   own deadlines and must not wait behind a slow triage).
@@ -17,18 +21,35 @@ import type { JudgeKind, JudgeMaterials, JudgeResult } from "./judge";
 
 export type TimerHandle = unknown;
 
-/** `fast`: the synchronous stop check and the ledger. `deep`: triage, acceptance, the stop second opinion. */
+/** `fast`: requirement checks, owner-need, the ledger. `deep`: method audits, triage. */
 export type JudgeTier = "fast" | "deep";
 
 /** The tier a question runs on unless the job says otherwise. */
 export function tierOf(kind: JudgeKind, tier?: JudgeTier): JudgeTier {
-	return tier ?? (kind === "stop" || kind === "ledger" ? "fast" : "deep");
+	return tier ?? (kind === "ledger" || kind === "scope" || kind === "requirement" || kind === "owner_need" || kind === "stop" ? "fast" : "deep");
+}
+
+/** What the host learns about one call besides the question. */
+export interface AskInfo {
+	/** The main agent is waiting for this call. */
+	blocking: boolean;
+	/** How long the job waited in the queue before it started. */
+	queuedMs: number;
 }
 
 export interface JudgeJob {
 	kind: JudgeKind;
-	/** Overrides the kind's default tier (the stop second opinion runs `deep`). */
+	/** Overrides the kind's default tier. */
 	tier?: JudgeTier;
+	/** The main agent waits for this job (the awaited ledger update, the stop check). */
+	blocking?: boolean;
+	/**
+	 * A decomposed judgement: called instead of `host.ask`, with the job's abort
+	 * signal. `materials()` still decides whether there is anything to ask.
+	 * Must never reject, and books the usage of its own calls: the result it
+	 * returns carries no spend.
+	 */
+	run?(signal: AbortSignal, info: AskInfo): Promise<JudgeResult>;
 	timeoutMs: number;
 	/** Built when the job starts, from the then-current state. Undefined = nothing to ask. */
 	materials(): JudgeMaterials | undefined;
@@ -44,7 +65,9 @@ export type JudgeOutcome =
 
 export interface JudgeQueueHost {
 	/** One model question. Must never reject. */
-	ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal, tier: JudgeTier): Promise<JudgeResult>;
+	ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal, tier: JudgeTier, info: AskInfo): Promise<JudgeResult>;
+	/** Clock for `queuedMs`; `Date.now` when absent. */
+	now?(): number;
 	/** Book the usage of a result that is not applied. */
 	charge(spend: JudgeResult["spend"]): void;
 	setTimeout(callback: () => void, ms: number): TimerHandle;
@@ -66,7 +89,7 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 	let generation = 0;
 	let running = 0;
 	let pumping = false;
-	const waiting: { job: JudgeJob; generation: number; done: (outcome: JudgeOutcome) => void }[] = [];
+	const waiting: { job: JudgeJob; generation: number; queuedAt: number; done: (outcome: JudgeOutcome) => void }[] = [];
 	const controllers = new Set<AbortController>();
 	let idle: (() => void)[] = [];
 
@@ -77,7 +100,15 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 		for (const resolve of waiters) resolve();
 	}
 
-	async function run(job: JudgeJob, born: number): Promise<JudgeOutcome> {
+	const clock = () => {
+		try {
+			return host.now ? host.now() : Date.now();
+		} catch {
+			return Date.now();
+		}
+	};
+
+	async function run(job: JudgeJob, born: number, queuedAt: number): Promise<JudgeOutcome> {
 		if (born !== generation) return { status: "cancelled" };
 		let materials: JudgeMaterials | undefined;
 		try {
@@ -97,7 +128,10 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 		}
 		let result: JudgeResult;
 		try {
-			result = await host.ask(job.kind, materials, controller.signal, tierOf(job.kind, job.tier));
+			const info: AskInfo = { blocking: job.blocking === true, queuedMs: Math.max(0, clock() - queuedAt) };
+			result = job.run
+				? await job.run(controller.signal, info)
+				: await host.ask(job.kind, materials, controller.signal, tierOf(job.kind, job.tier), info);
 		} catch {
 			result = { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
 		} finally {
@@ -133,7 +167,7 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 		pumping = true;
 		try {
 			for (let next = waiting.shift(); next; next = waiting.shift()) {
-				const outcome = await run(next.job, next.generation);
+				const outcome = await run(next.job, next.generation, next.queuedAt);
 				if (outcome.status === "ok") {
 					try {
 						next.job.apply?.(outcome.result);
@@ -152,13 +186,13 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 	return {
 		enqueue(job) {
 			return new Promise<JudgeOutcome>((done) => {
-				waiting.push({ job, generation, done });
+				waiting.push({ job, generation, queuedAt: clock(), done });
 				void pump();
 			});
 		},
 		async call(job) {
 			try {
-				return await run(job, generation);
+				return await run(job, generation, clock());
 			} finally {
 				settleIdle();
 			}

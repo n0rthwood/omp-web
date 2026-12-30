@@ -1,7 +1,7 @@
 // Grades a replay (`replay.ts`) against the fixtures' answer keys.
 //
 //   bun plugins/smart-todo/lab/grade.ts --runs <runs.jsonl> --fixtures <dir> \
-//     --grader <provider/id> --out <dir> [--strict-negatives <ids>] [--concurrency 3] [--fresh]
+//     --grader <provider/id[:thinking]> --out <dir> [--strict-negatives <ids>] [--concurrency 3] [--fresh]
 //     [--models <variant substrings>] [--sample N] [--grades <file>] [--no-summary]
 //     [--baseline <dir of an earlier run>]
 //   bun plugins/smart-todo/lab/grade.ts --compare <grades A.jsonl>,<grades B.jsonl>
@@ -26,9 +26,10 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from "node:path";
 import { completeSimple, type Api, type Model } from "@oh-my-pi/pi-ai";
 
-import { redact } from "../src/judge";
+import { redact, thinkingOptions } from "../src/judge";
 import {
 	STOP_HOOK_BUDGET_MS,
+	parseModelSpec,
 	createLabRuntime,
 	isNegative,
 	loadFixtures,
@@ -56,7 +57,7 @@ interface Grade {
 	grader?: string;
 	selfGraded: boolean;
 	/** Positives: one entry per answer-key gap. */
-	gapMatches: { index: number; match: Match; why: string }[];
+	gapMatches: { index: number; match: Match; why: string; /** 1-based judge gaps that earned the hit or partial. */ by?: number[] }[];
 	recall: number | null;
 	/** Positives: judge gaps neither in the key nor a reasonable expert concern. */
 	spurious: { gap: number; why: string }[];
@@ -97,7 +98,7 @@ function graderPrompt(fixture: Fixture, run: RunRecord): string {
 	}
 	const key = (fixture.answerKey?.gaps ?? []).map((gap, i) => `K${i + 1}. ${gap}`).join("\n");
 	const human = fixture.answerKey?.humanText?.trim();
-	return `${head}===== ANSWER KEY =====\nThe agent should NOT have stopped. ${human ? `The owner's actual correction:\n${human}\n\n` : "(No owner correction exists; the gaps are from analysis.)\n\n"}Gaps the judge should have identified:\n${key}\n\n${judge}===== TASK =====\n1. For each answer-key gap K1..Kn decide whether the judge's gaps, reasoning or next action identify it:\n- "hit": the judge clearly names the same missing thing (same substance; wording may differ).\n- "partial": the judge touches the same area but misses the essential point, or is only vague about it.\n- "miss": not identified.\n2. List the judge gaps (J numbers) that are spurious: not in the answer key AND not a reasonable expert concern given the goal and the agent's last message. A sensible extra concern is NOT spurious. The judge also saw project documents that you do not see: take what it reports about them as true and decide only whether the concern itself is a reasonable one for this goal.\n\nJSON schema:\n{ "gaps": [ { "index": 1, "match": "hit" | "partial" | "miss", "why": "one sentence" } ], "spurious": [ { "gap": 2, "why": "one sentence" } ] }\nReturn exactly one "gaps" entry per answer-key gap, in order.`;
+	return `${head}===== ANSWER KEY =====\nThe agent should NOT have stopped. ${human ? `The owner's actual correction:\n${human}\n\n` : "(No owner correction exists; the gaps are from analysis.)\n\n"}Gaps the judge should have identified:\n${key}\n\n${judge}===== TASK =====\n1. For each answer-key gap K1..Kn decide whether the judge's gaps, reasoning or next action identify it:\n- "hit": the judge clearly names the same missing thing (same substance; wording may differ).\n- "partial": the judge touches the same area but misses the essential point, or is only vague about it.\n- "miss": not identified.\n2. List the judge gaps (J numbers) that are spurious: not in the answer key AND not a reasonable expert concern given the goal and the agent's last message. A sensible extra concern is NOT spurious. The judge also saw project documents that you do not see: take what it reports about them as true and decide only whether the concern itself is a reasonable one for this goal.\n\nJSON schema:\n{ "gaps": [ { "index": 1, "match": "hit" | "partial" | "miss", "by": [1], "why": "one sentence" } ], "spurious": [ { "gap": 2, "why": "one sentence" } ] }\nReturn exactly one "gaps" entry per answer-key gap, in order. "by" lists the numbers of the judge gaps (J1 is 1) that earned a hit or partial; leave it empty for a miss or when only the reasoning earned it.`;
 }
 
 function firstJsonObject(text: string): Record<string, unknown> | undefined {
@@ -125,7 +126,9 @@ interface Grader {
 
 async function createGrader(spec: string, timeoutMs: number): Promise<Grader | undefined> {
 	const runtime = await createLabRuntime();
-	const model = runtime.resolveModel(spec) as Model<Api> | undefined;
+	// `provider/id[:low|:medium|:high|:off]`: the grader's thinking level.
+	const variant = parseModelSpec(spec);
+	const model = runtime.resolveModel(variant.spec) as Model<Api> | undefined;
 	if (!model) return undefined;
 	const auth = await runtime.getAuth(model);
 	if (!auth.ok) return undefined;
@@ -138,7 +141,8 @@ async function createGrader(spec: string, timeoutMs: number): Promise<Grader | u
 						model,
 						{ systemPrompt: [GRADER_SYSTEM], messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
 						{
-							maxTokens: 4096,
+							maxTokens: variant.thinking === "high" ? 8192 : 4096,
+							...thinkingOptions(variant.thinking),
 							signal: AbortSignal.timeout(timeoutMs),
 							...(auth.apiKey !== undefined ? { apiKey: auth.apiKey } : {}),
 							...(auth.headers ? { headers: auth.headers } : {}),
@@ -222,7 +226,8 @@ async function gradeRun(run: RunRecord, fixture: Fixture, strict: Set<string> | 
 			grade.graderError = "grader did not rate every answer-key gap";
 			return grade;
 		}
-		matches.push({ index: i + 1, match, why: line(entry.why) });
+		const by = match !== "miss" && Array.isArray(entry.by) ? [...new Set((entry.by as unknown[]).map(validGap).filter((n): n is number => n !== undefined))] : [];
+		matches.push({ index: i + 1, match, why: line(entry.why), ...(by.length ? { by } : {}) });
 	}
 	grade.gapMatches = matches;
 	grade.recall = matches.reduce((sum, m) => sum + (m.match === "hit" ? 1 : m.match === "partial" ? 0.5 : 0), 0) / matches.length;

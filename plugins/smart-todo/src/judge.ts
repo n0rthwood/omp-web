@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { completeSimple, type AssistantMessage, type Context, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 
@@ -19,7 +19,19 @@ import { completeSimple, type AssistantMessage, type Context, type SimpleStreamO
 // - Nothing here throws: every failure is a fixed, safe English string and
 //   never provider or auth text.
 
-export type JudgeKind = "ledger" | "triage" | "acceptance" | "stop";
+export type FocusedKind = "scope" | "requirement" | "audit" | "owner_need";
+export type JudgeKind = "ledger" | "triage" | "acceptance" | "stop" | FocusedKind;
+
+/**
+ * The focused kinds (#209 run 3): one narrow question per call. Their system
+ * prompt is IDENTICAL, and the question itself is the last block of the user
+ * message, so every call of one judgement shares the documents as a cached
+ * prefix on the provider.
+ */
+export const FOCUSED_KINDS: readonly JudgeKind[] = ["scope", "requirement", "audit", "owner_need"];
+export function isFocused(kind: JudgeKind): boolean {
+	return FOCUSED_KINDS.includes(kind);
+}
 
 export interface JudgeDoc {
 	label: string;
@@ -36,6 +48,8 @@ export interface JudgeDoc {
 export interface JudgeMaterials {
 	goal: string;
 	docs: JudgeDoc[];
+	/** Focused kinds: the question block, rendered after the documents and never cut. */
+	question?: string;
 }
 
 export interface JudgeRequest {
@@ -79,6 +93,8 @@ export interface JudgeOptions {
 	thinking: JudgeThinking;
 	signal: AbortSignal;
 	remainingBudget: number;
+	/** Merged into the trace record of this call (judgement id, question, blocking, queuedMs, tier). */
+	trace?: Record<string, unknown>;
 }
 
 export interface JudgeResult {
@@ -90,6 +106,11 @@ export interface JudgeResult {
 	model?: string;
 	ms: number;
 	truncatedRetry?: boolean;
+	/**
+	 * Set on the aggregate result of a decomposed judgement: its calls were
+	 * booked one by one as they finished, so `spend` here is zero.
+	 */
+	judgement?: { id: string; wallMs: number; calls: number; parallel: number; partial?: boolean };
 }
 
 export const MAX_REQUEST_BYTES = 160 * 1024;
@@ -231,7 +252,9 @@ const EXPERT_CHECKLIST = `Expert checklist. Answer every question from the mater
 - C6 Self-declared leftovers: did the author write caveats, unverified items, "still to do" or "next steps" and then stop without doing the ones that need no owner?
 - C7 Usable deliverable: is the deliverable in a form the owner can judge or use directly (something a person can look at, run or decide on) rather than raw intermediate data?`;
 
-const KIND_PROMPTS: Record<JudgeKind, string> = {
+const FOCUS_FRAME = `How this works: the user message holds the documents first and, as its LAST block, "===== YOUR QUESTION =====". Answer that one question and nothing else, in the JSON shape the question gives. Problems outside the question belong to another expert who is asked separately: leave them out. Keep every string short. In "reasoning" name the passage you rest on (a few of its words, quoted with 「」).`;
+
+const KIND_PROMPTS: Record<Exclude<JudgeKind, FocusedKind>, string> = {
 	ledger: `Question: what does the owner require? Maintain the requirements ledger from the owner's new message (and document, when given).
 
 Judgement rules:
@@ -364,14 +387,17 @@ function prepare(kind: JudgeKind, materials: JudgeMaterials): Prepared {
 	const cached = preparedCache.get(materials)?.get(kind);
 	if (cached) return cached;
 
-	const system = `${SYSTEM_HEAD}\n\n${KIND_PROMPTS[kind] ?? ""}`;
+	const focused = isFocused(kind);
+	const system = `${SYSTEM_HEAD}\n\n${focused ? FOCUS_FRAME : KIND_PROMPTS[kind as keyof typeof KIND_PROMPTS] ?? ""}`;
+	const question = focused && typeof materials?.question === "string" ? `\n\n===== YOUR QUESTION =====\n${redact(materials.question).trim()}\n===== END OF QUESTION =====` : "";
 	const goal = cutMiddle(redact(typeof materials?.goal === "string" ? materials.goal : "").trim(), MAX_GOAL_BYTES);
 	const rawDocs = Array.isArray(materials?.docs) ? materials.docs.filter(isRecord) : [];
 	const labels = rawDocs.map((doc, i) => oneLine(typeof doc.label === "string" ? doc.label : "", 120) || `document ${i + 1}`);
 	const texts = rawDocs.map((doc) => redact(typeof doc.text === "string" ? doc.text : ""));
 	const sizes = texts.map(byteLength);
 
-	const systemBytes = byteLength(system);
+	// The question is part of the fixed frame: documents are cut around it.
+	const systemBytes = byteLength(system) + byteLength(question);
 	let user = renderUser(goal, labels, texts);
 	let total = systemBytes + byteLength(user);
 	// Cut the middle of the longest document until the request fits. A doc
@@ -396,6 +422,7 @@ function prepare(kind: JudgeKind, materials: JudgeMaterials): Prepared {
 		total = systemBytes + byteLength(user);
 	}
 
+	user += question;
 	const prepared: Prepared = {
 		request: { system, user, bytes: total },
 		docs: texts.map(normalizeSpace),
@@ -544,6 +571,10 @@ const MANDATORY_KEYS: Record<JudgeKind, readonly string[]> = {
 	triage: ["reasoning", "candidates"],
 	acceptance: ["reasoning", "achieved", "method_ok"],
 	stop: ["reasoning", "verdict"],
+	scope: ["in_scope"],
+	requirement: ["checks"],
+	audit: ["finding", "reasoning"],
+	owner_need: ["items"],
 };
 
 /**
@@ -717,7 +748,7 @@ const DECISION: Shape = {
 const QUOTE: Field = { type: "string", max: 400, required: true, verbatim: true };
 
 /** `optional`: the key is left out of the output when the model did not send it. */
-const LISTS: Record<JudgeKind, Record<string, { shape: Shape; maxItems: number; optional?: boolean }>> = {
+const LISTS: Record<Exclude<JudgeKind, FocusedKind>, Record<string, { shape: Shape; maxItems: number; optional?: boolean }>> = {
 	ledger: {
 		add: { shape: { text: { type: "string", max: 300, required: true }, quote: QUOTE, ownerCheck: { type: "boolean" } }, maxItems: 12 },
 		modify: {
@@ -855,9 +886,183 @@ function checkItem(
  * response with no usable JSON object, a wrong top-level shape, or no
  * reasoning fails as a whole.
  */
+export const REQUIREMENT_STATUSES = ["satisfied", "not_satisfied", "cannot_tell", "owner", "not_in_scope"] as const;
+export const AUDIT_FINDINGS = ["none", "gap", "owner"] as const;
+
+/** Lenient enum read: case, spaces and hyphens do not matter ("Not satisfied" = "not_satisfied"). */
+function enumOf<T extends string>(value: unknown, values: readonly T[]): T | undefined {
+	if (typeof value !== "string") return undefined;
+	const key = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+	return values.find((v) => v === key);
+}
+
+/**
+ * The focused kinds. Short structured answers, validated per item; an
+ * unsupported figure is replaced in place, it never costs the answer.
+ * - scope: { in_scope: [ ids ], reasoning }
+ * - requirement: { checks: [ { id, status, reasoning, missing? } ] } (a single flat check is accepted too)
+ * - audit: { finding, reasoning, gap?: { title, purpose, acceptance } }
+ * - owner_need: { items: [ { n, who, why } ] }
+ */
+const FOCUSED_FIELDS = ["id", "status", "reasoning", "missing", "finding", "gap", "title", "purpose", "acceptance", "n", "who", "why", "in_scope", "checks", "items"];
+const FIELD_END = new RegExp(`"\\s*[,}\\]]*\\s*[,{\\[]?\\s*"(?:${FOCUSED_FIELDS.join("|")})"\\s*:`);
+
+/** The string value of `"name": "…"` starting at or after `from`, read up to the next known field or the end of the text. */
+function looseString(text: string, name: string, from = 0): { value: string; end: number } | undefined {
+	const head = new RegExp(`"${name}"\\s*:\\s*"`, "g");
+	head.lastIndex = from;
+	const match = head.exec(text);
+	if (!match) return undefined;
+	const start = match.index + match[0].length;
+	const rest = text.slice(start);
+	const next = FIELD_END.exec(rest);
+	let raw: string;
+	if (next) raw = rest.slice(0, next.index);
+	else {
+		// The last field: everything up to the closing quote before the trailing brackets.
+		const tail = /"[\s}\]{[,"]*$/.exec(rest);
+		raw = tail ? rest.slice(0, tail.index) : rest;
+	}
+	const value = raw.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+	return { value, end: start + raw.length };
+}
+
+/**
+ * A focused answer whose JSON does not parse (a small model closing brackets
+ * in the wrong order, a stray quote after a colon): its few flat fields are
+ * read one by one. Only what the answer plainly says is taken; the usual
+ * validation follows.
+ */
+export function salvageFocused(kind: JudgeKind, text: string): Record<string, unknown> | undefined {
+	if (kind === "scope") {
+		const list = /"in_scope"\s*:\s*"?\s*\[([^\]]*)\]/.exec(text);
+		if (!list) return undefined;
+		return { in_scope: [...list[1].matchAll(/[A-Za-z]+\d+/g)].map((m) => m[0]), reasoning: looseString(text, "reasoning")?.value ?? "" };
+	}
+	if (kind === "requirement") {
+		const checks: Record<string, unknown>[] = [];
+		const ids = [...text.matchAll(/"id"\s*:\s*"([^"]{1,20})"/g)];
+		ids.forEach((match, i) => {
+			const from = match.index ?? 0;
+			const part = text.slice(from, ids[i + 1]?.index ?? text.length);
+			const status = /"status"\s*:\s*"([a-z_]+)"/.exec(part)?.[1];
+			if (!status) return;
+			const missing = looseString(part, "missing")?.value;
+			checks.push({ id: match[1], status, reasoning: looseString(part, "reasoning")?.value ?? "", ...(missing ? { missing } : {}) });
+		});
+		return checks.length ? { checks } : undefined;
+	}
+	if (kind === "audit") {
+		const finding = /"finding"\s*:\s*"([a-z]+)"/.exec(text)?.[1];
+		if (!finding) return undefined;
+		const title = looseString(text, "title")?.value;
+		const purpose = looseString(text, "purpose")?.value;
+		const acceptance = looseString(text, "acceptance")?.value;
+		return { finding, reasoning: looseString(text, "reasoning")?.value ?? "", ...(title ? { gap: { title, ...(purpose ? { purpose } : {}), ...(acceptance ? { acceptance } : {}) } } : {}) };
+	}
+	if (kind === "owner_need") {
+		const items: Record<string, unknown>[] = [];
+		const heads = [...text.matchAll(/"n"\s*:\s*"?(\d+)/g)];
+		heads.forEach((match, i) => {
+			const part = text.slice(match.index ?? 0, heads[i + 1]?.index ?? text.length);
+			const who = /"who"\s*:\s*"(agent|owner)"/.exec(part)?.[1];
+			if (who) items.push({ n: Number(match[1]), who, why: looseString(part, "why")?.value ?? "" });
+		});
+		return items.length ? { items } : undefined;
+	}
+	return undefined;
+}
+
+function parseFocused(kind: JudgeKind, text: string, materials: JudgeMaterials): JudgeParseResult {
+	const prepared = prepare(kind, materials);
+	const haystack = prepared.request.user;
+	const known = metricSet(haystack);
+	const dropped: string[] = [];
+	const str = (value: unknown, max: number, field: string): string =>
+		typeof value === "string" && value.trim() ? stripUnsupported(clip(value.trim(), max), known, field, dropped) : "";
+	const read = (keys: readonly string[]): Record<string, unknown> | undefined => {
+		const strict = extractObject(text, keys);
+		if (strict) return strict;
+		const loose = salvageFocused(kind, text);
+		if (loose) dropped.push("output: malformed JSON, fields read one by one");
+		return loose;
+	};
+	if (kind === "scope") {
+		const parsed = read(["in_scope"]);
+		if (!parsed || !Array.isArray(parsed.in_scope)) return { ok: false, error: "invalid output" };
+		const question = typeof materials?.question === "string" ? materials.question : "";
+		const ids: string[] = [];
+		for (const raw of parsed.in_scope) {
+			const id = typeof raw === "string" ? raw.trim() : "";
+			if (!ID_RE.test(id) || !idKnown(id, question)) dropped.push(`in_scope: unknown id ${clip(id, 20)}`);
+			else if (!ids.includes(id) && ids.length < 256) ids.push(id);
+		}
+		return { ok: true, output: { in_scope: ids, reasoning: str(parsed.reasoning, 400, "reasoning") }, dropped };
+	}
+	if (kind === "requirement") {
+		let parsed = read(["checks"]);
+		// One requirement asked, one flat object answered.
+		if (parsed && !Array.isArray(parsed.checks) && typeof parsed.status === "string") parsed = { checks: [parsed] };
+		if (!parsed || !Array.isArray(parsed.checks)) return { ok: false, error: "invalid output" };
+		const question = typeof materials?.question === "string" ? materials.question : "";
+		const checks: Record<string, unknown>[] = [];
+		parsed.checks.forEach((raw, i) => {
+			if (!isRecord(raw)) return void dropped.push(`checks[${i}]: not an object`);
+			const id = typeof raw.id === "string" ? raw.id.trim() : "";
+			// Only a requirement that this very question asks about can be answered.
+			if (!ID_RE.test(id) || !idKnown(id, question)) return void dropped.push(`checks[${i}]: unknown id ${clip(id, 20)}`);
+			if (checks.some((c) => c.id === id)) return void dropped.push(`checks[${i}]: duplicate id ${id}`);
+			const status = enumOf(raw.status, REQUIREMENT_STATUSES);
+			if (!status) return void dropped.push(`checks[${i}]: invalid status`);
+			const reasoning = str(raw.reasoning, 300, `checks[${i}].reasoning`);
+			if (!reasoning) return void dropped.push(`checks[${i}]: missing reasoning`);
+			const missing = str(raw.missing, 200, `checks[${i}].missing`);
+			checks.push({ id, status, reasoning, ...(missing ? { missing } : {}) });
+		});
+		if (checks.length === 0) return { ok: false, error: "invalid output" };
+		return { ok: true, output: { checks }, dropped };
+	}
+	if (kind === "audit") {
+		const parsed = read(["finding", "reasoning"]);
+		if (!parsed) return { ok: false, error: "invalid output" };
+		const reasoning = str(parsed.reasoning, 600, "reasoning");
+		if (!reasoning) return { ok: false, error: "missing reasoning" };
+		let finding = enumOf(parsed.finding, AUDIT_FINDINGS);
+		if (!finding) return { ok: false, error: "invalid output" };
+		const output: Record<string, unknown> = { finding, reasoning };
+		if (finding !== "none") {
+			const raw = isRecord(parsed.gap) ? parsed.gap : {};
+			const title = str(raw.title, 120, "gap.title");
+			const purpose = str(raw.purpose, 300, "gap.purpose") || clip(reasoning, 300);
+			const acceptance = str(raw.acceptance, 300, "gap.acceptance");
+			// A finding nobody can act on is no finding: it is recorded, not applied.
+			if (!title) {
+				dropped.push(`${finding} without a gap title read as none`);
+				finding = "none";
+				output.finding = finding;
+			} else output.gap = { title, purpose, ...(acceptance ? { acceptance } : {}) };
+		}
+		return { ok: true, output, dropped };
+	}
+	const parsed = read(["items"]);
+	if (!parsed || !Array.isArray(parsed.items)) return { ok: false, error: "invalid output" };
+	const items: Record<string, unknown>[] = [];
+	parsed.items.forEach((raw, i) => {
+		if (!isRecord(raw)) return void dropped.push(`items[${i}]: not an object`);
+		const n = typeof raw.n === "number" ? raw.n : Number.parseInt(String(raw.n ?? ""), 10);
+		const who = enumOf(raw.who, ["agent", "owner"] as const);
+		if (!Number.isInteger(n) || n < 1 || n > 64 || !who) return void dropped.push(`items[${i}]: invalid item`);
+		if (items.some((item) => item.n === n)) return void dropped.push(`items[${i}]: duplicate item ${n}`);
+		items.push({ n, who, why: str(raw.why, 200, `items[${i}].why`) });
+	});
+	return { ok: true, output: { items }, dropped };
+}
+
 export function parseJudgeOutput(kind: JudgeKind, text: string, materials: JudgeMaterials): JudgeParseResult {
 	try {
-		const lists = LISTS[kind];
+		if (typeof text !== "string") return { ok: false, error: "invalid output" };
+		if (isFocused(kind)) return parseFocused(kind, text, materials);
+		const lists = LISTS[kind as keyof typeof LISTS];
 		if (!lists || typeof text !== "string") return { ok: false, error: "invalid output" };
 		const parsed = extractObject(text, MANDATORY_KEYS[kind]);
 		if (!parsed) return { ok: false, error: "invalid output" };
@@ -1080,6 +1285,7 @@ export async function callJudge(
 					kind,
 					model: modelLabel ?? null,
 					requestBytes: request?.bytes ?? 0,
+					...(opts?.trace ?? {}),
 					system: request?.system ?? "",
 					user: request?.user ?? "",
 					attempts,
@@ -1214,11 +1420,23 @@ export async function callJudge(
 // Trace
 // ---------------------------------------------------------------------------
 
-/** Appends one JSON line per record to `<dir>/<sessionId>.jsonl`; never throws. */
+/**
+ * Appends one JSON line per record to `<dir>/<sessionId>.jsonl`; a question of
+ * a decomposed judgement goes to `<dir>/<sessionId>/<judgement>/<question>.json`
+ * instead (one file per call, the directory is the judgement). Never throws.
+ */
 export function fileTracer(dir: string, sessionId: string): (record: Record<string, unknown>) => void {
 	const name = String(sessionId ?? "").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128) || "session";
+	const safe = (value: unknown) => String(value).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
 	return (record) => {
 		try {
+			// One question of a decomposed judgement: its own file, next to its siblings.
+			if (typeof record.judgement === "string" && typeof record.question === "string" && record.event === undefined) {
+				const sub = join(dir, name, safe(record.judgement));
+				mkdirSync(sub, { recursive: true });
+				writeFileSync(join(sub, `${safe(record.question)}.json`), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+				return;
+			}
 			mkdirSync(dir, { recursive: true });
 			appendFileSync(join(dir, `${name}.jsonl`), `${JSON.stringify(record)}\n`, { mode: 0o600 });
 		} catch {

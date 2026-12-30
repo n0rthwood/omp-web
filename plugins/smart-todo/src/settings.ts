@@ -20,14 +20,26 @@ export const USER_FILE_ENV = "OMP_WEB_SMART_TODO_FILE";
 
 export interface Settings {
 	enabled: boolean;
-	/** Deep judge: triage, acceptance and the stop second opinion. */
+	/**
+	 * Deep judge (the evaluator): the method audits of a stop or acceptance
+	 * judgement, and triage. A fallback chain tried in order; each entry is an
+	 * omp role alias or an explicit `provider/model` spec. Defaults to the omp
+	 * roles `@task` then `@default` (no concrete model IDs): in production the
+	 * aliases reuse omp's `modelRoles` config, tests pass explicit models.
+	 */
 	judgeModel: string[];
-	/** Fast judge: the synchronous stop check and the ledger. */
+	/**
+	 * Fast judge: requirement checks, the owner-need check and the ledger. Same
+	 * fallback-chain shape as `judgeModel`; defaults to the omp roles `@smol`
+	 * (omp's fast role) then `@default`.
+	 */
 	judgeModelFast: string[];
 	judgeMaxOutputTokens: number;
 	judgeThinking: JudgeThinking;
 	judgeThinkingFast: JudgeThinking;
-	stopSecondOpinion: boolean;
+	/** Focused questions in flight at once on the deep / the fast judge. */
+	judgeParallel: number;
+	judgeParallelFast: number;
 	judgeTimeoutMs: number;
 	judgeTokenBudget: number;
 	maxStopContinues: number;
@@ -36,8 +48,8 @@ export interface Settings {
 	reminders: boolean;
 }
 
-type NumberKey = "judgeMaxOutputTokens" | "judgeTimeoutMs" | "judgeTokenBudget" | "maxStopContinues" | "maxNodes" | "maxDepth";
-const NUMBER_KEYS: readonly NumberKey[] = ["judgeMaxOutputTokens", "judgeTimeoutMs", "judgeTokenBudget", "maxStopContinues", "maxNodes", "maxDepth"];
+type NumberKey = "judgeMaxOutputTokens" | "judgeTimeoutMs" | "judgeTokenBudget" | "maxStopContinues" | "maxNodes" | "maxDepth" | "judgeParallel" | "judgeParallelFast";
+const NUMBER_KEYS: readonly NumberKey[] = ["judgeMaxOutputTokens", "judgeTimeoutMs", "judgeTokenBudget", "maxStopContinues", "maxNodes", "maxDepth", "judgeParallel", "judgeParallelFast"];
 
 function integer(value: unknown, min: number, max: number): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max ? value : undefined;
@@ -87,8 +99,7 @@ export function settingsFor(layers: SettingLayers = {}): Settings {
 		judgeModelFast: pick((layer) => models(layer.judgeModelFast), models(schema.judgeModelFast.default) as string[]),
 		judgeThinking: thinking("judgeThinking"),
 		judgeThinkingFast: thinking("judgeThinkingFast"),
-		// A project may switch the second opinion off (it only costs tokens), never on.
-		stopSecondOpinion: pick((layer) => (typeof layer.stopSecondOpinion === "boolean" ? layer.stopSecondOpinion : undefined), schema.stopSecondOpinion.default) && project.stopSecondOpinion !== false,
+		// `stopSecondOpinion` (v2 run 2) is gone: the key is tolerated in every layer and ignored.
 		reminders: pick((layer) => (typeof layer.reminders === "boolean" ? layer.reminders : undefined), true) && project.reminders !== false,
 	} as Settings;
 	for (const key of NUMBER_KEYS) out[key] = number(key);

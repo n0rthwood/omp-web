@@ -51,11 +51,12 @@ test("continue: gaps become proposed nodes and the context is rendered from stat
   assert.match(context, new RegExp(`Undecided \\(accept or reject each with decide\\): ${gap.id.replace(".", "\\.")} \\(proposed\\)`));
   assert.match(context, /Unmet requirements:\n- R1 "Must run on the Jetson"/);
   assert.match(context, /TensorRT was never tried/, "the judge's reasoning");
-  assert.match(context, /Next action: "Dispatch the TensorRT export to a subagent and measure it\."/);
+  // The next action is the first gap, mechanically: no model words the overall verdict.
+  assert.match(context, /Next action: "Try a TensorRT export — done when: fps with TensorRT measured on the board"/);
   assert.match(context, /Delegate detail work with `task` and name the node in the assignment/);
   // The judge saw the full material for this one question.
   const call = f.calls.find(c => c.kind === "stop");
-  for (const label of ["Requirements ledger", "What the agent has claimed as evidence", "Task map", "Open owner decisions", "Owner messages", "Agent's last message"]) assert.ok(call.user.includes(label), label);
+  for (const label of ["Requirements ledger", "What the agent has claimed as evidence", "Task map", "Open owner decisions", "Owner messages", "Agent's final message", "===== YOUR QUESTION ====="]) assert.ok(call.user.includes(label), label);
   // The ledger reaches the stop judge as claims, not as facts.
   assert.match(call.user, /R1 \[not yet claimed\] Must run on the Jetson — quote: "run on the Jetson"/);
   assert.match(call.user, /\(the agent has not claimed any requirement as met\)/);
@@ -79,14 +80,13 @@ test("owner: decisions are filed, the session settles and the human gets a displ
   assert.equal(card.payload.excludeFromContext, true);
   assert.equal(card.options, undefined, "never starts a turn");
   assert.match(card.payload.content, /d1: "Buy the faster Orin module\?"/);
-  assert.match(card.payload.content, /options: "Buy Orin" \| "Stay on x86"/);
 });
 
 test("done, but the map still has open work: continue and ask to close or drop it with reasons", async () => {
   const f = await session(() => ({ verdict: "done", reasoning: "The requirement is met with evidence.", gaps: [], decisions: [] }));
   const out = await f.emit("session_stop", stopEvent("All done."));
   assert.equal(out.continue, true);
-  assert.match(out.additionalContext, /considers the goal done: "The requirement is met with evidence\."/);
+  assert.match(out.additionalContext, /considers the goal done: "1 requirement check and 7 method audits, each asked as its own question: 1 satisfied.*No question found work/);
   assert.match(out.additionalContext, /Open nodes: t1 \(pending\)/);
   assert.match(out.additionalContext, /Close each open node with done \{id,evidence\} or drop \{id,rationale\}/);
 });
@@ -123,8 +123,9 @@ async function timedOut(items) {
   const f = await session(() => held.promise, { items });
   const pending = f.emit("session_stop", stopEvent("Stopping here."));
   await tick();
-  // Two timers: the hook's 25 s budget and the call's own (longer) timeout.
-  assert.deepEqual([...f.timers.values()].map(t => t.delay).sort((a, b) => a - b), [25000, 120000]);
+  // The hook's 25 s budget, the owner-need mark at 17 s, one timeout per question in flight (the
+  // requirement check and the first audit, which warms the deep tier alone) and the judgement's own.
+  assert.deepEqual([...f.timers.values()].map(t => t.delay).sort((a, b) => a - b), [17000, 25000, 120000, 120000, 480000]);
   assert.equal(f.fire(t => t.delay === 25000), 1);
   const out = await pending;
   const call = f.calls.find(c => c.kind === "stop");
@@ -159,7 +160,7 @@ test("timeout without open work: settle, then resume ONCE when the late verdict 
   assert.equal(resumes[0].payload.display, true);
   assert.match(resumes[0].payload.content, /Do not stop yet/);
   assert.match(resumes[0].payload.content, /R1 is still unmet\./);
-  assert.match(resumes[0].payload.content, /Next action: "Profile first\."/);
+  assert.match(resumes[0].payload.content, /Next action: "Profile the pipeline — done when: A per-stage timing table"/);
   assert.equal(f.state().nodes.some(n => n.title === "Profile the pipeline"), true);
   // Our own resume is a prompt of the SDK's, not of the owner: no ledger update.
   const ledgers = f.calls.filter(c => c.kind === "ledger").length;

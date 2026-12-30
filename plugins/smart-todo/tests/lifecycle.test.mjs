@@ -40,7 +40,7 @@ test("real isolated AgentSession: disabled built-in is invisible; enabled, a too
     clearTimeout(timer);
     assert.equal(exitCode, 0, stderr.slice(-4000));
     const result = JSON.parse(readFileSync(resultFile, "utf8"));
-    assert.equal(result.providerCalls, 2, "exactly one continuation turn");
+    assert.equal(result.providerCalls, 3, "the judge's gap, then the undecided node, then the cap");
     // ONE ledger call reads the goal objective and the owner's first message together (live#3).
     assert.deepEqual(result.judged, ["ledger", "stop", "stop"]);
     assert.equal(result.traceLines, 3);
@@ -335,7 +335,7 @@ test("restores the selected branch only, ignores v1 and broken snapshots, keeps 
   await f.emit("agent_end", { messages: [] });
   assert.equal(f.widgets.length, writes, "no redraw without a change");
   assert.ok(f.widgets.every(([, lines, opts]) => lines === undefined || (lines.length <= 6 && opts.placement === "belowEditor")));
-  assert.match(f.statuses.at(-1)[1], /^Smart TODO 0\/2 · t0 · R 0\/0 · 0 judge calls \/ 0 tok · judge off$/);
+  assert.match(f.statuses.at(-1)[1], /^Smart TODO 0\/2 · t0 · R 0\/0 · judge 0 calls \/ 0 tok · judge off$/);
   f.entries.push({ type: "reset_boundary" });
   await f.emit("session_clear");
   assert.equal(await f.emit("before_agent_start", { reason: "prompt", prompt: "", systemPrompt: [] }), undefined);
@@ -355,7 +355,9 @@ test("judge spend is per session: a clear or a rewind does not buy a new budget"
   await f.slash("goal Make the detector run on the Jetson");
   await seedRun(f);
   const spent = f.state().spend;
-  assert.deepEqual(spent, { calls: 1, inputTokens: 100, outputTokens: 20 });
+  const { timing, ...tokens } = spent;
+  assert.deepEqual(tokens, { calls: 1, inputTokens: 100, outputTokens: 20 });
+  assert.equal(timing.byType.ledger.n, 1, "the response time is part of the account");
   f.entries.push({ type: "reset_boundary" });
   await f.emit("session_clear");
   await f.slash("goal A new map after the clear");

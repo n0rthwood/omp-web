@@ -1,4 +1,5 @@
 import type { JudgeMaterials } from "./judge";
+import type { Delivery, DeliveryRequirement } from "./questions";
 import { escapeData, lineage, openWork, renderFull, type SmartTodoNode, type SmartTodoState, type SmartTodoVerdict } from "./state";
 
 // Everything the judge and the main model read is rendered here from state
@@ -144,8 +145,8 @@ export function acceptanceMaterials(state: SmartTodoState, nodeId: string, fullR
 			{ label: subject.serves?.length ? "Requirements this node serves" : "Requirements ledger", text: ledgerText(state, subject.serves?.length ? subject.serves : undefined) },
 			{ label: "Lineage (root → parent)", text: lineageText(state, nodeId, false) },
 			{ label: "Node under judgement", text: fields.join("\n") },
-			{ label: `Report of ${nodeId}`, text: reportText(subject, fullReport) },
 			{ label: "Children of the node", text: kids.map((k) => `${k.id} [${k.status}] ${k.title}${k.evidence ? ` — evidence: ${k.evidence}` : ""}${k.report ? ` — result: ${k.report.result}` : ""}`).join("\n") || "(none)" },
+			{ label: `Report of ${nodeId}`, text: reportText(subject, fullReport) },
 		],
 	};
 }
@@ -162,6 +163,57 @@ export function stopMaterials(state: SmartTodoState, ownerMessages: readonly str
 			{ label: "Owner messages", text: ownerMessagesText(ownerMessages), quotable: true },
 			{ label: "Agent's last message", text: lastMessage.trim() || "(empty)" },
 		],
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Deliveries: what a decomposed judgement reads (`questions.ts`)
+// ---------------------------------------------------------------------------
+
+export const STOP_SUBJECT = "the agent's final message (the last document), read together with the agent-side evidence in the other documents";
+export const STOP_PURPOSE = "the owner's current request (the newest owner message, within the goal)";
+
+function openRequirements(state: SmartTodoState, only?: readonly string[]): DeliveryRequirement[] {
+	// What the newest owner statement raised is due without asking (a long ledger is scoped, see `dueRequirements`).
+	const newest = Math.max(-1, ...state.requirements.filter((r) => r.origin !== "agent").map((r) => r.source.seq));
+	return state.requirements
+		.filter((r) => r.status === "open" && (!only || only.includes(r.id)))
+		.map((r) => ({ id: r.id, text: r.text, quote: r.quote, ...(r.ownerCheck ? { ownerCheck: true } : {}), ...(r.source.seq === newest ? { recent: true } : {}) }));
+}
+
+/**
+ * The stop judgement: every question reads the owner's messages, the agent's
+ * claims, the task map and the agent's final message, in full. Only the OPEN
+ * requirements are checked. Layout shared with the lab's `fixtureToDelivery`.
+ */
+export function stopDelivery(state: SmartTodoState, ownerMessages: readonly string[], lastMessage: string): Delivery {
+	return {
+		goal: state.goal.text,
+		docs: [
+			{ label: "Owner messages", text: ownerMessagesText(ownerMessages), quotable: true },
+			{ label: "Requirements ledger", text: stopLedgerText(state) },
+			{ label: CLAIMS_LABEL, text: claimsText(state) },
+			{ label: "Task map", text: renderFull(state) },
+			{ label: "Open owner decisions", text: decisionsText(state) },
+			{ label: "Agent's final message", text: lastMessage.trim() || "(empty)" },
+		],
+		requirements: openRequirements(state),
+		subject: STOP_SUBJECT,
+		purpose: STOP_PURPOSE,
+	};
+}
+
+/** The acceptance judgement of one node: its purpose, the requirements it serves, and its full report. */
+export function acceptanceDelivery(state: SmartTodoState, nodeId: string, fullReport?: string): Delivery | undefined {
+	const materials = acceptanceMaterials(state, nodeId, fullReport);
+	const subject = node(state, nodeId);
+	if (!materials || !subject) return undefined;
+	return {
+		goal: materials.goal,
+		docs: materials.docs,
+		requirements: subject.serves?.length ? openRequirements(state, subject.serves) : [],
+		subject: `the report of node ${nodeId} (the document "Report of ${nodeId}")`,
+		purpose: `the purpose of node ${nodeId}${subject.purpose ? ` (「${subject.purpose}」)` : ""} and the requirements it serves`,
 	};
 }
 
@@ -272,13 +324,13 @@ export function waitContext(state: SmartTodoState, tally: ReportTally): string {
 }
 
 /**
- * A late second opinion that says `continue` while the session waits for the
- * owner (#209 live run, defect 2): shown, never acted on. The gaps are already
- * on the map as proposed nodes.
+ * Questions of a stop judgement that finished after the session had settled
+ * to wait for the owner and found more work (#209 live run, defect 2): shown,
+ * never acted on. The gaps are already on the map as proposed nodes.
  */
-export function secondOpinionCard(state: SmartTodoState, verdictId: string, reasoning: string): string {
+export function lateFindingsCard(state: SmartTodoState, verdictId: string, reasoning: string): string {
 	const gaps = state.nodes.filter((n) => n.verdictId === verdictId && n.status === "proposed");
-	const lines = ["[Smart TODO] Second opinion: the expert would also still do the following (not started — waiting for the owner)."];
+	const lines = ["[Smart TODO] Late findings: questions that finished after the stop check would also still have the following done (not started — waiting for the owner)."];
 	if (reasoning) lines.push(`Why: ${q(reasoning, 800)}`);
 	for (const gap of gaps.slice(0, 10)) lines.push(`- ${gap.id} ${q(gap.title, 120)}${gap.purpose ? ` — ${q(gap.purpose, 200)}` : ""}`);
 	if (gaps.length > 10) lines.push(`- (+${gaps.length - 10} more)`);

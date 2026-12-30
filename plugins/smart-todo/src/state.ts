@@ -5,6 +5,8 @@
 // rejected op leaves `prev` untouched. `applyVerdict` applies a judge output
 // PER ITEM: an invalid item is skipped and named in `dropped`, the rest lands.
 
+import { isTiming, type JudgeTiming } from "./timing";
+
 export type SmartTodoStatus = "candidate" | "proposed" | "pending" | "in_progress" | "blocked" | "completed" | "dropped";
 export type SmartTodoKind = "goal" | "subgoal" | "task";
 export type SmartTodoOrigin = "user" | "agent" | "judge" | "report";
@@ -76,6 +78,49 @@ export interface SmartTodoVerdict {
 	quotes: string[];
 	seq: number;
 	model?: string;
+	/**
+	 * A decomposed judgement (stop, acceptance): what each focused question
+	 * found. `question` is its key (R3, M2, OWN1), `subject` a requirement id
+	 * or the audit's name, `finding` a requirement status / audit finding /
+	 * agent|owner / failed|timeout|pending. Bounded (`MAX_VERDICT_FINDINGS`).
+	 */
+	findings?: SmartTodoFinding[];
+}
+
+export interface SmartTodoFinding {
+	question: string;
+	subject: string;
+	finding: string;
+	reasoning: string;
+}
+
+export const MAX_VERDICT_FINDINGS = 64;
+const MAX_FINDING_REASONING_CHARS = 400;
+
+function parseFindings(raw: unknown): SmartTodoFinding[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const out: SmartTodoFinding[] = [];
+	for (const item of raw) {
+		if (out.length >= MAX_VERDICT_FINDINGS) break;
+		if (typeof item !== "object" || item === null) continue;
+		const f = item as Record<string, unknown>;
+		if (typeof f.question !== "string" || typeof f.finding !== "string" || !f.question.trim() || !f.finding.trim()) continue;
+		out.push({
+			question: clip(f.question, 40), subject: clip(typeof f.subject === "string" ? f.subject : "", 80),
+			finding: clip(f.finding, 24), reasoning: clip(typeof f.reasoning === "string" ? f.reasoning : "", MAX_FINDING_REASONING_CHARS),
+		});
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function validFindings(raw: unknown): boolean {
+	if (raw === undefined) return true;
+	if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_VERDICT_FINDINGS) return false;
+	return raw.every((f) => typeof f === "object" && f !== null &&
+		typeof (f as SmartTodoFinding).question === "string" && [...(f as SmartTodoFinding).question].length <= 40 &&
+		typeof (f as SmartTodoFinding).subject === "string" && [...(f as SmartTodoFinding).subject].length <= 80 &&
+		typeof (f as SmartTodoFinding).finding === "string" && [...(f as SmartTodoFinding).finding].length <= 24 &&
+		typeof (f as SmartTodoFinding).reasoning === "string" && [...(f as SmartTodoFinding).reasoning].length <= MAX_FINDING_REASONING_CHARS);
 }
 
 export interface SmartTodoOwnerDecision {
@@ -107,7 +152,13 @@ export interface SmartTodoState {
 	seq: number;
 	revision: number;
 	pendingContext: boolean;
-	spend: { calls: number; inputTokens: number; outputTokens: number };
+	/**
+	 * Judge usage. `timing` (optional, bounded) is the response-time account:
+	 * total model time, the time the main agent was actually blocked, per
+	 * question type and per model histograms, the async lag and the wall-clock
+	 * of decomposed judgements (see `timing.ts`).
+	 */
+	spend: { calls: number; inputTokens: number; outputTokens: number; timing?: JudgeTiming };
 	disabled?: boolean;
 }
 
@@ -394,6 +445,11 @@ function archiveClosed(state: SmartTodoState, maxTotal: number): void {
  *  trim the oldest, keep the newest (it anchors the id sequence), then give up. */
 function ensureFits(state: SmartTodoState, limits?: Limits): void {
 	if (state.verdicts.length > MAX_VERDICTS) state.verdicts = state.verdicts.slice(-MAX_VERDICTS);
+	// Per-question findings are for the newest judgements only: older verdicts keep their conclusion and reasoning.
+	let detailed = 0;
+	for (let i = state.verdicts.length - 1; i >= 0; i--) {
+		if (state.verdicts[i].findings && ++detailed > 2) delete state.verdicts[i].findings;
+	}
 	archiveClosed(state, Math.min(HARD_MAX_NODES - ARCHIVE_NODE_MARGIN, 4 * (limits?.maxNodes ?? DEFAULT_LIMITS.maxNodes)));
 	if (state.nodes.length > HARD_MAX_NODES) fail(`map is full (${state.nodes.length} nodes): close or reject finished and undecided work`);
 	while (stateBytes(state) > MAX_STATE_BYTES) {
@@ -680,6 +736,7 @@ export function isState(data: unknown): data is SmartTodoState {
 		if (!VERDICT_KINDS.includes(raw.kind as string) || !optionalString(raw.subject, MAX_REF_CHARS) || !optionalString(raw.model, MAX_REF_CHARS)) return false;
 		if (!boundedString(raw.conclusion, MAX_VERDICT_CONCLUSION_CHARS) || !boundedString(raw.reasoning, MAX_VERDICT_REASONING_CHARS, true)) return false;
 		if (!stringList(raw.quotes, MAX_VERDICT_QUOTES, MAX_REQUIREMENT_QUOTE_CHARS) || !counter(raw.seq)) return false;
+		if (!validFindings(raw.findings)) return false;
 	}
 	if (!Array.isArray(data.decisions) || data.decisions.length > MAX_DECISIONS || !serialIds(data.decisions, /^d[1-9]\d*$/)) return false;
 	for (const raw of data.decisions as Record<string, unknown>[]) {
@@ -694,6 +751,7 @@ export function isState(data: unknown): data is SmartTodoState {
 	if (!counter(data.seq) || !counter(data.revision)) return false;
 	if (typeof data.pendingContext !== "boolean") return false;
 	if (!isPlainObject(data.spend) || !counter(data.spend.calls) || !counter(data.spend.inputTokens) || !counter(data.spend.outputTokens)) return false;
+	if (data.spend.timing !== undefined && !isTiming(data.spend.timing)) return false;
 	if (data.disabled !== undefined && typeof data.disabled !== "boolean") return false;
 	try {
 		if (stateBytes(data as unknown as SmartTodoState) > MAX_STATE_BYTES) return false;
@@ -778,6 +836,7 @@ export function chargeSpend(prev: SmartTodoState, usage: { inputTokens?: number;
 	const next = clone(prev);
 	const add = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
 	next.spend = {
+		...(next.spend.timing ? { timing: next.spend.timing } : {}),
 		calls: next.spend.calls + 1,
 		inputTokens: Math.min(Number.MAX_SAFE_INTEGER, next.spend.inputTokens + add(usage?.inputTokens)),
 		outputTokens: Math.min(Number.MAX_SAFE_INTEGER, next.spend.outputTokens + add(usage?.outputTokens)),
@@ -1742,6 +1801,7 @@ export function applyVerdict(
 	let source: { kind: SmartTodoRequirement["source"]["kind"]; ref?: string } = { kind: "owner_message" };
 	if (info.source !== undefined) source = parseSource(info.source);
 
+	const findings = parseFindings(output.findings);
 	const run = (allowCreate: boolean) => {
 		const next = clone(prev);
 		const ctx: VerdictContext = {
@@ -1762,6 +1822,7 @@ export function applyVerdict(
 			id: ctx.verdictId, kind, ...(subject !== undefined && { subject }),
 			conclusion: clip(conclusion, MAX_VERDICT_CONCLUSION_CHARS), reasoning: overallReasoning(output),
 			quotes: ctx.quotes, seq: ctx.seq, ...(model !== undefined && { model }),
+			...(findings !== undefined && { findings }),
 		});
 		return { state: commit(next, limits), applied: ctx.applied, dropped: ctx.dropped };
 	};

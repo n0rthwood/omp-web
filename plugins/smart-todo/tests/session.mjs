@@ -3,7 +3,7 @@
 // run against an agent dir that is not marked as harness-owned, and pins the
 // SDK's agent dir before the SDK is imported.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { assertIsolatedAgentDir } from "../../../lib/live-verification/harness-support.mjs";
@@ -17,6 +17,7 @@ const { SessionManager, Settings, createAgentSession } = await import("@oh-my-pi
 const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
 const { getAgentDir } = await import("@oh-my-pi/pi-utils");
 const { createSmartTodo } = await import("../src/index.ts");
+const { legacyJudge, questionOf } = await import("./legacy-judge.mjs");
 assert.equal(getAgentDir(), agentDir);
 
 const cwd = process.cwd();
@@ -27,27 +28,36 @@ const PROMPT = "Please get it going on the board, and keep x86 working while you
 // The judge: a scripted stand-in for the model call, nothing else is stubbed.
 const judged = [];
 const usage = { input: 40, output: 9, cacheRead: 0, cacheWrite: 0, totalTokens: 49, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-async function complete(_model, context) {
-  const system = context.systemPrompt.join("\n");
-  const user = context.messages[0].content;
-  const kind = system.includes("Maintain the requirements ledger") ? "ledger" : system.includes("about to stop") ? "stop" : "other";
+// A stop judgement is a set of focused questions; the script says once per judgement what it comes to.
+function script(kind, user) {
   judged.push({ kind, user });
-  let output = { reasoning: "nothing" };
   if (kind === "ledger") {
     const add = [];
     if (user.includes("Goal objective (the owner's words)")) add.push({ text: "The detector runs on the Jetson", quote: "run on the Jetson" });
     if (user.includes("keep x86 working")) add.push({ text: "x86 must keep working", quote: "keep x86 working" });
-    output = { reasoning: "What the owner asked for.", add, modify: [], waive: [], answers: [] };
+    return { reasoning: "What the owner asked for.", add, modify: [], waive: [], answers: [] };
   }
   if (kind === "stop") {
     const first = judged.filter(j => j.kind === "stop").length === 1;
-    output = first
+    return first
       ? { verdict: "continue", reasoning: "Nothing was run on the board yet.", gaps: [], decisions: [], next: "Run the detector on the board." }
       : { verdict: "done", reasoning: "Nothing further can be established in this fixture.", gaps: [], decisions: [] };
   }
-  return { role: "assistant", content: [{ type: "text", text: JSON.stringify(output) }], api: "stub", provider: "stub", model: "judge", usage, stopReason: "stop", timestamp: Date.now() };
+  return { reasoning: "nothing" };
 }
-const deps = { complete, resolveModel: spec => (spec === "@judge" ? { provider: "stub", id: "judge" } : undefined), getAuth: async () => ({ ok: true, apiKey: "test-only" }) };
+const answer = legacyJudge(script);
+const questions = [];
+async function complete(_model, context) {
+  const system = context.systemPrompt.join("\n");
+  const user = context.messages[0].content;
+  const question = questionOf(user);
+  if (question) questions.push(question);
+  const kind = system.includes("Maintain the requirements ledger") ? "ledger" : question ? question.type : "other";
+  const output = await answer(kind, user, {});
+  return { role: "assistant", content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }], api: "stub", provider: "stub", model: "judge", usage, stopReason: "stop", timestamp: Date.now() };
+}
+// Default settings resolve the tiers via the omp roles @task (deep) / @smol (fast), then @default.
+const deps = { complete, resolveModel: spec => (["@task", "@smol", "@default", "@judge"].includes(spec) ? { provider: "stub", id: "judge" } : undefined), getAuth: async () => ({ ok: true, apiKey: "test-only" }) };
 
 async function start(options = {}, sessionManager = SessionManager.inMemory(cwd), extension = true) {
   const settings = await Settings.loadIsolated({ cwd, agentDir, inMemory: true });
@@ -112,7 +122,8 @@ await off.dispose();
 calls.length = 0;
 
 // 2. Enabled through the user file under the agent dir.
-writeFileSync(join(agentDir, "omp-web-smart-todo.json"), JSON.stringify({ enabled: true }));
+// Two continuations at most: the judge's gap, then "the map still has open work" (see step 3).
+writeFileSync(join(agentDir, "omp-web-smart-todo.json"), JSON.stringify({ enabled: true, maxStopContinues: 2 }));
 const manager = SessionManager.create(cwd);
 const session = await start({}, manager);
 assert.equal(session.getActiveToolNames().includes("smart_todo"), true);
@@ -138,7 +149,10 @@ await session.waitForIdle();
 await Promise.all(sends);
 await until(() => latest(session)?.requirements.length === 2, "the ledger seeded from the goal objective and the human prompt");
 assert.equal(judged.filter(j => j.kind === "ledger").length, 1, "one ledger call for the goal objective and the first owner message");
-assert.equal(calls.length, 2, `provider calls: ${calls.length}`);
+// A `continue` always names its work: the gap is a proposed node. The second judgement finds nothing
+// more, but the node is still undecided, so the hook asks once more to decide it; then the cap settles.
+assert.equal(calls.length, 3, `provider calls: ${calls.length}`);
+assert.ok(calls[2].some(m => m.includes("the map still has open work")));
 assert.equal(calls[0].some(m => m.includes("Do not stop yet")), false);
 const continued = calls[1].find(m => m.includes("Do not stop yet"));
 assert.ok(continued, "the continuation context reached the model");
@@ -155,14 +169,33 @@ assert.ok(judged.find(j => j.kind === "stop").user.includes("Inspection noted.")
 assert.equal(session.sessionManager.getBranch().some(e => e.customType === "session-stop-continuation"), true);
 assert.equal(session.isStreaming, false);
 const spend = state.spend;
-assert.equal(spend.calls, 3);
+// One ledger call, and two stop judgements of nine questions each (two requirement checks, seven audits).
+assert.equal(questions.length, 18);
+assert.equal(spend.calls, 19);
+assert.equal(spend.timing.judgement.n, 2);
 
 // 4. The trace: one JSON line per judge call, for this session.
 const traceFile = join(process.env.SMART_TODO_TRACE_DIR, `${session.sessionId}.jsonl`);
 assert.ok(existsSync(traceFile), traceFile);
 const trace = readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
-assert.deepEqual(trace.map(t => t.kind).sort(), ["ledger", "stop", "stop"]);
-assert.ok(trace.every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1));
+// The single calls and the events (a judgement finished, a verdict applied) are lines;
+// each focused question is its own file under the judgement's id.
+assert.deepEqual(trace.filter(t => !t.event).map(t => t.kind), ["ledger"]);
+assert.ok(trace.filter(t => !t.event).every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1 && t.blocking === false && t.tier === "fast"), "the seed ledger call runs beside the first turn: nobody waited for it");
+assert.equal(trace.filter(t => t.event === "judgement").length, 2);
+const judgementDirs = readdirSync(join(process.env.SMART_TODO_TRACE_DIR, session.sessionId));
+assert.equal(judgementDirs.length, 2);
+for (const dir of judgementDirs) {
+  const files = readdirSync(join(process.env.SMART_TODO_TRACE_DIR, session.sessionId, dir)).sort();
+  assert.deepEqual(files, ["M1.json", "M2.json", "M3.json", "M4.json", "M5.json", "M6.json", "M7.json", "R1.json", "R2.json"]);
+  const one = JSON.parse(readFileSync(join(process.env.SMART_TODO_TRACE_DIR, session.sessionId, dir, "M1.json"), "utf8"));
+  assert.equal(one.judgement, dir);
+  assert.equal(one.question, "M1");
+  assert.equal(one.of, "stop");
+  assert.equal(one.blocking, true);
+  assert.equal(typeof one.ms, "number");
+  assert.equal(typeof one.queuedMs, "number");
+}
 
 // 5. Reload: a new process-level session over the same journal rebuilds the
 //    map, the ledger, the verdicts and the spend from the branch.
@@ -183,7 +216,8 @@ assert.deepEqual(reopened.sessionManager.getBranch().filter(e => e.customType ==
 assert.deepEqual(view.details.spend, spend);
 const added = await reopened.getToolByName("smart_todo").execute("add", { op: "add", title: "Run the detector on the board", serves: ["R1"] });
 assert.equal(added.isError, undefined, JSON.stringify(added.content));
-assert.equal(added.details.nodes.at(-1).id, "t1");
+// t1 is the gap the first stop judgement proposed.
+assert.equal(added.details.nodes.at(-1).id, "t2");
 await reopened.dispose();
 
 // 6. No tools preset: the SDK loads no inline extension. Subagent: no tool, no entry.

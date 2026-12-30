@@ -27,6 +27,8 @@ import { SessionOutline } from "./SessionOutline";
 import type { SidePanelDialogRequest, SidePanelDialogResponder } from "./AskDialogContent";
 import { ChatInput, resolveImageMimeType, type ChatInputHandle } from "./ChatInput";
 import { ExtensionStatusBar } from "./ExtensionStatusBar";
+import { SmartTodoPanel, useSmartTodoState } from "./SmartTodoPanel";
+import { newestSmartTodoMessage } from "@/lib/smart-todo-model";
 import { ProviderStatusStrip } from "./ProviderStatusStrip";
 import { OmpWordmark } from "./OmpWordmark";
 import { useI18n } from "@/hooks/useI18n";
@@ -640,8 +642,29 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     />
   );
 
-  const aboveEditorWidgets = extensionWidgets.filter((widget) => widget.placement !== "belowEditor");
-  const belowEditorWidgets = extensionWidgets.filter((widget) => widget.placement === "belowEditor");
+  // #209: the session's Smart TODO panel. Its state is the journal's newest
+  // state entry (GET /api/sessions/[id]/smart-todo); the plugin's widget and
+  // status text plus the newest card in the transcript only tell it WHEN to
+  // refetch. The newest projection among the loaded messages is the fallback
+  // for a remote that predates the route.
+  const smartTodoSessionId = session?.id ?? sessionIdRef.current ?? null;
+  const smartTodoNewest = useMemo(() => newestSmartTodoMessage(messages), [messages]);
+  const smartTodoWidgetText = extensionWidgets.find((widget) => widget.key === SMART_TODO_UI_KEY)?.lines.join("\n") ?? "";
+  const smartTodoStatusText = extensionStatuses.find((status) => status.key === SMART_TODO_UI_KEY)?.text ?? "";
+  const smartTodoModel = useSmartTodoState({
+    sessionId: smartTodoSessionId,
+    signal: `${smartTodoWidgetText}\u0000${smartTodoStatusText}\u0000${smartTodoNewest?.index ?? -1}`,
+    active: sessionBusy,
+    fallback: smartTodoNewest?.details,
+  });
+  const prefillComposer = useCallback((text: string) => {
+    chatInputRef?.current?.prependText(text);
+  }, [chatInputRef]);
+  // The panel replaces the plugin's plain-text widget; without a panel (no
+  // state yet) the widget stays as the only surface.
+  const shownWidgets = smartTodoModel ? extensionWidgets.filter((widget) => widget.key !== SMART_TODO_UI_KEY) : extensionWidgets;
+  const aboveEditorWidgets = shownWidgets.filter((widget) => widget.placement !== "belowEditor");
+  const belowEditorWidgets = shownWidgets.filter((widget) => widget.placement === "belowEditor");
 
   // Provider status sits directly above the composer in both layouts. The
   // shell owns the poll, so a session switch (this component is re-keyed)
@@ -1323,6 +1346,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
           }}
         >
           <div style={{ maxWidth: 820, margin: "0 auto" }}>
+            {smartTodoModel && <SmartTodoPanel model={smartTodoModel} onPrefill={prefillComposer} />}
             <ExtensionWidgets widgets={belowEditorWidgets} />
           </div>
         </div>
@@ -1342,6 +1366,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     </div>
   );
 }
+
+/** The Smart TODO plugin's `setWidget` / `setStatus` key. */
+const SMART_TODO_UI_KEY = "smart-todo";
 
 function ExtensionWidgets({ widgets }: { widgets: Array<{ key: string; lines: string[] }> }) {
   if (widgets.length === 0) return null;

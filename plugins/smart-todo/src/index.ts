@@ -4,18 +4,20 @@ import {
 	BRIEF_MARK, agentReadDelivery, buildBrief, dispatchTitle, findMarker, fingerprint, htmlToText, isIncomplete, jobDeliveries, parseEnvelopes, parseReport,
 	procTarget, rewriteTaskInput, taskItems, textDeliveries, type ChildDelivery, type ChildStatus,
 } from "./dispatch";
-import { callJudge, fileTracer, redact, resolveJudgeModel, type JudgeDeps, type JudgeKind, type JudgeMaterials, type JudgeResult } from "./judge";
-import { judgeQueue, type JudgeTier, type JudgeJob, type JudgeOutcome, type JudgeQueue } from "./judge-queue";
+import { callJudge, fileTracer, redact, type JudgeDeps, type JudgeKind, type JudgeMaterials, type JudgeResult } from "./judge";
+import { judgeQueue, type AskInfo, type JudgeTier, type JudgeJob, type JudgeOutcome, type JudgeQueue } from "./judge-queue";
+import { acceptanceOutput, judgementId, startJudgement, stopOutput, type Delivery, type Judgement, type JudgementRun, type Question } from "./questions";
 import {
-	acceptanceMaterials, actionable, continueContext, ledgerMaterials, ledgerView, ownerCard, ownerPending, positionLine, reportLines, reportsLabel, secondOpinionCard,
-	stopMaterials, triageMaterials, verdictCard, waitContext,
+	acceptanceDelivery, actionable, continueContext, lateFindingsCard, ledgerMaterials, ledgerView, ownerCard, ownerPending, positionLine, reportLines, reportsLabel,
+	stopDelivery, triageMaterials, verdictCard, waitContext,
 	MAX_OWNER_MESSAGES_BYTES, type ContinueReason, type ReportTally,
 } from "./render";
 import { loadSettings, settingsFor, type Settings } from "./settings";
 import {
 	applyReport, applyVerdict, chargeSpend, completionBlockers, escapeData, isState, lineage, mutate, parameters, recap, registerDispatch, syncGoal, uiProjection,
-	type SmartTodoState,
+	type SmartTodoState, type SmartTodoVerdictKind,
 } from "./state";
+import { addCalls, addJudgement, addLag, isTiming, timingLine, timingReport, type CallTiming } from "./timing";
 
 // Smart TODO v2 extension wiring (#209).
 //
@@ -37,19 +39,28 @@ const DISPATCH = "smart-todo-dispatch";
 const KEY = "smart-todo";
 const TOOL = "smart_todo";
 const STOP_BUDGET_MS = 25_000;
+/** Inside the stop budget: when the gaps found so far are sorted into the agent's and the owner's, stragglers or not. */
+const STOP_OWNER_NEED_AFTER_MS = 17_000;
+/** A decomposed judgement may run this many question timeouts long before the queue gives up on it. */
+const JUDGEMENT_TIMEOUT_FACTOR = 4;
+/** The queue only needs "there is something to ask" from a decomposed job. */
+const DECOMPOSED: JudgeMaterials = { goal: "", docs: [] };
 /** One stop: which stop and human turn it belongs to, and whether it was already continued or resumed. */
 interface StopMark {
 	stop: number;
 	human: number;
 	continued: boolean;
-	/** The fast judge already showed the owner card for this stop. */
+	/** The synchronous check already showed the owner card for this stop. */
 	ownerShown?: boolean;
 	/**
-	 * The session settled to wait for the owner (the fast verdict was `owner`,
-	 * or the fallback found an open owner decision or an owner question): the
-	 * deep second opinion may add to the map but never resumes the run.
+	 * The session settled to wait for the owner (the synchronous verdict was
+	 * `owner`, or the fallback found an open owner decision or an owner
+	 * question): questions that finish late may add to the map but never
+	 * resume the run.
 	 */
 	owner?: boolean;
+	/** What the synchronous check decided on, when questions were still running at its deadline. */
+	partial?: Judgement;
 }
 /** How a bound child's result is held on the map. */
 type ReportState = "stored" | "incomplete" | "failed";
@@ -151,7 +162,8 @@ export function ownerQuestion(last: string): string | undefined {
 
 function isSpend(value: unknown): value is Spend {
 	if (!isRecord(value)) return false;
-	return [value.calls, value.inputTokens, value.outputTokens].every((v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
+	return [value.calls, value.inputTokens, value.outputTokens].every((v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0) &&
+		(value.timing === undefined || isTiming(value.timing));
 }
 
 function isOpen(node: SmartTodoState["nodes"][number]) {
@@ -336,7 +348,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				const used = spend.inputTokens + spend.outputTokens;
 				const note = settings.judgeTokenBudget === 0 ? "judge off" : used >= settings.judgeTokenBudget ? "judge budget reached" : judgeNote;
 				const reports = reportsLabel(tally(ctx));
-				label = `Smart TODO ${done}/${total} · ${focus ?? "t0"} · R ${met}/${state.requirements.length}${reports ? ` · ${reports}` : ""} · ${spend.calls} judge calls / ${used} tok${judgeModel ? ` · ${judgeModel}` : ""}${note ? ` · ${note}` : ""}`;
+				label = `Smart TODO ${done}/${total} · ${focus ?? "t0"} · R ${met}/${state.requirements.length}${reports ? ` · ${reports}` : ""} · ${timingLine(spend.calls, spend.timing)} / ${used} tok${judgeModel ? ` · ${judgeModel}` : ""}${note ? ` · ${note}` : ""}`;
 				lines = lineage(state, focus ?? "t0").map((n) => `${n.id}  ${n.title.slice(0, 100).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ")}`);
 				if (lines.length > 5) lines.splice(1, lines.length - 5);
 				lines.push(`${done}/${total} closed · ${undecided} undecided · ${state.requirements.length - met} requirements open${decisions ? ` · ${decisions} owner decision${decisions === 1 ? "" : "s"}` : ""}${reports ? ` · ${reports}` : ""}`);
@@ -348,7 +360,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			widget = text;
 		}
 
+		// The account entry carries the token account only (it is written without a revision, often);
+		// the response times travel with the state entries.
 		const spendKey = (value: Spend) => `${value.calls}/${value.inputTokens}/${value.outputTokens}`;
+		const account = (value: Spend) => ({ calls: value.calls, inputTokens: value.inputTokens, outputTokens: value.outputTokens });
 
 		// -----------------------------------------------------------------
 		// Bound dispatches and their reports
@@ -420,7 +435,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		// small account entry or memory only: `rebuild` reads the newest account
 		// and re-injects the context after a reload anyway.
 		function save(ctx: ExtensionContext, next: SmartTodoState) {
-			const same = next.spend.calls === spend.calls && next.spend.inputTokens === spend.inputTokens && next.spend.outputTokens === spend.outputTokens;
+			const same = next.spend.calls === spend.calls && next.spend.inputTokens === spend.inputTokens && next.spend.outputTokens === spend.outputTokens && next.spend.timing === spend.timing;
 			const value = same ? next : { ...next, spend };
 			if (value !== state) {
 				const key = spendKey(value.spend);
@@ -429,7 +444,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					persistedRevision = value.revision;
 					persistedSpend = key;
 				} else if (key !== persistedSpend) {
-					pi.appendEntry(ACCOUNT, value.spend);
+					pi.appendEntry(ACCOUNT, account(value.spend));
 					persistedSpend = key;
 				}
 				state = value;
@@ -441,25 +456,46 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 		}
 
-		/** Book judge usage. With a map it is `chargeSpend` on the state; without one, a bare account entry. */
-		function book(ctx: ExtensionContext, delta: JudgeResult["spend"], persist: boolean) {
-			if (!delta.calls) return;
+		/**
+		 * Book judge usage, and with `calls` the response time of each call
+		 * (`spend.timing`). With a map it is `chargeSpend` on the state; without
+		 * one, a bare account entry.
+		 */
+		function book(ctx: ExtensionContext, delta: JudgeResult["spend"], persist: boolean, calls: readonly CallTiming[] = []) {
+			if (!delta.calls && calls.length === 0) return;
+			if (calls.length > 0) spend = { ...spend, timing: addCalls(spend.timing, calls) };
 			if (state) {
-				let next = state;
+				let next: SmartTodoState = { ...state, spend };
 				for (let i = 0; i < delta.calls; i++) next = chargeSpend(next, i === 0 ? delta : {});
 				spend = next.spend;
 				if (persist) save(ctx, next);
 			} else {
 				spend = {
+					...spend,
 					calls: spend.calls + delta.calls,
 					inputTokens: spend.inputTokens + delta.inputTokens,
 					outputTokens: spend.outputTokens + delta.outputTokens,
 				};
-				if (persist) {
-					pi.appendEntry(ACCOUNT, spend);
-					persistedSpend = spendKey(spend);
-				}
+				if (persist) persistAccount();
 			}
+		}
+
+		function persistAccount() {
+			if (spendKey(spend) === persistedSpend) return;
+			pi.appendEntry(ACCOUNT, account(spend));
+			persistedSpend = spendKey(spend);
+		}
+
+		/** The main agent was held up for `ms` (an awaited ledger update, a synchronous stop check). */
+		function held(ms: number) {
+			if (ms > 0) spend = { ...spend, timing: addCalls(spend.timing, [], ms) };
+		}
+
+		/** A line for the trace about something that is not a model call (a verdict applied, a judgement finished). */
+		function traceEvent(ctx: ExtensionContext, record: Record<string, unknown>) {
+			const traceDir = process.env.SMART_TODO_TRACE_DIR;
+			if (!traceDir) return;
+			fileTracer(traceDir, sessionId ?? ctx.sessionManager.getSessionId())({ ts: new Date(now()).toISOString(), ...record });
 		}
 
 		// -----------------------------------------------------------------
@@ -517,7 +553,15 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 
 		function showCard() {
 			if (!state) return;
-			send(`rev ${state.revision} · ${recap(state)}`, false);
+			// The response-time account is for the owner: it is display-only, never model context.
+			// Which question said what in the newest judgement that recorded it (decisive answers first).
+			const judged = [...state.verdicts].reverse().find((v) => v.findings?.length);
+			const findings = judged?.findings?.slice(0, 12).map((f) => `  ${f.question} ${f.finding}${f.reasoning ? ` — ${f.reasoning.slice(0, 160)}` : ""}`) ?? [];
+			send([
+				`rev ${state.revision} · ${recap(state)}`,
+				...(judged ? ["", `${judged.id} (${judged.kind}) by question:`, ...findings, ...((judged.findings?.length ?? 0) > 12 ? [`  (+${(judged.findings?.length ?? 0) - 12} more)`] : [])] : []),
+				...(spend.calls > 0 ? ["", ...timingReport(spend.calls, spend.timing)] : []),
+			].join("\n"), false);
 		}
 
 		// -----------------------------------------------------------------
@@ -535,42 +579,90 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			};
 		}
 
-		// Two tiers (#209 lab run 2). The fast list answers inside the stop hook's
-		// 25 s and maintains the ledger; the deep list judges reports and gives
-		// the stop second opinion. The fast list falls back to the deep one, so a
-		// host that configured only `judgeModel` keeps a working stop check.
+		// Two tiers. The fast list answers the requirement checks and the
+		// owner-need check of a judgement and maintains the ledger; the deep list
+		// (the evaluator) answers the method audits and triage. The fast list
+		// falls back to the deep one, so a host that configured only `judgeModel`
+		// keeps a working stop check. No path needs a frontier model.
 		const tierModels = (tier: JudgeTier) => (tier === "fast" ? [...settings.judgeModelFast, ...settings.judgeModel] : settings.judgeModel);
 
-		/** `provider/id` the tier would call right now; undefined when nothing resolves. */
-		async function tierLabel(ctx: ExtensionContext, tier: JudgeTier): Promise<string | undefined> {
-			try {
-				return (await resolveJudgeModel(judgeDeps(ctx), tierModels(tier)))?.label;
-			} catch {
-				return undefined;
-			}
-		}
+		/** Output room per kind: a narrow question gets a short answer (plus the model's thinking, which counts as output). */
+		const outputRoom = (kind: JudgeKind) => Math.min(settings.judgeMaxOutputTokens, kind === "requirement" ? 1536 : kind === "owner_need" || kind === "scope" ? 2048 : settings.judgeMaxOutputTokens);
 
-		async function ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal, tier: JudgeTier = "deep"): Promise<JudgeResult> {
+		async function ask(kind: JudgeKind, materials: JudgeMaterials, signal: AbortSignal, tier: JudgeTier = "deep", info?: AskInfo, trace: Record<string, unknown> = {}): Promise<JudgeResult> {
 			const ctx = cx;
 			const failed = (error: string): JudgeResult => ({ dropped: [], error, spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 });
 			if (!ctx) return failed("judge failed");
 			try {
 				return await callJudge(judgeDeps(ctx), kind, materials, {
 					models: tierModels(tier),
-					maxOutputTokens: settings.judgeMaxOutputTokens,
+					maxOutputTokens: outputRoom(kind),
 					thinking: tier === "fast" ? settings.judgeThinkingFast : settings.judgeThinking,
 					signal,
 					remainingBudget: settings.judgeTokenBudget - spend.inputTokens - spend.outputTokens,
+					trace: { tier, blocking: info?.blocking === true, queuedMs: info?.queuedMs ?? 0, ...trace },
 				});
 			} catch {
 				return failed("judge failed");
 			}
 		}
 
+		/**
+		 * A decomposed judgement (`questions.ts`): the focused questions of one
+		 * delivery, asked in parallel under the configured caps. Every call is
+		 * booked (usage and response time) the moment it finishes, so a judgement
+		 * that goes stale has still paid for what it asked.
+		 */
+		function judge(delivery: Delivery, signal: AbortSignal, info: AskInfo, of: "stop" | "acceptance", options: { ownerNeedAfterMs?: number } = {}): JudgementRun {
+			const id = judgementId();
+			const live = judging.alive;
+			const run = startJudgement(delivery, {
+				async ask(question: Question, questionSignal: AbortSignal, queued) {
+					const result = await ask(question.kind, question.materials, questionSignal, question.tier, { blocking: info.blocking, queuedMs: info.queuedMs + queued.queuedMs }, { judgement: id, question: question.key, of });
+					// A session that was switched away or shut down has no journal left to book into.
+					if (live.on && !closed && cx && result.spend.calls > 0) book(cx, result.spend, false, [{ type: question.type, ...(result.model ? { model: result.model } : {}), ms: result.ms }]);
+					return result;
+				},
+				now,
+				setTimeout: (callback, ms) => (cx ? cx.setTimeout(callback, ms) : setTimeout(callback, ms)),
+				clearTimer: (timer) => (cx ? cx.clearTimer(timer as Parameters<ExtensionContext["clearTimer"]>[0]) : clearTimeout(timer as Parameters<typeof clearTimeout>[0])),
+			}, {
+				id, signal, timeoutMs: settings.judgeTimeoutMs, warm: true,
+				parallel: { fast: settings.judgeParallelFast, deep: settings.judgeParallel },
+				...(options.ownerNeedAfterMs !== undefined ? { ownerNeedAfterMs: options.ownerNeedAfterMs } : {}),
+			});
+			void run.done.then(() => {
+				const timing = run.timing();
+				if (live.on && !closed && cx) {
+					spend = { ...spend, timing: addJudgement(spend.timing, timing.wallMs, timing.parallel) };
+					// Usage of a judgement nobody applies (stale, cancelled) must still reach the journal.
+					if (state) save(cx, { ...state, spend });
+					else persistAccount();
+					traceEvent(cx, { event: "judgement", kind: of, judgement: id, wallMs: timing.wallMs, calls: timing.calls, parallel: timing.parallel, blocking: info.blocking, questions: run.questions.length });
+				}
+			}, () => {});
+			return run;
+		}
+
+		/** One result for the queue from a judgement: the mechanical aggregate as the output, no spend (booked per call). */
+		function judgementResult(run: JudgementRun, judgement: Judgement, of: "stop" | "acceptance", partial = false): JudgeResult {
+			const timing = run.timing();
+			const output = of === "stop" ? stopOutput(judgement) : acceptanceOutput(judgement);
+			return {
+				...(output ? { output } : { error: judgement.failed[0]?.error ?? "judge failed" }),
+				dropped: judgement.failed.map((f) => `question ${f.question}: ${f.error}`),
+				spend: { calls: 0, inputTokens: 0, outputTokens: 0 },
+				...(timing.models.length ? { model: timing.models.join(" + ") } : {}),
+				ms: timing.wallMs,
+				judgement: { id: run.id, wallMs: timing.wallMs, calls: timing.calls, parallel: timing.parallel, ...(partial ? { partial: true } : {}) },
+			};
+		}
+
 		function makeQueue(): { queue: JudgeQueue; alive: { on: boolean } } {
 			const alive = { on: true };
 			const queue = judgeQueue({
 				ask,
+				now,
 				// A discarded result still cost tokens. A result of a session that
 				// was switched away or shut down has no journal left to book into.
 				charge(delta) {
@@ -589,16 +681,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			dropped: string[];
 		}
 
-		/** Charge and apply one fresh result in a single journal write. */
-		function land(ctx: ExtensionContext, kind: JudgeKind, result: JudgeResult, meta: { subject?: string; source?: { kind: "goal" | "owner_message" | "document" } }): Landed | undefined {
-			book(ctx, result.spend, false);
+		/** Charge and apply one fresh result in a single journal write. `lagMs`: report captured → now (async verdicts). */
+		function land(ctx: ExtensionContext, kind: SmartTodoVerdictKind, result: JudgeResult, meta: { subject?: string; source?: { kind: "goal" | "owner_message" | "document" }; lagMs?: number }): Landed | undefined {
+			// A decomposed judgement booked its calls one by one; a single call is booked here.
+			book(ctx, result.spend, false, result.judgement || result.spend.calls === 0 ? [] : [{ type: kind, ...(result.model ? { model: result.model } : {}), ms: result.ms }]);
+			if (meta.lagMs !== undefined) {
+				spend = { ...spend, timing: addLag(spend.timing, meta.lagMs) };
+				traceEvent(ctx, { event: "applied", kind, lagMs: meta.lagMs, ...(meta.subject ? { subject: meta.subject } : {}), ...(result.judgement ? { judgement: result.judgement.id, wallMs: result.judgement.wallMs, calls: result.judgement.calls, parallel: result.judgement.parallel } : { wallMs: result.ms, calls: result.spend.calls, parallel: 1 }), blocking: false });
+			}
 			if (result.model) judgeModel = result.model;
 			judgeNote = result.error;
 			if (!state) {
-				if (result.spend.calls) {
-					pi.appendEntry(ACCOUNT, spend);
-					persistedSpend = spendKey(spend);
-				}
+				persistAccount();
 				return undefined;
 			}
 			if (!result.output) {
@@ -607,7 +701,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 			let out: ReturnType<typeof applyVerdict>;
 			try {
-				out = applyVerdict(state, kind, result.output, { ...(result.model ? { model: result.model } : {}), ...meta }, limits());
+				out = applyVerdict(state, kind, result.output, { ...(result.model ? { model: result.model } : {}), ...(meta.subject ? { subject: meta.subject } : {}), ...(meta.source ? { source: meta.source } : {}) }, limits());
 			} catch {
 				judgeNote = "verdict not applicable";
 				save(ctx, { ...state, spend });
@@ -618,7 +712,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			return verdictId ? { verdictId, applied: out.applied, dropped: [...result.dropped, ...out.dropped] } : undefined;
 		}
 
-		function landAndAnnounce(ctx: ExtensionContext, kind: JudgeKind, result: JudgeResult, meta: Parameters<typeof land>[3]) {
+		function landAndAnnounce(ctx: ExtensionContext, kind: SmartTodoVerdictKind, result: JudgeResult, meta: Parameters<typeof land>[3]) {
 			const landed = land(ctx, kind, result, meta);
 			if (!landed || !state) return;
 			// A ledger pass that changed nothing is not worth interrupting a run.
@@ -678,29 +772,40 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (held?.incomplete || held?.failed) return;
 			const born = epoch;
 			const full = () => fullReports.get(nodeId);
+			// The delay before the main model can see the judgement of this report.
+			const capturedAt = now();
+			const lag = () => Math.max(0, now() - capturedAt);
 			if (candidates.length > 0) {
 				void judging.queue.enqueue({
 					kind: "triage",
 					timeoutMs: settings.judgeTimeoutMs,
 					materials: () => (state && running() ? triageMaterials(state, nodeId, candidates, full()) : undefined),
 					fresh: () => born === epoch && state !== undefined && candidates.some((id) => state?.nodes.find((n) => n.id === id)?.status === "candidate"),
-					apply: (result) => landAndAnnounce(cx ?? ctx, "triage", result, { subject: nodeId }),
+					apply: (result) => landAndAnnounce(cx ?? ctx, "triage", result, { subject: nodeId, lagMs: lag() }),
 				});
 			}
 			const subject = state.nodes.find((n) => n.id === nodeId);
 			if (!subject || nodeId === "t0" || !isOpen(subject) || subject.status === "candidate" || subject.status === "proposed") return;
 			const reported = JSON.stringify(subject.report ?? null);
 			const current = () => state?.nodes.find((n) => n.id === nodeId);
+			// Decomposed: requirement checks for what the node serves, the method
+			// audits of its report, then who has to act. No model gives the verdict.
+			let delivery: Delivery | undefined;
 			void judging.queue.enqueue({
 				kind: "acceptance",
-				timeoutMs: settings.judgeTimeoutMs,
-				materials: () => (state && running() && current() ? acceptanceMaterials(state, nodeId, full()) : undefined),
+				timeoutMs: settings.judgeTimeoutMs * JUDGEMENT_TIMEOUT_FACTOR,
+				materials: () => ((delivery = state && running() && current() ? acceptanceDelivery(state, nodeId, full()) : undefined) ? DECOMPOSED : undefined),
+				run: async (signal, info) => {
+					if (!delivery) return { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
+					const run = judge(delivery, signal, info, "acceptance");
+					return judgementResult(run, await run.done, "acceptance");
+				},
 				// The verdict is about THIS report on a node that is still open.
 				fresh: () => {
 					const node = current();
 					return born === epoch && node !== undefined && isOpen(node) && JSON.stringify(node.report ?? null) === reported;
 				},
-				apply: (result) => landAndAnnounce(cx ?? ctx, "acceptance", result, { subject: nodeId }),
+				apply: (result) => landAndAnnounce(cx ?? ctx, "acceptance", result, { subject: nodeId, lagMs: lag() }),
 			});
 		}
 
@@ -934,16 +1039,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// task tree must not buy another judge budget.
 			const entries = ctx.sessionManager.getEntries();
 			spend = { calls: 0, inputTokens: 0, outputTokens: 0 };
+			let counted = false;
 			for (let i = entries.length - 1; i >= 0; i--) {
 				const entry = entries[i];
-				if (entry.type === "custom" && entry.customType === ACCOUNT && isSpend(entry.data)) {
-					spend = entry.data;
-					break;
-				}
-				if (entry.type === "custom" && entry.customType === ENTRY && isState(entry.data)) {
-					spend = entry.data.spend;
-					break;
-				}
+				if (entry.type !== "custom") continue;
+				const found = entry.customType === ACCOUNT && isSpend(entry.data) ? entry.data : entry.customType === ENTRY && isState(entry.data) ? entry.data.spend : undefined;
+				if (!found) continue;
+				// Tokens from the newest entry; the response times from the newest entry that has them (a state entry).
+				if (!counted) spend = { ...account(found), ...(found.timing ? { timing: found.timing } : {}) };
+				else if (found.timing) spend = { ...spend, timing: found.timing };
+				counted = true;
+				if (spend.timing) break;
 			}
 			persistedSpend = spendKey(spend);
 			if (!on()) {
@@ -1053,12 +1159,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// One question: the new message, plus the goal objective on first activation.
 				const seed = needsSeed();
 				if (seed) seededFor = goalKey(state);
-				const job = ledgerJob(ctx, { goal: seed, messages: [prompt] });
+				const job = { ...ledgerJob(ctx, { goal: seed, messages: [prompt] }), blocking: true };
+				const waitFrom = now();
 				const pending = judging.queue.call(job);
 				const settle = (outcome: JudgeOutcome) => {
 					if (outcome.status === "ok") landAndAnnounce(cx ?? ctx, "ledger", job.tag(outcome.result), { source: job.source });
 				};
 				const first = await race(ctx, pending, LEDGER_WAIT_MS);
+				held(now() - waitFrom);
 				if (first === "timeout" || first === "aborted") void pending.then(settle, () => {});
 				else if (first.status === "ok") land(ctx, "ledger", job.tag(first.result), { source: job.source });
 			} else if (event.reason === "prompt" && prompt !== "" && !ours) {
@@ -1644,34 +1752,43 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			return undefined;
 		}
 
+		/** A late judgement that adds nothing to what the synchronous check already decided on. */
+		function addsNothing(partial: Judgement, output: Record<string, unknown>): boolean {
+			if (output.verdict !== partial.verdict) return false;
+			const gaps = Array.isArray(output.gaps) ? output.gaps.filter(isRecord) : [];
+			const decisions = Array.isArray(output.decisions) ? output.decisions.filter(isRecord) : [];
+			return gaps.every((gap) => partial.gaps.some((known) => known.from === gap.from)) &&
+				decisions.every((decision) => partial.owner.some((known) => known.question === decision.question));
+		}
+
 		/**
-		 * A stop verdict that arrives after the hook returned: the fast call that
-		 * outlived the budget, or the deep second opinion. Apply it, and resume
-		 * ONCE per stop if it says continue and that is still safe.
+		 * The complete judgement of a stop whose questions were still running when
+		 * the hook's budget ran out. Apply it, and resume ONCE per stop if it says
+		 * continue and that is still safe:
+		 * - the session settled as done (or on the fallback): a late `continue` resumes it;
+		 * - the session settled to wait for the owner: never resumed, the late
+		 *   findings are shown and stay on the map as proposed nodes;
+		 * - the session was already continued: the findings are announced to the running agent.
 		 */
-		function lateStop(ctx: ExtensionContext, outcome: JudgeOutcome, at: StopMark, second = false) {
+		function lateStop(ctx: ExtensionContext, outcome: JudgeOutcome, at: StopMark) {
 			if (outcome.status !== "ok" || closed || inert) return;
 			const result = outcome.result;
+			if (at.partial && result.output && addsNothing(at.partial, result.output)) return;
 			const landed = land(ctx, "stop", result, {});
 			if (!landed || !result.output || !state) return;
 			const reasoning = typeof result.output.reasoning === "string" ? result.output.reasoning : "";
 			const view = ledgerView(result.output);
-			// The late fast verdict is the stop decision itself: it also says whether the owner is waited for.
-			if (!second && result.output.verdict === "owner") at.owner = true;
-			// The session settled to wait for the owner (#209 live run, defect 2):
-			// the deep judge says `continue` even where stopping for the owner is
-			// right, so its `continue` never resumes that session. `land` already
-			// put its gaps on the map as proposed nodes; the owner sees them, and
-			// they are picked up once the owner has answered.
-			if (second && at.owner && !at.continued && result.output.verdict === "continue") {
+			if (at.owner && !at.continued && result.output.verdict === "continue") {
 				if (at.stop !== stopSerial || at.human !== humanSerial) return;
-				pi.sendMessage({ customType: "smart-todo:second-opinion", display: true, ...cardDetails(), content: secondOpinionCard(state, landed.verdictId, reasoning), excludeFromContext: true });
+				pi.sendMessage({ customType: "smart-todo:second-opinion", display: true, ...cardDetails(), content: lateFindingsCard(state, landed.verdictId, reasoning), excludeFromContext: true });
 				return;
 			}
+			// With no synchronous verdict, the late one is the stop decision itself: it also says whether the owner is waited for.
+			if (!at.partial && result.output.verdict === "owner") at.owner = true;
 			const safe = result.output.verdict === "continue" && !at.continued && at.stop === stopSerial && at.human === humanSerial &&
 				enabled() && running() && !active && ctx.isIdle() && stopContinues < settings.maxStopContinues && !planning(ctx);
 			if (safe) {
-				// One late resume per stop: the other late verdict of this stop finds the mark set.
+				// One late resume per stop.
 				at.continued = true;
 				stopContinues++;
 				const content = continueContext(state, { kind: "judge", reasoning, verdictId: landed.verdictId, ...view, ...(typeof result.output.next === "string" ? { next: result.output.next } : {}) }, tally(ctx));
@@ -1679,10 +1796,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				pi.sendMessage({ customType: "smart-todo:resume", content, display: true, ...cardDetails() }, { triggerTurn: true });
 				return;
 			}
-			// The second opinion agrees that stopping was right: recorded, nothing to do.
-			if (second && result.output.verdict === "done") return;
-			// Both judges hand it to the owner and the second filed nothing new: the card is already up.
-			if (second && result.output.verdict === "owner" && at.ownerShown && !landed.applied.some((line) => line.includes("filed owner decision"))) return;
+			// The complete judgement agrees with a session that settled: recorded, nothing to do.
+			if (at.partial && result.output.verdict === "done") return;
+			// The owner card is already up and nothing new was filed.
+			if (result.output.verdict === "owner" && at.ownerShown && !landed.applied.some((line) => line.includes("filed owner decision"))) return;
 			if (result.output.verdict === "owner") {
 				const card = ownerCard(state, reasoning, view);
 				if (active && !ctx.isIdle() && enabled()) {
@@ -1696,33 +1813,6 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				return;
 			}
 			announce(ctx, verdictCard(state, landed.verdictId, landed.applied, landed.dropped));
-		}
-
-		/**
-		 * The stop second opinion (#209 lab run 2). The fast judge answers inside
-		 * the hook's budget but lets an agent stop too easily; whenever it did not
-		 * say `continue` (or gave no verdict at all), the deep judge gets the same
-		 * materials in the background. Skipped when both tiers resolve to the
-		 * same model. Its verdict goes through `lateStop`.
-		 */
-		function secondOpinion(ctx: ExtensionContext, materials: JudgeMaterials | undefined, at: StopMark, born: number, fastModel?: string) {
-			if (!materials || !settings.stopSecondOpinion || !judgeOn() || !enabled()) return;
-			const queue = judging.queue;
-			void (async () => {
-				const [fast, deep] = await Promise.all([fastModel ?? tierLabel(ctx, "fast"), tierLabel(ctx, "deep")]);
-				if (!deep || deep === fast) return;
-				if (born !== epoch || at.stop !== stopSerial || closed || queue !== judging.queue) return;
-				const outcome = await queue.enqueue({
-					kind: "stop",
-					tier: "deep",
-					timeoutMs: settings.judgeTimeoutMs,
-					materials: () => (state && running() ? materials : undefined),
-					fresh: () => born === epoch && running() && enabled(),
-				});
-				lateStop(cx ?? ctx, outcome, at, true);
-			})().catch(() => {
-				// A second opinion that cannot be asked or applied is dropped.
-			});
 		}
 
 		pi.on("session_stop", quiet(async (event, ctx) => {
@@ -1763,48 +1853,56 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			/** The session settles and the owner is who it waits for. */
 			const ownerWaits = () => state !== undefined && (ownerPending(state) || ownerQuestion(last) !== undefined);
 			const owners = human.slice();
-			let asked: JudgeMaterials | undefined;
-			// The call keeps its own, longer timeout: past the hook's budget it
-			// finishes in the background and may still resume the session once.
+			let run: JudgementRun | undefined;
+			// The judgement is decomposed (`questions.ts`): requirement checks and
+			// the owner-need check on the fast judge, the method audits on the deep
+			// one, all in parallel, the verdict computed by code. Past the hook's
+			// budget the unfinished questions complete in the background and the
+			// complete judgement may still resume the session once.
 			const pending = judging.queue.call({
 				kind: "stop",
-				timeoutMs: Math.max(settings.judgeTimeoutMs, STOP_BUDGET_MS),
-				materials: () => (asked = state && running() ? stopMaterials(state, owners, last) : undefined),
+				blocking: true,
+				timeoutMs: Math.max(settings.judgeTimeoutMs, STOP_BUDGET_MS) * JUDGEMENT_TIMEOUT_FACTOR,
+				materials: () => (state && running() ? DECOMPOSED : undefined),
 				fresh: () => born === epoch && running() && enabled(),
+				run: async (signal, info) => {
+					if (!state) return { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
+					run = judge(stopDelivery(state, owners, last), signal, info, "stop", { ownerNeedAfterMs: STOP_OWNER_NEED_AFTER_MS });
+					return judgementResult(run, await run.done, "stop");
+				},
 			});
 			const first = await race(ctx, pending, STOP_BUDGET_MS - (now() - begun), event.signal);
+			held(now() - begun);
 			if (first === "aborted") {
-				// The settle pass was cancelled: book the usage, change nothing.
-				void pending.then((outcome) => {
-					if (outcome.status === "ok" && cx && !closed) book(cx, outcome.result.spend, true);
-				}, () => {});
+				// The settle pass was cancelled: every call books itself, nothing is applied.
+				void pending.then(() => {}, () => {});
 				return undefined;
 			}
 			if (first === "timeout") {
-				const fallback = deterministic(ctx, "judge timed out", last);
-				at.continued = fallback !== undefined;
-				at.owner = fallback === undefined && ownerWaits();
+				// Decide on what has been answered; a question still running removes only itself.
+				const partial = run?.snapshot();
+				let decision: ReturnType<typeof decideStop>;
+				if (run && partial?.verdict) {
+					at.partial = partial;
+					decision = decideStop(ctx, { status: "ok", result: judgementResult(run, partial, "stop", true) }, last);
+					at.continued = decision !== undefined;
+					at.ownerShown = partial.verdict === "owner";
+					at.owner = at.ownerShown;
+				} else {
+					decision = deterministic(ctx, "judge timed out", last);
+					at.continued = decision !== undefined;
+					at.owner = decision === undefined && ownerWaits();
+				}
 				void pending.then((outcome) => {
 					try {
 						lateStop(cx ?? ctx, outcome, at);
 					} catch {
-						// A late verdict that cannot be applied is dropped.
+						// A late judgement that cannot be applied is dropped.
 					}
 				}, () => {});
-				secondOpinion(ctx, asked, at, born);
-				return fallback;
+				return decision;
 			}
-			const decision = decideStop(ctx, first, last);
-			// The fast judge let the agent stop, asked for the owner, or gave no
-			// verdict: the deep judge looks at the same materials.
-			if (first.status === "ok" && first.result.output?.verdict !== "continue") {
-				at.continued = decision !== undefined;
-				at.ownerShown = first.result.output?.verdict === "owner";
-				// `owner` from the fast judge, or no verdict and the fallback settled on an owner question.
-				at.owner = at.ownerShown || (first.result.output?.verdict !== "done" && decision === undefined && ownerWaits());
-				secondOpinion(ctx, asked, at, born, first.result.model);
-			}
-			return decision;
+			return decideStop(ctx, first, last);
 		}));
 
 		pi.on("agent_end", quiet((event, ctx) => {

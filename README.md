@@ -135,30 +135,61 @@ budgets or disable):
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | on for every session of this host |
-| `judgeModel` | `"@judge,@slow,@default"` | **deep judge** — triage, acceptance and the stop second opinion; first model or role that resolves and has credentials |
-| `judgeModelFast` | `"@smol,@default"` | **fast judge** — the synchronous stop check (25 s) and the ledger; falls back to `judgeModel` when nothing in the list resolves |
-| `judgeTokenBudget` | `2000000` | judge input + output tokens per session; `0` = no judge, deterministic tracking only |
+| `judgeModel` | `"@task,@default"` | **deep judge (the evaluator)** — triage and the method audits of every stop and acceptance judgement; a comma-separated fallback chain of omp role aliases (`@task`, the subtask role) or explicit `provider/model` specs, tried in order — first entry that resolves and has credentials (role aliases reuse omp's `modelRoles` config) |
+| `judgeModelFast` | `"@smol,@default"` | **fast judge** — the ledger, and the scope, requirement and owner-need questions of a judgement; same fallback-chain shape, defaulting to `@smol` (omp's fast role) then `@default`; falls back to `judgeModel` when nothing in the list resolves |
+| `judgeParallelFast` / `judgeParallel` | `12` / `2` | questions in flight at once on the fast / deep list |
+| `judgeTokenBudget` | `20000000` | judge input + output tokens per session (every question re-reads the documents, mostly from the provider's cache); `0` = no judge, deterministic tracking only |
 | `judgeMaxOutputTokens` | `4096` | per judge answer |
 | `judgeThinking` | `"auto"` | reasoning level of the deep judge: `"off"`, `"low"`, `"medium"`, `"high"`, or `"auto"` (the model's configured default) |
 | `judgeThinkingFast` | `"low"` | reasoning level of the fast judge, same values |
-| `stopSecondOpinion` | `true` | when the fast stop check does not say "continue", ask the deep judge the same question in the background |
-| `judgeTimeoutMs` | `120000` | one background judge question (the stop check waits 25 s at most) |
+| `judgeTimeoutMs` | `120000` | one judge question (the stop check waits 25 s at most for the whole set) |
 | `maxStopContinues` | `6` | how often one prompt may be continued automatically |
 | `maxNodes` / `maxDepth` | `96` / `5` | size of the task tree |
 | `reminders` | `true` | deliver judge verdict cards to the running agent |
 
-**Two judge tiers.** The stop check runs inside the session's stop hook and has
-25 seconds, so it needs a fast model; the strongest models need longer than
-that. The fast judge therefore decides the hook, and whenever it lets the agent
-stop, hands the question to the owner, or gives no usable answer, the deep judge
-gets the same material in the background (`stopSecondOpinion`). If the deep
-judge says "continue" while the session is still idle and you have not written
-anything new, the session resumes once with its reasoning; if it says the
-decision is yours, the questions are filed and shown; if it agrees, nothing
-happens. The second opinion is skipped when both lists resolve to the same
-model, and it counts against `maxStopContinues` and `judgeTokenBudget` like any
-other judge call. A thinking level a model does not support is mapped by omp to
-the nearest one it does (some models cannot switch reasoning off at all).
+**Focused questions, two tiers.** A stop or acceptance judgement is not one
+model call. It is a set of narrow questions, each its own call over the same
+documents, run in parallel:
+
+- on a long ledger, one *scope* question: which open requirements does this
+  delivery have to fulfil (fast list);
+- one *requirement check* per requirement that is due: satisfied, not
+  satisfied, cannot tell, needs the owner, or not due here (fast list);
+- seven *method audits*, one call each (deep list): was the real object
+  measured, is every cost line accounted for, are comparisons two-sided and
+  checked for equal results, was a negative conclusion earned, is the scope
+  covered, are self-declared leftovers really the owner's, is there a usable
+  deliverable;
+- one *owner-need* question over the requirement gaps found: the agent's work,
+  or only the owner's (fast list).
+
+No model words the overall verdict; code computes it: any gap → continue (the
+gaps become proposed nodes); no gap and only owner items → the questions are
+filed and shown; otherwise done. A requirement nobody could tell becomes a
+"show evidence" gap. A question that fails or times out removes only itself
+and is recorded in the verdict's findings (`/smart-todo show`).
+
+The stop check has 25 seconds. What is answered by then decides; questions
+still running finish in the background, and if they then find work while the
+session is still idle and you have not written anything new, the session
+resumes once. A session that settled to wait for you is never resumed that
+way: the late findings are shown and kept as proposed nodes. The first call of
+a list runs alone so the provider can cache the shared documents; the rest
+fans out up to `judgeParallelFast` / `judgeParallel`. `stopSecondOpinion` is
+gone (the key is ignored). A thinking level a model does not support is mapped
+by omp to the nearest one it does (some models cannot switch reasoning off at
+all).
+
+**Judge response time.** Every judge call's duration, queue wait and whether
+the main agent waited for it are recorded (`SMART_TODO_TRACE_DIR`, one file
+per question under the judgement's id). The session keeps a bounded account:
+total model time, the time the main agent was actually held up (the awaited
+ledger call and the stop check), percentiles per question type and per model,
+and the lag between a child's report and its verdict. The footer shows one
+line ("judge 42 calls · model 180s · blocked main 31s total · async lag p95
+12s"), `/smart-todo show` the table.
+`bun plugins/smart-todo/lab/timing.ts --trace <dir> --session <export>`
+writes the same as a report for a finished session.
 
 The stop judge reads the ledger as *claims* (`[agent-claimed met]`,
 `[not yet claimed]`, `[waived by owner]`) and decides itself which requirements

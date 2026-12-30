@@ -13,6 +13,7 @@ export const agentDir = mkdtempSync(join(tmpdir(), "smart-todo-agent-"));
 setAgentDir(agentDir);
 
 const { createSmartTodo } = await import("../src/index.ts");
+const { legacyJudge, questionOf } = await import("./legacy-judge.mjs");
 const { settingsFor } = await import("../src/settings.ts");
 export { createSmartTodo, settingsFor };
 
@@ -24,6 +25,8 @@ export function kindOf(context) {
   if (system.includes("for each candidate surfaced")) return "triage";
   if (system.includes("is the PURPOSE of this node achieved")) return "acceptance";
   if (system.includes("about to stop")) return "stop";
+  const question = questionOf(context.messages[0].content);
+  if (question) return question.type;
   return "unknown";
 }
 
@@ -44,10 +47,18 @@ export const tick = async (rounds = 6) => {
  * `judge(kind, userText, call)` returns the JSON object the stub model answers
  * with (or a Promise of it, to hold a call open). Undefined answers "{}",
  * which the parser rejects: a judge error.
+ *
+ * `kind` is ledger | triage | acceptance | stop. A stop or acceptance
+ * judgement is decomposed into focused questions; the scripted judge is asked
+ * ONCE per judgement for the old one-object verdict and `legacy-judge.mjs`
+ * answers each question accordingly. `calls` holds one entry per ledger /
+ * triage call and one per judgement; `questions` holds every focused call.
+ * `raw: true` hands every model call to `judge` unbridged (kind = the focused type).
  */
-/** `models`: spec → stub model, for tests that need two tiers (default: only "@judge" resolves, so both tiers share it). */
-export function fixture({ builtin = false, settings = {}, judge = () => undefined, sessionId, kind = "main", pi: reuse, models = { "@judge": { provider: "stub", id: "judge" } } } = {}) {
-  const entries = [], events = {}, sent = [], widgets = [], statuses = [], notices = [], timers = new Map(), calls = [];
+/** `models`: spec → stub model, for tests that need two tiers (default: the role aliases used by the default settings — "@task" for the deep tier, "@smol" for the fast tier, plus "@default" and the legacy "@judge" — all resolve to one stub model, so both tiers share it unless a test supplies its own map). */
+export function fixture({ builtin = false, settings = {}, judge = () => undefined, raw = false, sessionId, kind = "main", pi: reuse, models = { "@task": { provider: "stub", id: "judge" }, "@smol": { provider: "stub", id: "judge" }, "@default": { provider: "stub", id: "judge" }, "@judge": { provider: "stub", id: "judge" } } } = {}) {
+  const entries = [], events = {}, sent = [], widgets = [], statuses = [], notices = [], timers = new Map(), calls = [], questions = [];
+  const answer = raw ? judge : legacyJudge(judge, { onJudgement: call => calls.push(call), onQuestion: q => questions.push(q) });
   const clock = { t: 1_000_000 };
   let tool, command, id = 0, active = ["todo"], idle = true, registrations = 0;
   const session = sessionId ?? `fixture-${++serial}`;
@@ -74,8 +85,8 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   };
   const complete = async (model, context, options) => {
     const call = { kind: kindOf(context), user: context.messages[0].content, system: context.systemPrompt.join("\n"), signal: options.signal, model, options };
-    calls.push(call);
-    const output = await judge(call.kind, call.user, call);
+    if (raw || !questionOf(call.user)) calls.push(call);
+    const output = await answer(call.kind, call.user, call);
     if (output && output.role === "assistant") return output;
     return reply(output ?? "{}");
   };
@@ -91,7 +102,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   })(pi);
   const stateEntries = () => entries.filter(e => e.customType === "smart-todo-state");
   return {
-    ctx, pi, entries, timers, sent, widgets, statuses, notices, calls, clock, session,
+    ctx, pi, entries, timers, sent, widgets, statuses, notices, calls, questions, clock, session,
     registrations: () => registrations,
     active: () => active, setActiveTools: names => { active = names; },
     setIdle: value => { idle = value; },

@@ -17,6 +17,7 @@ setAgentDir(agentDir);
 const { SessionManager, Settings, createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
 const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
 const { createSmartTodo } = await import("../src/index.ts");
+const { legacyJudge, questionOf } = await import("./legacy-judge.mjs");
 
 const cwd = process.cwd();
 const errors = [], sends = [];
@@ -81,28 +82,35 @@ const judged = [];
 /** The session of the running scenario, for what the judge could see at each call. */
 let current;
 const usage = { input: 40, output: 9, cacheRead: 0, cacheWrite: 0, totalTokens: 49, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-async function complete(_model, context) {
-  const system = context.systemPrompt.join("\n");
-  const user = context.messages[0].content;
-  const kind = system.includes("Maintain the requirements ledger") ? "ledger"
-    : system.includes("for each candidate surfaced") ? "triage"
-    : system.includes("is the PURPOSE of this node achieved") ? "acceptance"
-    : system.includes("about to stop") ? "stop" : "other";
+// An acceptance or stop judgement is a set of focused questions; the script says once per judgement what it comes to.
+function script(kind, user) {
   judged.push({ kind, user, reports: current ? (latest(current)?.nodes.filter(n => n.report).length ?? 0) : 0, streaming: current?.isStreaming === true });
-  let output = { reasoning: "nothing" };
-  if (kind === "ledger") output = { reasoning: "The objective states the outcome.", add: [{ text: "The probe runs", quote: "probe" }], modify: [], waive: [], answers: [] };
+  if (kind === "ledger") return { reasoning: "The objective states the outcome.", add: [{ text: "The probe runs", quote: "probe" }], modify: [], waive: [], answers: [] };
   if (kind === "triage") {
     const ids = [...user.matchAll(/^(t\d+(?:\.\d+)*): /gm)].map(m => m[1]);
-    output = { reasoning: "The discovery blocks the goal.", candidates: ids.map(id => ({
+    return { reasoning: "The discovery blocks the goal.", candidates: ids.map(id => ({
       id, verdict: "required", reasoning: "The goal cannot be trusted without it.", kind: "task",
       title: `Calibration for ${id}`, purpose: "The probe result cannot be trusted uncalibrated", acceptance: "Calibration run recorded",
     })) };
   }
-  if (kind === "acceptance") output = { verdict: "not_achieved", reasoning: "The probe ran but the purpose needs the follow-up.", gaps: [], decisions: [] };
-  if (kind === "stop") output = { verdict: "done", reasoning: "Fixture end.", gaps: [], decisions: [] };
-  return { role: "assistant", content: [{ type: "text", text: JSON.stringify(output) }], api: "stub", provider: "stub", model: "judge", usage, stopReason: "stop", timestamp: Date.now() };
+  // As before the decomposition: an answer no question can use, so the acceptance judgement fails and nothing is applied.
+  if (kind === "acceptance") return JSON.stringify({ verdict: "not_achieved", reasoning: "The probe ran but the purpose needs the follow-up.", gaps: [], decisions: [] });
+  if (kind === "stop") return { verdict: "done", reasoning: "Fixture end.", gaps: [], decisions: [] };
+  return { reasoning: "nothing" };
 }
-const deps = { complete, resolveModel: spec => (spec === "@judge" ? { provider: "stub", id: "judge" } : undefined), getAuth: async () => ({ ok: true, apiKey: "test-only" }) };
+const answer = legacyJudge(script);
+async function complete(_model, context) {
+  const system = context.systemPrompt.join("\n");
+  const user = context.messages[0].content;
+  const question = questionOf(user);
+  const kind = system.includes("Maintain the requirements ledger") ? "ledger"
+    : system.includes("for each candidate surfaced") ? "triage"
+    : question ? question.type : "other";
+  const output = await answer(kind, user, {});
+  return { role: "assistant", content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }], api: "stub", provider: "stub", model: "judge", usage, stopReason: "stop", timestamp: Date.now() };
+}
+// Default settings resolve the tiers via the omp roles @task (deep) / @smol (fast), then @default.
+const deps = { complete, resolveModel: spec => (["@task", "@smol", "@default", "@judge"].includes(spec) ? { provider: "stub", id: "judge" } : undefined), getAuth: async () => ({ ok: true, apiKey: "test-only" }) };
 
 // ---------------------------------------------------------------------------
 // Session

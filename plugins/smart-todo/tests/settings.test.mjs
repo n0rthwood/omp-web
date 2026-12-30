@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,9 +8,9 @@ import { agentDir } from "./fixture.mjs";
 const { loadSettings, settingsFor, userSettingsPath, USER_FILE_ENV } = await import("../src/settings.ts");
 
 const DEFAULTS = {
-  enabled: true, judgeModel: ["@judge", "@slow", "@default"], judgeModelFast: ["@smol", "@default"], judgeThinking: "auto", judgeThinkingFast: "low",
-  stopSecondOpinion: true, reminders: true,
-  judgeMaxOutputTokens: 4096, judgeTimeoutMs: 120000, judgeTokenBudget: 2000000, maxStopContinues: 6, maxNodes: 64, maxDepth: 5,
+  enabled: true, judgeModel: ["@task", "@default"], judgeModelFast: ["@smol", "@default"], judgeThinking: "auto", judgeThinkingFast: "low",
+  judgeParallel: 2, judgeParallelFast: 12, reminders: true,
+  judgeMaxOutputTokens: 4096, judgeTimeoutMs: 120000, judgeTokenBudget: 20000000, maxStopContinues: 6, maxNodes: 64, maxDepth: 5,
 };
 
 test("defaults: enabled as a plugin, disabled as the omp-web built-in", () => {
@@ -97,27 +97,54 @@ test("files: lockfile layer, ~/.omp/agent/omp-web-smart-todo.json, env override,
   }
 });
 
-test("two tiers: fast and deep model lists, the five thinking levels, the second opinion switch", () => {
+test("two tiers: fast and deep model lists, the five thinking levels, the parallelism of each tier", () => {
   const settings = settingsFor({
-    plugin: { judgeModelFast: "local/fast, @smol", judgeThinking: "high", judgeThinkingFast: "off", stopSecondOpinion: false },
-    user: { judgeModelFast: ["local/tiny"], judgeThinking: "medium", judgeThinkingFast: "minimal", stopSecondOpinion: "yes" },
+    plugin: { judgeModelFast: "local/fast, @smol", judgeThinking: "high", judgeThinkingFast: "off", judgeParallel: 4, judgeParallelFast: 8 },
+    user: { judgeModelFast: ["local/tiny"], judgeThinking: "medium", judgeThinkingFast: "minimal", judgeParallel: "many", judgeParallelFast: 16 },
   });
   assert.deepEqual(settings.judgeModelFast, ["local/tiny"]);
-  assert.deepEqual(settings.judgeModel, ["@judge", "@slow", "@default"]);
+  assert.deepEqual(settings.judgeModel, ["@task", "@default"]);
   assert.equal(settings.judgeThinking, "medium");
   assert.equal(settings.judgeThinkingFast, "off", "an unknown level keeps the lower layer");
-  assert.equal(settings.stopSecondOpinion, false, "a malformed value keeps the lower layer");
+  assert.equal(settings.judgeParallel, 4, "a malformed value keeps the lower layer");
+  assert.equal(settings.judgeParallelFast, 16);
   for (const level of ["off", "low", "medium", "high", "auto"]) {
     assert.equal(settingsFor({ user: { judgeThinking: level } }).judgeThinking, level);
     assert.equal(settingsFor({ user: { judgeThinkingFast: level } }).judgeThinkingFast, level);
   }
   assert.equal(settingsFor({ user: { judgeThinking: "xhigh" } }).judgeThinking, "auto");
   assert.equal(settingsFor({ user: { judgeThinkingFast: 3 } }).judgeThinkingFast, "low");
-  // A project can switch the second opinion off, and nothing else of the tiers.
-  const project = settingsFor({ user: { judgeModelFast: "local/tiny" }, project: { judgeModelFast: "external/large", judgeThinkingFast: "high", judgeThinking: "high", stopSecondOpinion: false } });
+  // A project changes nothing of the tiers.
+  const project = settingsFor({ user: { judgeModelFast: "local/tiny" }, project: { judgeModelFast: "external/large", judgeThinkingFast: "high", judgeThinking: "high", judgeParallel: 32 } });
   assert.deepEqual(project.judgeModelFast, ["local/tiny"]);
   assert.equal(project.judgeThinkingFast, "low");
   assert.equal(project.judgeThinking, "auto");
-  assert.equal(project.stopSecondOpinion, false);
-  assert.equal(settingsFor({ user: { stopSecondOpinion: false }, project: { stopSecondOpinion: true } }).stopSecondOpinion, false, "a project never switches it on");
+  assert.equal(project.judgeParallel, 2);
 });
+
+test("judge defaults are omp role aliases, and configured chains keep explicit models before fallback roles", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(manifest.omp.settings.judgeModel.default, "@task,@default", "deep default: the omp task (subtask) role, then @default");
+  assert.equal(manifest.omp.settings.judgeModelFast.default, "@smol,@default", "fast default: the omp smol (fast) role, then @default");
+  assert.equal(manifest.omp.settings.judgeModel.default.includes("@slow"), false, "no @slow in the deep default");
+  const defaults = settingsFor();
+  assert.deepEqual(defaults.judgeModel, ["@task", "@default"]);
+  assert.deepEqual(defaults.judgeModelFast, ["@smol", "@default"]);
+  assert.ok(defaults.judgeModel.every((spec) => spec.startsWith("@")), "no concrete model IDs are hardcoded as defaults");
+  assert.ok(defaults.judgeModelFast.every((spec) => spec.startsWith("@")), "no concrete model IDs are hardcoded as defaults");
+  // A configured chain is preserved verbatim, in fallback order: explicit
+  // provider/model specs first, then role aliases; tests use explicit models
+  // this way while production reuses omp modelRoles for the aliases.
+  const configured = settingsFor({
+    user: { judgeModel: "provider/deep-1, @task, @default", judgeModelFast: ["provider/fast-1", "@smol", "@default"] },
+  });
+  assert.deepEqual(configured.judgeModel, ["provider/deep-1", "@task", "@default"]);
+  assert.deepEqual(configured.judgeModelFast, ["provider/fast-1", "@smol", "@default"]);
+});
+
+test("the removed second-opinion switch is tolerated and ignored", () => {
+  const settings = settingsFor({ plugin: { stopSecondOpinion: false }, user: { stopSecondOpinion: "yes" }, project: { stopSecondOpinion: true } });
+  assert.deepEqual(settings, DEFAULTS);
+  assert.equal("stopSecondOpinion" in settings, false);
+});
+

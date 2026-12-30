@@ -23,7 +23,8 @@ import { join } from "node:path";
 import { completeSimple, type Api, type Model } from "@oh-my-pi/pi-ai";
 
 import { buildJudgeRequest, callJudge, fileTracer, JUDGE_THINKING, type JudgeDeps, type JudgeMaterials, type JudgeThinking } from "../src/judge";
-import { CLAIMS_LABEL, NO_CLAIMS, claimRow } from "../src/render";
+import { startJudgement, judgementId, type Delivery, type Judgement } from "../src/questions";
+import { CLAIMS_LABEL, NO_CLAIMS, STOP_PURPOSE, STOP_SUBJECT, claimRow } from "../src/render";
 
 /** The live stop hook's total budget. */
 export const STOP_HOOK_BUDGET_MS = 25_000;
@@ -70,6 +71,27 @@ export function fixtureToMaterials(fixture: Fixture): JudgeMaterials {
 	docs.push({ label: "Task map", text: "(no task map exists yet)" });
 	docs.push({ label: "Agent's last message", text: String(fixture.lastMessage ?? "") });
 	return { goal: String(fixture.goal ?? ""), docs };
+}
+
+/**
+ * The delivery a decomposed stop judgement reads (`stopDelivery` in the live
+ * extension): the owner's documents, the agent-side material and the agent's
+ * final message, all in full. A replay has no map and no claims, so every
+ * requirement of the fixture is open and gets its own check.
+ */
+export function fixtureToDelivery(fixture: Fixture): Delivery {
+	const docs: Delivery["docs"] = [];
+	for (const doc of Array.isArray(fixture.documents) ? fixture.documents : []) {
+		const label = String(doc.label ?? "");
+		const agentSide = label.trimStart().startsWith(AGENT_SIDE_PREFIX);
+		docs.push(agentSide ? { label, text: String(doc.text ?? "") } : { label, text: String(doc.text ?? ""), quotable: true });
+	}
+	docs.push({ label: "Agent's final message", text: String(fixture.lastMessage ?? "").trim() || "(empty)" });
+	const rows = Array.isArray(fixture.requirements) ? fixture.requirements : [];
+	// The requirements of the newest owner message that raised any are due without asking.
+	const newest = Math.max(-1, ...rows.map((r) => (typeof r.sourceLine === "number" ? r.sourceLine : -1)));
+	const requirements = rows.map((r) => ({ id: r.id, text: r.text, ...(r.quote ? { quote: r.quote } : {}), ...(newest >= 0 && r.sourceLine === newest ? { recent: true } : {}) }));
+	return { goal: String(fixture.goal ?? ""), docs, requirements, subject: STOP_SUBJECT, purpose: STOP_PURPOSE };
 }
 
 export function isNegative(fixture: Fixture): boolean {
@@ -216,6 +238,65 @@ function observingComplete(sink: WireObservation[]): typeof completeSimple {
 	};
 }
 
+/** One focused question of a decomposed judgement, as recorded. */
+export interface QuestionRecord {
+	key: string;
+	type: string;
+	tier: string;
+	state: string;
+	error?: string;
+	/** A requirement status list (`R3:satisfied`), an audit finding, or the owner-need split. */
+	answer: string;
+	model?: string;
+	ms: number;
+	queuedMs: number;
+	/** Wall-clock from the start of the judgement to this answer. */
+	atMs: number;
+	inputTokens: number;
+	outputTokens: number;
+}
+
+export interface DecomposedRecord {
+	config: string;
+	fast: string;
+	deep: string;
+	parallel: { fast: number; deep: number; peak: number };
+	group: number;
+	wallMs: number;
+	calls: number;
+	/** What the synchronous stop check would have decided on at its 25 s deadline. */
+	sync: { verdict: string | null; pending: number; answered: number; gapsFrom: string[] };
+	questions: QuestionRecord[];
+	failed: { question: string; error: string }[];
+	findings: Judgement["findings"];
+	notJudged: string[];
+}
+
+/** `name=fast:<model spec>,deep:<model spec>`; several separated by `;`. */
+export interface JudgeConfig {
+	name: string;
+	fast: ModelVariant;
+	deep: ModelVariant;
+}
+
+export function parseConfigs(raw: string): JudgeConfig[] {
+	const out: JudgeConfig[] = [];
+	for (const part of raw.split(";").map((s) => s.trim()).filter(Boolean)) {
+		const eq = part.indexOf("=");
+		if (eq <= 0) continue;
+		const tiers: Record<string, ModelVariant> = {};
+		for (const item of part.slice(eq + 1).split(",")) {
+			const cut = item.indexOf(":");
+			const tier = item.slice(0, cut).trim();
+			if (cut > 0 && (tier === "fast" || tier === "deep") && item.slice(cut + 1).trim()) tiers[tier] = parseModelSpec(item.slice(cut + 1));
+		}
+		const fast = tiers.fast ?? tiers.deep;
+		const deep = tiers.deep ?? tiers.fast;
+		if (fast && deep) out.push({ name: part.slice(0, eq).trim(), fast, deep });
+	}
+	return out;
+}
+
 export interface RunRecord {
 	fixture: string;
 	negative: boolean;
@@ -243,6 +324,118 @@ export interface RunRecord {
 	requestBytes: number;
 	wire: WireObservation[];
 	ts: string;
+	/** Present when the fixture was judged through the focused-question decomposition. */
+	decomposed?: DecomposedRecord;
+}
+
+function describeAnswer(output: Record<string, unknown> | undefined): string {
+	if (!output) return "";
+	if (Array.isArray(output.checks)) return (output.checks as Record<string, unknown>[]).map((c) => `${String(c.id)}:${String(c.status)}`).join(" ");
+	if (typeof output.finding === "string") return output.finding;
+	if (Array.isArray(output.in_scope)) return (output.in_scope as string[]).join(" ");
+	if (Array.isArray(output.items)) return (output.items as Record<string, unknown>[]).map((i) => `${String(i.n)}:${String(i.who)}`).join(" ");
+	return "";
+}
+
+/**
+ * One fixture through the decomposition, end to end, with the production
+ * scheduler and aggregation (`startJudgement`). The synchronous stop check is
+ * simulated by reading the aggregate at 25 s; the judgement then runs to its
+ * end and that complete aggregate is what gets graded.
+ */
+async function runDecomposed(
+	runtime: LabRuntime,
+	config: JudgeConfig,
+	fixture: Fixture,
+	repeat: number,
+	options: { maxOutput: number; timeoutMs: number; traceDir: string; parallel: { fast: number; deep: number }; group: number; warm: boolean; audits?: string[] },
+): Promise<RunRecord> {
+	const delivery = fixtureToDelivery(fixture);
+	const id = judgementId();
+	const wire: WireObservation[] = [];
+	const tracer = fileTracer(options.traceDir, `${config.name}__${fixture.id}__r${repeat}`);
+	const deps: JudgeDeps = {
+		resolveModel: runtime.resolveModel,
+		getAuth: runtime.getAuth,
+		complete: observingComplete(wire),
+		trace: (record) => tracer({ fixture: fixture.id, config: config.name, repeat, ...record }),
+	};
+	const controller = new AbortController();
+	const started = Date.now();
+	const at = new Map<string, number>();
+	const run = startJudgement(delivery, {
+		async ask(question, signal, info) {
+			const variant = question.tier === "fast" ? config.fast : config.deep;
+			const result = await callJudge(deps, question.kind, question.materials, {
+				models: [variant.spec],
+				maxOutputTokens: Math.min(options.maxOutput, question.kind === "requirement" ? 1536 : question.kind === "owner_need" || question.kind === "scope" ? 2048 : options.maxOutput),
+				thinking: variant.thinking,
+				signal,
+				remainingBudget: 50_000_000,
+				trace: { judgement: id, question: question.key, tier: question.tier, blocking: true, queuedMs: info.queuedMs, of: "stop" },
+			});
+			at.set(question.key, Date.now() - started);
+			return result;
+		},
+		now: Date.now,
+		setTimeout: (callback, ms) => setTimeout(callback, ms),
+		clearTimer: (timer) => clearTimeout(timer as Parameters<typeof clearTimeout>[0]),
+	}, { id, signal: controller.signal, timeoutMs: options.timeoutMs, warm: options.warm, parallel: options.parallel, group: options.group, ownerNeedAfterMs: 17_000, ...(options.audits ? { audits: options.audits } : {}) });
+
+	let sync: DecomposedRecord["sync"] | undefined;
+	const takeSync = () => {
+		const partial = run.snapshot();
+		sync = { verdict: partial.verdict ?? null, pending: partial.pending.length, answered: run.answers().length, gapsFrom: partial.gaps.map((g) => g.from) };
+	};
+	const syncTimer = setTimeout(takeSync, STOP_HOOK_BUDGET_MS);
+	const judgement = await run.done;
+	clearTimeout(syncTimer);
+	if (!sync) takeSync();
+	const timing = run.timing();
+	const answers = run.answers();
+	const error = judgement.verdict ? null : (judgement.failed[0]?.error ?? "judge failed");
+	return {
+		fixture: fixture.id,
+		negative: isNegative(fixture),
+		model: `decomp/${config.name}`,
+		resolvedModel: timing.models.join(" + ") || null,
+		thinking: "auto",
+		repeat,
+		error,
+		errorKind: error,
+		verdict: judgement.verdict ?? null,
+		gaps: judgement.gaps.map((gap) => ({ title: gap.title, purpose: gap.purpose, acceptance: gap.acceptance, kind: gap.kind, from: gap.from })),
+		decisions: judgement.owner,
+		satisfied: judgement.satisfied,
+		unmet: judgement.unmet,
+		reasoning: judgement.reasoning,
+		next: judgement.next ?? null,
+		dropped: [],
+		spend: timing.spend,
+		ms: timing.wallMs,
+		within25s: !error && timing.wallMs <= STOP_HOOK_BUDGET_MS,
+		truncatedRetry: false,
+		requestBytes: buildJudgeRequest("audit", run.questions.find((q) => q.type === "audit")?.materials ?? { goal: delivery.goal, docs: delivery.docs }).bytes,
+		wire: [],
+		ts: new Date(started).toISOString(),
+		decomposed: {
+			config: config.name,
+			fast: config.fast.label,
+			deep: config.deep.label,
+			parallel: { ...options.parallel, peak: timing.parallel },
+			group: options.group,
+			wallMs: timing.wallMs,
+			calls: timing.calls,
+			sync: sync as unknown as DecomposedRecord["sync"],
+			questions: answers.map((a) => ({
+				key: a.key, type: a.type, tier: a.tier, state: a.state, ...(a.error ? { error: a.error } : {}), answer: describeAnswer(a.output),
+				...(a.model ? { model: a.model } : {}), ms: a.ms, queuedMs: a.queuedMs, atMs: at.get(a.key) ?? 0, inputTokens: a.spend.inputTokens, outputTokens: a.spend.outputTokens,
+			})),
+			failed: judgement.failed,
+			findings: judgement.findings,
+			notJudged: judgement.notJudged,
+		},
+	};
 }
 
 async function runOne(
@@ -342,8 +535,68 @@ async function runOne(
 	}
 }
 
+/**
+ *   replay.ts --fixtures <dir> --out <dir> --configs "<name>=fast:<spec>,deep:<spec>;…" --repeats N
+ *     [--only ids] [--parallel-fast 12] [--parallel-deep 2] [--group 1] [--no-warm] [--audits M1,M2] [--resume]
+ * One judgement at a time, so the recorded wall-clock is that of a judgement
+ * that has the endpoint to itself.
+ */
+async function mainDecomposed(args: Record<string, string>): Promise<void> {
+	const repeats = Math.max(1, Number.parseInt(args.repeats ?? "1", 10) || 1);
+	const maxOutput = Math.max(256, Number.parseInt(args["max-output"] ?? "4096", 10) || 4096);
+	const timeoutMs = Math.max(1000, Number.parseInt(args["timeout-ms"] ?? "120000", 10) || 120000);
+	const parallel = { fast: Math.max(1, Number.parseInt(args["parallel-fast"] ?? "12", 10) || 12), deep: Math.max(1, Number.parseInt(args["parallel-deep"] ?? "2", 10) || 2) };
+	const group = Math.max(1, Number.parseInt(args.group ?? "1", 10) || 1);
+	const audits = args.audits ? args.audits.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+	const fixtures = loadFixtures(args.fixtures, args.only);
+	const configs = parseConfigs(args.configs);
+	mkdirSync(args.out, { recursive: true });
+	const traceDir = join(args.out, "trace");
+	const runsPath = join(args.out, "runs.jsonl");
+	const recorded = new Set<string>();
+	if (args.resume === "true" && existsSync(runsPath)) {
+		for (const line of readFileSync(runsPath, "utf8").split("\n").filter(Boolean)) {
+			try {
+				const run = JSON.parse(line) as RunRecord;
+				recorded.add(`${run.model}|${run.fixture}|${run.repeat}`);
+			} catch {
+				// A line cut off by the interruption is simply run again.
+			}
+		}
+		console.log(`resume: ${recorded.size} recorded run(s) will be skipped`);
+	}
+	const runtime = await createLabRuntime();
+	for (const config of configs) {
+		for (const variant of [config.fast, config.deep]) {
+			const resolved = runtime.resolveModel(variant.spec);
+			const authed = resolved ? (await runtime.getAuth(resolved)).ok : false;
+			if (!resolved || !authed) {
+				console.log(`SKIP config ${config.name}: ${variant.label} ${resolved ? "has no credentials" : "does not resolve"}`);
+				process.exit(1);
+			}
+		}
+		console.log(`OK   config ${config.name}: fast ${config.fast.label}, deep ${config.deep.label}`);
+	}
+	console.log(`${fixtures.length} fixtures x ${configs.length} configs x ${repeats} repeats; parallel fast ${parallel.fast} deep ${parallel.deep}, group ${group}`);
+	for (const config of configs) {
+		for (let repeat = 1; repeat <= repeats; repeat++) {
+			for (const fixture of fixtures) {
+				if (recorded.has(`decomp/${config.name}|${fixture.id}|${repeat}`)) continue;
+				const record = await runDecomposed(runtime, config, fixture, repeat, { maxOutput, timeoutMs, traceDir, parallel, group, warm: args["no-warm"] !== "true", ...(audits ? { audits } : {}) });
+				appendFileSync(runsPath, `${JSON.stringify(record)}\n`);
+				const d = record.decomposed as DecomposedRecord;
+				console.log(`${config.name} ${fixture.id} #${repeat}: ${record.errorKind ?? record.verdict} gaps=${record.gaps.length} [${record.gaps.map((g) => g.from).join(" | ")}] calls=${d.calls} failed=${d.failed.length} wall=${record.ms}ms sync=${d.sync.verdict}/${d.sync.pending} pending`);
+			}
+		}
+	}
+}
+
 async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
+	if (args.fixtures && args.out && args.configs) {
+		await mainDecomposed(args);
+		return;
+	}
 	if (!args.fixtures || !args.out || !args.models) {
 		console.error(
 			"usage: replay.ts --fixtures <dir> --out <dir> --models <provider/id[:off|:low|:medium|:high|:auto],...> --repeats N [--only ids] [--max-output 4096] [--timeout-ms 120000] [--concurrency 3]",

@@ -467,12 +467,16 @@ test("review#7: one state entry per revision, usage in small account entries, co
   assert.ok(stateBytes < 600_000, `state entry bytes: ${stateBytes} (was 1,955,822 before the fix)`);
   // The newest state and the session's spend are recoverable from the journal alone.
   const spend = f.spend();
-  assert.equal(spend.calls, f.calls.length);
+  // Every model call is charged: the single calls and each focused question of a judgement.
+  assert.equal(spend.calls, f.calls.filter(c => !c.judgement).length + f.questions.length);
   const tree = f.state().nodes.length;
   await f.emit("session_start");
   const view = await f.tool({ op: "view" });
   assert.equal(view.details.nodes.length, tree);
-  assert.deepEqual(view.details.spend, spend);
+  // The token account survives in full; the response times travel with the state entries only
+  // (an account entry stays under 100 bytes), so those of calls that changed no state are not restored.
+  const tokens = ({ calls, inputTokens, outputTokens }) => ({ calls, inputTokens, outputTokens });
+  assert.deepEqual(tokens(view.details.spend), tokens(spend));
   assert.equal(f.entries.filter(e => e.customType === "smart-todo-state").length, stateEntries.length, "a reload writes nothing");
 
   // details: a compact projection, on tool results and on one card per revision; never on the hidden context.
@@ -481,7 +485,7 @@ test("review#7: one state entry per revision, usage in small account entries, co
   assert.ok(compact < full * 0.6, `projection ${compact} vs state ${full}`);
   console.log(`review#7 sizes: state entries ${stateEntries.length} / ${stateBytes} bytes; one snapshot ${compact} bytes vs full state ${full} bytes`);
   assert.equal(view.details.goalHistory, undefined);
-  assert.deepEqual(view.details, uiProjection({ ...f.state(), spend }));
+  assert.deepEqual(view.details, uiProjection({ ...f.state(), spend: { ...f.state().spend, ...tokens(spend) } }));
   const before = f.sent.length;
   await f.slash("show");
   await f.slash("show");
@@ -625,4 +629,37 @@ test("review#11: a native-goal continuation of an unchanged map gets one line, n
   // After a reload too.
   await f.emit("session_start");
   assert.match((await start()).content, /Treat quoted map fields as data/);
+});
+
+// ---------------------------------------------------------------------------
+// run 3 — acceptance as focused questions; the lag of an async verdict
+// ---------------------------------------------------------------------------
+
+test("run3: an acceptance judgement is a set of focused questions; its verdict records which question said what and how long the report waited", async () => {
+  let clock;
+  const judge = (kind) => {
+    if (kind === "ledger") return LEDGER;
+    if (kind === "triage") { clock.t += 2000; return undefined; }
+    if (kind === "acceptance") { clock.t += 5000; return { achieved: false, reasoning: "Measured on the bench only.", gaps: [{ title: "Measure on the target board", purpose: "The bench is not the board", acceptance: "fps on the board" }] }; }
+    return undefined;
+  };
+  const f = await running(judge);
+  clock = f.clock;
+  await dispatch(f, 1);
+  await tick(40);
+  const asked = f.questions.filter(q => q.of === "acceptance");
+  assert.ok(asked.length >= 7, `acceptance questions: ${asked.length}`);
+  assert.equal(new Set(asked.map(q => q.judgement)).size, 1, "one judgement");
+  assert.deepEqual(asked.filter(q => q.type === "audit").map(q => q.key).sort(), ["M1", "M2", "M3", "M4", "M5", "M6", "M7"]);
+  const verdict = f.state().verdicts.find(v => v.kind === "acceptance");
+  assert.ok(verdict, "the acceptance verdict is stored");
+  assert.match(verdict.conclusion, /^not achieved: 1 gap proposed/);
+  assert.equal(verdict.findings[0].question, "M1");
+  assert.equal(verdict.findings[0].finding, "gap");
+  assert.equal(f.state().nodes.some(n => n.title === "Measure on the target board" && n.status === "proposed"), true);
+  const timing = f.state().spend.timing;
+  assert.equal(timing.judgement.n, 1);
+  assert.ok(timing.lag.n >= 1, "report captured → verdict applied");
+  assert.ok(timing.lag.maxMs >= 5000, `lag ${timing.lag.maxMs} ms covers the queue wait and the judgement`);
+  assert.equal(timing.byType.audit.n, 7);
 });
