@@ -7,6 +7,7 @@ import { fullState } from "../lib/smart-todo-fixture.mjs";
 
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { SmartTodoPanel, SmartTodoStatus } = await jiti.import("./SmartTodoPanel.tsx");
+const { SmartTodoTree } = await jiti.import("./SmartTodoTree.tsx");
 const { SmartTodoNote, SmartTodoToolNote } = await jiti.import("./SmartTodoInline.tsx");
 const { parseSmartTodoModel } = await jiti.import("../lib/smart-todo-model.ts");
 const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
@@ -88,6 +89,29 @@ test("panel tree: status, kind, requirement chips, child progress, reports, arch
   assert.match(row("t2"), /aria-expanded="false"/);
   assert.match(row("t2"), />2\/2</);
   assert.doesNotMatch(html, /data-smart-todo-node-id="t2\.1"/);
+});
+
+test("closed group: expanded closed leaves render under the group row", () => {
+  const state = fullState();
+  const closed = state.nodes.find((item) => item.id === "t1.1");
+  for (const id of ["t1.5", "t1.6", "t1.7", "t1.8"]) state.nodes.push({ ...closed, id, title: `Done ${id}` });
+  const model = parseSmartTodoModel(state);
+  const html = render(React.createElement(SmartTodoTree, {
+    model,
+    expanded: new Set(["t0", "t1", "t1#closed"]),
+    detailed: new Set(),
+    activeId: null,
+    onToggleExpand() {},
+    onToggleDetail() {},
+    onActivate() {},
+  }));
+  const group = html.indexOf('data-smart-todo-closed-group="5"');
+  const openChild = html.indexOf('id="stodo-node-t1.2"');
+  const closedChild = html.indexOf('id="stodo-node-t1.5"');
+  assert.ok(openChild >= 0 && group > openChild, "open children stay above the closed group");
+  assert.ok(closedChild > group, "closed children render below the group row");
+  assert.ok(html.indexOf('data-smart-todo-closed-children="true"') < closedChild);
+  assert.match(html.slice(closedChild - 200, closedChild + 100), /aria-level="4"/);
 });
 
 test("panel: ledger tab lists unmet first with quote, evidence and linked nodes", () => {

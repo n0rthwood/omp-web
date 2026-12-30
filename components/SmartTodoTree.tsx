@@ -220,7 +220,7 @@ function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number;
   const foldId = `${node.id}#closed`;
   const fold = closedLeaves.length >= CLOSED_GROUP_MIN && closedLeaves.length < children.length;
   const foldOpen = expanded.has(foldId);
-  const visibleChildren = fold && !foldOpen ? children.filter((child) => !closedLeaves.includes(child)) : children;
+  const visibleChildren = fold ? children.filter((child) => !closedLeaves.includes(child)) : children;
 
   return (
     <>
@@ -297,26 +297,33 @@ function NodeBranch({ node, level, tree }: { node: SmartTodoNode; level: number;
         <div role="group" className="stodo-children">
           {visibleChildren.map((child) => <NodeBranch key={child.id} node={child} level={level + 1} tree={tree} />)}
           {fold && (
-            <div
-              role="treeitem"
-              aria-level={level + 1}
-              aria-expanded={foldOpen}
-              aria-selected={false}
-              tabIndex={activeId === foldId ? 0 : -1}
-              className="stodo-row stodo-group-row"
-              data-smart-todo-closed-group={closedLeaves.length}
-              onClick={() => { tree.onActivate(foldId); tree.onToggleExpand(foldId); }}
-              onFocus={() => tree.onActivate(foldId)}
-            >
-              <span className="stodo-twisty" data-open={foldOpen ? "true" : undefined} aria-hidden="true"><SmartTodoCaret /></span>
-              <span className="stodo-title">
-                {t("smartTodo.closedGroup", {
-                  count: closedLeaves.length,
-                  done: closedLeaves.filter((child) => child.status === "completed").length,
-                  dropped: closedLeaves.filter((child) => child.status === "dropped").length,
-                })}
-              </span>
-            </div>
+            <>
+              <div
+                role="treeitem"
+                aria-level={level + 1}
+                aria-expanded={foldOpen}
+                aria-selected={false}
+                tabIndex={activeId === foldId ? 0 : -1}
+                className="stodo-row stodo-group-row"
+                data-smart-todo-closed-group={closedLeaves.length}
+                onClick={() => { tree.onActivate(foldId); tree.onToggleExpand(foldId); }}
+                onFocus={() => tree.onActivate(foldId)}
+              >
+                <span className="stodo-twisty" data-open={foldOpen ? "true" : undefined} aria-hidden="true"><SmartTodoCaret /></span>
+                <span className="stodo-title">
+                  {t("smartTodo.closedGroup", {
+                    count: closedLeaves.length,
+                    done: closedLeaves.filter((child) => child.status === "completed").length,
+                    dropped: closedLeaves.filter((child) => child.status === "dropped").length,
+                  })}
+                </span>
+              </div>
+              {foldOpen && (
+                <div role="group" className="stodo-children" data-smart-todo-closed-children="true">
+                  {closedLeaves.map((child) => <NodeBranch key={child.id} node={child} level={level + 2} tree={tree} />)}
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
