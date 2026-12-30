@@ -59,15 +59,22 @@ export async function GET(req: Request) {
     // probes (an ensure_session with no prompt, a message-less stub) and carry
     // no information a reader can act on. A title is user intent worth keeping
     // visible, a transient row is a conversation being typed into right now,
-    // and a row whose journal could not be read stays rather than vanishing.
+    // a row whose journal could not be read stays rather than vanishing, and a
+    // command-triggered turn (/smart-todo goal) has assistant/tool activity and
+    // a live host even though it has no role:"user" message. Keeping those two
+    // signals makes an active goal session visible instead of disappearing
+    // from the sidebar until it is opened by id.
+    const runningIds = new Set(getRunningRpcSessionIds());
     const sessions = filterVisibleSessions(user, merged).filter(
       (session) => session.transient === true
         || session.userMessages === undefined
         || session.userMessages > 0
-        || Boolean(session.name),
+        || (session.assistantMessages ?? 0) > 0
+        || Boolean(session.name)
+        || runningIds.has(session.id),
     );
     const visibleIds = new Set(sessions.map((session) => session.id));
-    const runningSessionIds = getRunningRpcSessionIds().filter((id) => visibleIds.has(id));
+    const runningSessionIds = [...runningIds].filter((id) => visibleIds.has(id));
     return NextResponse.json(
       { sessions, runningSessionIds },
       { headers: { "Cache-Control": "no-store" } },

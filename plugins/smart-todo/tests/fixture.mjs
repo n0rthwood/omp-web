@@ -64,9 +64,14 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   const clock = { t: 1_000_000 };
   let tool, command, id = 0, active = ["todo"], idle = true, registrations = 0;
   const session = sessionId ?? `fixture-${++serial}`;
+  let sessionName;
   const ctx = {
     cwd: agentDir, agent: { kind },
-    sessionManager: { getSessionId: () => session, getBranch: () => entries, getEntries: () => entries },
+    sessionManager: {
+      getSessionId: () => session, getBranch: () => entries, getEntries: () => entries,
+      getSessionName: () => sessionName,
+      setSessionName: async (name) => { sessionName = name; return true; },
+    },
     ui: {
       setWidget: (...args) => widgets.push(args), setStatus: (...args) => statuses.push(args),
       notify: (...args) => notices.push(args),
@@ -105,6 +110,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   const stateEntries = () => entries.filter(e => e.customType === "smart-todo-state");
   return {
     ctx, pi, entries, timers, sent, widgets, statuses, notices, calls, questions, clock, session,
+    sessionName: () => sessionName,
     registrations: () => registrations,
     active: () => active, setActiveTools: names => { active = names; },
     setIdle: value => { idle = value; },

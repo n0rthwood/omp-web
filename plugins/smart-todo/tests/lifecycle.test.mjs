@@ -135,6 +135,7 @@ test("/smart-todo on switches one session on, the switch survives a reload, off 
   // just show a card: the last message is the start trigger.
   assert.equal(g.sent.at(-1).payload.customType, "smart-todo:start");
   assert.equal(g.sent.at(-1).options.triggerTurn, true);
+  assert.equal(g.sessionName(), "Independent map", "goal start names an unnamed session");
 });
 
 test("double registration: the same API twice registers once; built-in and plugin copy on one session leave exactly one live instance", async () => {

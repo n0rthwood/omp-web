@@ -908,12 +908,25 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		}
 		const nodeTitle = (id: string) => state?.nodes.find((n) => n.id === id)?.title ?? id;
 
+		/** Give an unnamed session a readable title from the goal objective. */
+		function nameSessionFromGoal(ctx: ExtensionContext, text: string) {
+			const sm = ctx.sessionManager as unknown as {
+				getSessionName?: () => string | undefined;
+				setSessionName?: (name: string, source?: "auto" | "user", trigger?: string) => Promise<boolean>;
+			};
+			const clean = text.replace(/\s+/g, " ").trim();
+			if (!clean || !sm.setSessionName || sm.getSessionName?.()) return;
+			const title = clean.length > 80 ? `${clean.slice(0, 79)}…` : clean;
+			void sm.setSessionName(title, "auto", "smart-todo-goal").catch(() => {});
+		}
+
 		/** Start (or resume) the mainline turn with the bounded projection. */
 		function startTurn(ctx: ExtensionContext) {
 			if (!state) {
 				ctx.ui.notify("Use /smart-todo goal <objective> to set a goal first.", "info");
 				return;
 			}
+			nameSessionFromGoal(ctx, state.mainline?.text || state.goal.text);
 			if (sessionId) appendStoreEvent(sessionId, "start", { revision: state.revision });
 			seedLedger(ctx, true);
 			pi.sendMessage({

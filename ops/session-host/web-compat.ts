@@ -619,6 +619,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   let autoTitleInFlight = false;
   let forceEmptySystemPrompt = false;
   let disposed = false;
+  let lastSessionName = sessionManager.getSessionName();
   let promptBlocksCaptured = false;
   /**
    * #185: persist rendered system blocks next to the journal so the prompts
@@ -1050,6 +1051,10 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
 
     const name = sessionManager.getSessionName();
+    if (name && name !== lastSessionName) {
+      lastSessionName = name;
+      transport.emitHostFrame({ type: "session_renamed", title: name, sessionId: session.sessionId });
+    }
     const frame: HostSessionInfoFrame = {
       type: "session_info",
       sessionId: header?.id ?? session.sessionId,
