@@ -93,6 +93,185 @@ v2 保留的产品方向（Vision Guardian、每次业务事件 reconcile、owne
 6. **owner 问题是一条持续线程**：owner 回复追加到原线程，由同一判断继续处理，直到真正解决。
 7. **用户控制优先于插件自动推进**：pause/scope/completed 状态由用户指令驱动；不拦截工具，但插件不自动续跑、不提出越界派发建议。
 8. **不做工具白名单/串行强制**（owner 明确要求）；用 Vision Brief、churn、scope 状态和提醒降低跑偏，不承诺完全阻止主模型自行调用工具。
+9. **目标设定先 onboarding，确认后才 init**：goal 不是直接建树开跑；主对话先 grounding/planning，必要时只问无法自行验证的真实问题，rephrase 一次给 owner；owner 明确确认当前计划版本后才 init。
+
+---
+
+## 2A. 目标设定协议（Goal Onboarding）
+
+`/smart-todo goal <objective>`、native goal 出现、或 owner 明确要求改主线（含 `btw_promote`、已完成目标的新目标）时，不直接 `mutate init`，不创建 t0/requirements/任务树，也不启动执行回合。流程固定为：
+
+```text
+goal set / mainline replacement
+  -> goal_grounding（主对话 grounding：repo / memory / web / 已有文档）
+  -> [goal_clarifying]（仅当存在无法自行验证、且会改变范围/成功标准/约束/授权的真实问题；最多一轮汇总询问）
+  -> goal_planning（主对话形成 vision / 成功标准 / 约束 / 阶段与任务草案）
+  -> goal_plan_review（可选；只审草案，不 init；通过后才可发布）
+  -> goal_plan_publishing（rephrase 发送/交付中；未交付不得确认）
+  -> goal_plan_proposed（主对话 rephrase 一次给 owner）
+  -> owner 明确确认当前 proposalId/draftVersion
+  -> goal_confirmed -> 原子 init（goal/t0/requirements/任务树）
+  -> 进入既有 planning/executing
+```
+
+所有执行入口（`start`、`--no-start` 后启动、native continuation、`btw_promote`、`completed` 后新目标、resume）都必须先检查“已提交 goal”是否有效；没有已确认并 init 的 goal 时只能进入 onboarding，不能进入 `planning/executing`。
+
+### 2A.1 Goal Draft 数据
+
+```ts
+interface SmartTodoGoalDraft {
+  draftId: string;
+  draftVersion: number;              // 每次 grounding/plan 修订递增
+  goalText: string;                  // owner 原始目标，保留原文
+  baseGoalId?: string;               // 改主线时保留旧 goal 身份
+  status: "draft_grounding" | "draft_clarifying" | "draft_planning" | "draft_review" | "draft_publishing" | "draft_proposed" | "draft_confirmed" | "draft_blocked" | "draft_cancelled";
+  grounding: {
+    facts: { claim: string; source: "repo" | "memory" | "web" | "document" | "environment"; locator: string; checkedAt: string }[];
+    assumptions: string[];
+    unresolved: string[];
+  };
+  vision: { original: string; successCriteria: string[]; constraints: string[]; nonGoals: string[] };
+  plan: {
+    phases: { title: string; purpose: string; acceptance: string; tasks?: string[] }[];
+    requirements: { text: string; quote?: string; kind?: string }[];
+    risks: string[];
+  };
+  ownerQuestions: { id: string; question: string; why: string; answer?: string; askedAt: string }[];
+  proposal?: {
+    proposalId: string;
+    messageId: string;
+    sessionId: string;
+    branchId: string;
+    draftId: string;
+    draftVersion: number;
+    proposalSeq: number;             // 发送意图序号（持久化于发送前）
+    deliveryState: "pending" | "delivered" | "failed" | "indeterminate";
+    deliveredSeq?: number;           // 权威时间线上的成功交付边界
+    deliveredAt?: string;
+    text: string;
+  };
+  confirmation?: {
+    confirmationId: string;
+    eventId: string;
+    ownerMessageId: string;
+    inputEventId: string;
+    sessionId: string;
+    branchId: string;
+    draftId: string;
+    draftVersion: number;
+    proposalId: string;
+    proposalSeq: number;
+    deliveredSeq: number;            // 必须大于等于 proposal.deliveredSeq
+    confirmedAt: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+```
+
+规则：
+
+- 草案写入完整持久存储；模型只看到有预算的 Onboarding Brief；
+- 新 goal 草案与已初始化 goal 并存时，旧 goal 保持历史并进入 `paused_by_owner`/`goal_change_pending`，不混用两套任务树；
+- `draftId + draftVersion` 是草案身份；`proposalId` 是确认对象；每次新草案/修订生成新 `draftId` 或新 `draftVersion`，旧版本确认无效；
+- 取消草案不 init，不删除旧 goal；旧 goal 保持 paused，**不自动恢复**，必须 owner 明确 resume；
+- 草案状态到 scheduler phase 的映射：`draft_grounding/draft_clarifying/draft_planning/draft_review/draft_publishing/draft_proposed/draft_blocked` 都属于 onboarding 权威状态，不属于执行态；`draft_confirmed` 是原子 init 前的瞬时状态，不单独持久化为可执行状态。
+
+### 2A.2 Grounding / planning / 用户询问
+
+主对话在 `draft_grounding` 阶段先做 grounding，顺序：
+
+1. 读本地 repo、现有文档、环境与已有会话证据；
+2. 搜索记忆（recall/Hindsight）和必要网络资料；
+3. 能自行验证的事实不询问 owner；能做的安全假设写入 `assumptions` 并在 rephrase 中明示；
+4. 只有同时满足以下条件才进入 `draft_clarifying` 询问 owner：
+   - 无法通过 repo / memory / web / 本地验证得到答案；
+   - 答案会改变目标范围、成功标准、约束、优先级或授权；
+   - 不是实现细节，不能由合理假设替代。
+5. 询问最多一轮汇总问题，不逐个刷 owner；owner 回答后更新草案并继续；`goal_answer` 只能记录真实 owner 消息/UI 回答，不能由 agent 编造；
+6. 形成 vision、成功标准、约束/非目标、阶段与任务草案、requirements、风险；plan review judge 只审草案，不创建正式任务树、不 init。
+7. 草案修改、取消、确认、暂停/恢复、未回答/部分回答、review 失败和重启都按 2A.1/2A.4/A.7 的状态处理，不进入执行。
+
+### 2A.3 Rephrase 一次给 owner
+
+`draft_planning` 完成后，主对话向 owner 发一条简洁的 rephrase（使用 owner 语言）：
+
+```text
+我的理解：<原始目标/vision 的复述>
+成功标准：1) ... 2) ...
+计划：阶段 1 ...；阶段 2 ...
+关键假设：...
+需要你确认/修改：...
+```
+
+- 只发一次；发送前持久化 `proposalId/messageId/sessionId/branchId/draftId/draftVersion/proposalSeq` 和 `deliveryState=pending`，进入 `draft_publishing`；只有宿主确认消息已交付（`deliveredSeq` 落在权威时间线）后才是 `draft_proposed`；
+- 此时状态为 `draft_proposed`，不 init、不派发执行、不启动 mainline；
+- 如果 owner 要求修改：生成新 `draftVersion`（或新 draftId），回到 grounding/planning，重新 rephrase 一次；
+- 如果 owner 取消：草案 `draft_cancelled`，不 init；旧 goal 保持 paused；
+- 如果 owner 确认：必须明确指向当前 `proposalId + draftVersion`（按钮、slash 或明确自然语言确认），记录 `confirmation`；
+- 崩溃恢复：proposal 发送前先持久化 `proposalId/proposalSeq` 和发送意图；发送后按 `proposalId` 查询是否已交付；`deliveryState` 为 pending/failed/indeterminate 时不得接受确认；确认旧尝试终止/失效前不重复 rephrase。
+
+### 2A.4 确认后才 init
+
+- 只有 owner 事件能确认；agent 不能调用 raw `init`、不能自我确认、不能把“看起来同意”当确认；
+- 确认校验必须核对：`sessionId/branchId/draftId/draftVersion/proposalId/proposalSeq`、`proposal.deliveryState === "delivered"` 且 `ownerEvent.seq > proposal.deliveredSeq`（同一条权威有序时间线）、owner 输入事件已生效（非 queued/withdrawn）、内容明确确认当前计划；UI 按钮/slash/自然语言共用同一 payload 和 reducer；不相关问答后的模糊“好/继续”不算确认；pending/failed/indeterminate 的 proposal 一律拒绝确认；
+- 确认和 init 是**一个原子 reducer 事务**：校验通过后直接写入 goal/t0、mainline、requirements、已确认 plan/phases/tasks、planVersion，清草案为已确认历史，进入既有 `planning/executing`；不保留“confirmed 但未 init”的可执行中间态；
+- `mutateInit` 仅作为内部/历史迁移入口，必须校验已确认草案身份；agent 传入 `init`/替换 goal/items 一律拒绝；
+- `/smart-todo start` 在草案未确认时不得绕过：提示等待 owner 确认；没有已确认 goal 时只能进入 onboarding；
+- native Goal 同样先建草案；native continuation 纳入 A.5/A.6 的唯一续跑仲裁：确认前不得启动执行、不得创建 t0、不得把 `draft_grounding/clarifying/planning` 改成 `draft_proposed`；`syncGoal` 在确认前只记录 native goal 身份/草案，不建 t0；替换/drop/恢复绑定 native goal 身份；
+- 重启恢复：`draft_grounding/draft_clarifying/draft_planning/draft_review/draft_publishing/draft_proposed/draft_blocked` 可从持久草案恢复；恢复保留确切 draft 阶段；确认和 init 幂等，重复确认/重启不重复建树；取消可从任意 draft 阶段发生。
+
+### 2A.5 与现有流程的边界
+
+- 现有 `init` 操作保留给内部/历史迁移，不再作为 `/smart-todo goal` 的直接动作，也不暴露给 agent 作为可伪造入口；
+- 现有 `plan review` 改为审草案：依赖 `draftId/draftVersion/controlVersion/inputWatermark`，不依赖尚未存在的 goal/task map/requirement ledger；草案修改、proposal、取消、确认后到达的旧 review 一律拒绝；review 不能静默修改已 proposal 的草案；
+- 现有 `startTurn` 的普通 Vision Brief 只在 init 后使用；onboarding 阶段使用 Onboarding Brief，禁止附带未确认任务树；
+- `btw_promote`、`completed` 后新目标、mainline 替换也必须走 onboarding，不能直接 `startTurn`；
+- 统一执行谓词：`executionAllowed(targetGoalId)` 仅在“已确认并 init 的 committed goal 存在 && 无 active onboarding draft && targetGoalId 匹配当前已提交 goal && control 允许 && 不在 paused/scope_uncertain”时为真；`start`、`--no-start` 后启动、resume、quiescent 新输入、native continuation、plan mode 退出都必须调用该谓词；有 onboarding draft 时保留当前 draft 阶段，不重置为 grounding；
+- 面板在 onboarding 显示“目标草案 vN / 正在 grounding / 待 owner 确认”，不显示假的任务进度；确认后才显示正式任务树。
+
+### 2A.6 主对话如何操作 Smart TODO（对话驱动）
+
+Smart TODO 必须能通过普通对话操作，不能只依赖用户记 slash 命令。主对话获得一组明确的 `smart_todo` 操作，并在系统提示/RULES 中始终看到简短操作说明；用户说“把这个文档作为 goal 启动 smart todo”时，主对话调用 `goal_start` 即可开始 onboarding，而不是要求用户输入 `/smart-todo goal`。
+
+**关闭/未启用时的 bootstrap**：Smart TODO 默认 dormant，但工具仍以受限模式可见（或系统提示告知可调用 `smart_todo help/goal_start/goal_status`）。owner 在普通对话中明确要求启动/使用 Smart TODO（“把这个文档作为 goal 启动 smart todo”等）时，允许 `help/goal_start/goal_status` 并进入 onboarding；其余 op 仍报“Smart TODO off”。显式 `/smart-todo off` 或 owner 明确关闭后设置 `user_disabled=true`，只有 owner 明确重新启用/明确要求启动才可 bootstrap；不得自动绕过 owner 的关闭决定。全新普通对话无需 slash 即可走通。
+
+主对话可调用（`smart_todo` tool，`origin: agent`；标注 owner evidence 的 op 必须引用真实 owner 输入）：
+
+| op | 用途 | 前置/限制 |
+|---|---|---|
+| `help` / `ops` | 返回操作手册：当前状态、可用操作、下一步、agent 不能做什么 | 随时；dormant 也可用 |
+| `goal_start` | 从 owner 的对话/文档/总结创建 GoalDraft v1 并启动 onboarding；输入 `goal` 原文和可选 `source`（`document`/`conversation`/`message`/`path`/`url`/`quote`） | owner 明确启动意图；不 init、不建树、不启动执行；返回 Onboarding Brief |
+| `goal_ground` | 记录 grounding facts（repo/memory/web/document/environment）、假设、未解项 | 草案未确认前 |
+| `goal_ask_owner` | 记录并发出真实阻塞问题（满足 2A.2 三个条件） | 每草案最多一轮汇总问题 |
+| `goal_answer` | 记录 owner 对澄清问题的回答 | 必须引用真实 owner 消息/UI 回答；agent 不能编造 |
+| `goal_plan` | 写入 vision/成功标准/约束/阶段任务/requirements/风险 | 草案未确认前 |
+| `goal_revise` | 记录 owner 的修改要求，生成新 draftVersion 并回到 grounding/planning | 必须引用 owner 消息；不 init |
+| `goal_propose` | 将 rephrase 一次发给 owner，绑定 `proposalId/draftVersion`，进入 `draft_publishing`；确认交付后才到 `draft_proposed` | 草案 plan 已完成且 review 通过/显式跳过；不能重复刷屏 |
+| `goal_status` | 查看当前草案、问题、proposal、确认状态 | 随时；dormant 也可用 |
+| `goal_cancel` | 按 owner 指令取消草案 | 需要 owner 指令或明确取消消息；可从任意 draft 阶段 |
+| `goal_confirm` | 提交 owner 对当前 `proposalId/draftVersion` 的明确确认，原子 init | 只能引用真实 owner 消息/UI 确认事件；agent 不能自我确认；非明确确认拒绝 |
+| `init` | **不是 agent 可调用 op**；仅内部/历史迁移，需已确认草案身份 | 未确认草案一律拒绝 |
+| `answer` | 回答已初始化后的 owner decision | owner-only；或 agent 引用真实 owner 消息 |
+| `pause` / `resume` | owner 控制暂停/恢复 | owner-only 或引用 owner 消息；保留精确 draft/work 阶段；不自动恢复 |
+| `disable` | owner 对话中明确关闭 Smart TODO，持久化 `user_disabled=true` | 必须引用 owner 消息/UI 操作；之后只有 owner 明确重新启用/启动才可 bootstrap |
+| `btw` / `btw_add` | 记录支线问题（`btw_add` 为兼容别名） | 不进入主线；owner 明确改变方向才 promote |
+| `btw_promote` | 按 owner 明确改变方向的指令，把 btwId 提升为新 goal 草案（等价 `goal_start` source `btw`） | 必须引用 owner 消息与 btwId；生成 GoalDraft，不直接 startTurn；旧 goal 保留并暂停 |
+| `view` | 查看任务树/状态 | 随时 |
+
+规则：
+
+1. **用户说“把这个文档/这段总结作为 goal 启动 smart todo”**：主对话读取文档/总结，调用 `goal_start`（可带 source 引用）；插件只创建草案并回 Onboarding Brief；主对话接着 grounding/planning，最后 `goal_propose` 给用户确认。不能直接 `init`。
+2. **用户说“先聊聊想法”**：不创建草案；聊到用户明确说“把这个总结作为 goal 启动”时才 `goal_start`。
+3. **用户说“初始化”/“确认”**：
+   - 如果已有当前 `proposalId/draftVersion` 且 `deliveryState=delivered` 的 proposal，主对话可调用 `goal_confirm`，必须带 `ownerMessageId`（或 UI 确认事件）、`proposalId`、`draftVersion`；插件校验该 owner 消息发生在 `deliveredSeq` 之后、已生效且未撤回、内容明确确认当前计划；校验通过才原子 init。
+   - 如果没有 proposal，主对话必须先 `goal_propose` 并等待 owner 确认，不能用“初始化”跳过 rephrase/确认。
+4. **自然语言确认的判定**：`goal_confirm` 不能只信 agent 参数；插件用权威输入事件核对：`role=user`、`proposal.deliveryState === "delivered"` 且 `ownerEvent.seq > proposal.deliveredSeq`、`inputEventId` 已生效/未撤回、绑定当前 `proposalId/draftId/draftVersion`、文本是明确确认（“确认/同意/按这个计划开始/初始化”等）或 UI 确认事件；模糊、旧版本、只是“继续/开始 smart todo”、或紧跟无关问题后的“好”不算确认，返回需要确认当前草案。
+5. **操作说明可见**：`RULES`/系统提示始终包含一段“Smart TODO 操作”：何时 `goal_start`、如何 grounding、何时 `goal_ask_owner`、何时 `goal_propose`、只有 owner 确认后才能 `goal_confirm`/原子 init、如何 `answer`/`pause`/`resume`/`btw`/`view`；`help` 返回完整版。这样主对话知道自己是操作者，而不是等用户记命令。
+6. **slash 与对话等价**：`/smart-todo goal`、`/smart-todo confirm`、`/smart-todo cancel`、`/smart-todo status`、`/smart-todo start`、`/smart-todo pause/resume` 与上述 tool op 共用同一 reducer、同一 owner evidence 校验和同一 payload；任何入口都不能绕过 owner 确认。
+7. **用户明确授权初始化**：如果 owner 已看到 proposal 并说“确认，初始化”，主对话调用 `goal_confirm`（引用该 owner 消息、proposalId、draftVersion）；如果 owner 说“把这个文档作为 goal 启动”，只算 `goal_start`，不等于确认计划。
+8. **审计**：`goal_start/goal_ground/goal_plan/goal_propose/goal_answer/goal_revise/btw_promote/disable` 记录 agent 调用及 owner 证据；`goal_confirm` 记录 owner 消息 ID、inputEventId、proposalId、draftVersion、确认原文；agent 尝试自我确认/未确认 init/伪造 owner 证据记录为 blocked 审计，不改变状态。
+9. **普通对话关闭/提升**：owner 在对话中说“关闭 smart todo/不要用 smart todo”时，主对话调用 `disable`（引用 owner 消息）持久化 `user_disabled=true`；owner 说“把 btw 的问题升级为主线/按这个方向做”时，主对话调用 `btw_promote`（引用 owner 消息和 btwId）或 `goal_start {source:{kind:"btw",btwId}}`；不能只靠 slash，不能丢失 btwId 身份。
 
 ---
 
@@ -119,6 +298,7 @@ interface SmartTodoVersions {
   controlVersion: number;
   completionVersion: number;
   projectionVersion: number;
+  goalDraftVersion: number;   // onboarding 草案修订；确认/init 必须绑定当前版本
 }
 ```
 
@@ -331,16 +511,32 @@ interface JudgementObligation {
   reportId?: string;
   reportVersion?: number;
   judgementId: string;        // partial 与 final 共用
-  dependencies: {
-    goalVersion: number;
-    requirementVersion?: number;
-    evidenceVersion?: number;
-    threadVersion?: number;
-    controlVersion: number;
-    completionVersion?: number;
-    inputWatermark: number;
-    branchId: string;
-  };
+  dependencies:
+    | {
+        kind: "draft";
+        sessionId: string;
+        branchId: string;
+        draftId: string;
+        draftVersion: number;
+        controlVersion: number;
+        inputWatermark: number;
+      }
+    | {
+        kind: "committed";
+        sessionId: string;
+        branchId: string;
+        goalId: string;
+        goalVersion: number;
+        businessVersion?: number;
+        nodeVersion?: number;
+        planVersion?: number;
+        requirementVersion?: number;
+        evidenceVersion?: number;
+        threadVersion?: number;
+        controlVersion: number;
+        completionVersion?: number;
+        inputWatermark: number;
+      };
   status: "pending" | "running" | "done" | "stale" | "failed" | "timeout";
   attempts: number;
 }
@@ -401,7 +597,26 @@ interface AutoAdvanceCycle {
 
 | 当前状态 | 事件 | 合法动作 | 下一状态 |
 |---|---|---|---|
-| `uninitialized` | goal set / ledger pending | 请求 ledger | `waiting_judge` |
+| `no_goal` | owner 说“把这个文档/总结作为 goal 启动 smart todo”或 `/smart-todo goal` | 主对话 `goal_start` 创建 GoalDraft；发 Onboarding Brief；不 init | `draft_grounding` |
+| `draft_grounding` | 主对话 grounding/planning | `goal_ground` / `goal_plan`；有真实阻塞问题 → `goal_ask_owner`；plan 完成 → 按配置进入 `draft_review` 或直接 `goal_propose` | `draft_clarifying` / `draft_planning` / `draft_review` / `draft_publishing` |
+| `draft_clarifying` | owner 回答真实问题 | `goal_answer` 记录 owner 证据；部分回答仍停留等待；全部回答 → planning；不能 init | `draft_clarifying` / `draft_planning` |
+| `draft_clarifying` | 问题超时/未回答 | 保持等待或按上限进入 `draft_blocked`；不自动假设答案；不 init | `draft_clarifying` / `draft_blocked` |
+| `draft_planning` | 草案完成 | 若启用 review → `draft_review`；显式跳过 review → `goal_propose` | `draft_review` / `draft_publishing` |
+| `draft_review` | plan review 通过 | 只更新草案；旧 review 拒绝；通过后可直接 `goal_propose`（绑定当前 draftVersion） | `draft_publishing` |
+| `draft_review` | review 需修改 | 更新草案，回 planning；旧 review 拒绝 | `draft_planning` |
+| `draft_review` | review 失败/重试耗尽 | 有界重试；耗尽进入 `draft_blocked`；不 init | `draft_planning` / `draft_blocked` |
+| `draft_publishing` | proposal 发送/交付 | 持久化 proposalId/seq/deliveryState；查询交付；不 init | `draft_proposed` / `draft_publishing` / `draft_planning` |
+| `draft_publishing` | delivery failed/indeterminate | 按 proposalId 查询/重试；不得确认；不 init | `draft_publishing` / `draft_planning` |
+| `draft_proposed` | owner 明确确认当前 proposalId/draftVersion 且 proposal 已 delivered | `goal_confirm` 校验 owner 事件、proposalId/draftId/draftVersion、deliveredSeq 与 inputEventId → 原子 init | `goal_confirmed` → `planning`/`executing` |
+| `draft_proposed` | owner 要求修改 | `goal_revise` 记录 owner 证据，新 draftVersion；不 init | `draft_grounding` |
+| `draft_proposed` | owner 取消 | 草案 cancelled；不 init；旧 goal 保持 paused，不自动恢复 | `no_goal` / 旧 goal paused |
+| `draft_blocked` | owner 回答/明确重试/修改 | 回到 clarifying/planning；不自动假设；不 init | `draft_clarifying` / `draft_planning` |
+| `draft_blocked` | owner 取消/关闭 | 草案 cancelled；不 init；旧 goal 保持 paused | `no_goal` / 旧 goal paused |
+| `draft_*` | agent 尝试 `goal_confirm`/`init` 无 owner 明确确认或伪造证据 | 拒绝并记录 blocked 审计；不改变草案/状态 | 原状态 |
+| `draft_*` | owner 暂停/恢复 | 记录精确 draft 阶段；暂停期间不自动推进；恢复回到原 draft 阶段 | `paused_by_owner`（带 draftPhase）/ 原 draft 阶段 |
+| `draft_*` | owner 取消/关闭 | 草案 cancelled；不 init；旧 goal 保持 paused | `no_goal` / 旧 goal paused |
+| `draft_*` | 重启/恢复 | 从持久草案恢复原 draft 阶段；proposal 发送按 proposalId 幂等，不重复 rephrase | 原 draft 阶段 |
+| `uninitialized` | 历史迁移/已确认草案提交 | 请求 ledger | `waiting_judge` |
 | `planning` | plan review pending | 等待 plan verdict | `waiting_judge` |
 | `executing` | 有开放工作且无阻塞 | 唤醒 continue / 派发 | `executing` 或 `waiting_report` |
 | `executing` | 报告到达 | 入队 acceptance/triage | `waiting_judge` |
@@ -418,14 +633,17 @@ interface AutoAdvanceCycle {
 | `summary_pending` | 重试耗尽 | 标记 summaryFailed | `summary_failed` |
 | `summary_failed` | 人工重发/新输入 | 允许；不自动派业务工作 | `summary_pending` 或 `paused_by_owner` |
 | `completed` | 普通追问 | 回答，不重启目标 | `completed` |
-| `completed` | 新目标/新授权 | 生成新 cycle/goal | `planning`/`executing` |
+| `completed` | 新目标/新授权 | 只能 `goal_start` 进入 onboarding，不能直接执行 | `draft_grounding` |
 | `completed` | 新反证 | 结论失效 reopen；是否自动补证看 scope | `verifying` 或 `scope_uncertain`/`paused_by_owner` |
 | 任意 | 用户叫停/暂停 | 停止自动 continuation/派发建议 | `paused_by_owner` |
-| `paused_by_owner` | 明确恢复/新授权 | 恢复 | `executing` 或 `scope_uncertain` |
+| `paused_by_owner` | 明确恢复/新授权 | 调用 `executionAllowed(targetGoalId)`；有 committed goal 才恢复执行，否则进入/恢复 onboarding | `executing` / `scope_uncertain` / 原 draft 阶段 |
+| `paused_by_owner` | 取消替换草案 | 旧 goal 保持 paused，不自动恢复 | `paused_by_owner` |
 | 任意 | 范围不清指令 | 先确认范围，不自动扩大 | `scope_uncertain` |
 | `scope_uncertain` | owner 明确范围 | 记录 allowed/forbidden | `executing` 或 `paused_by_owner` |
 | 任意 | 无进展/预算耗尽 | 停止自动推进 | `quiescent` |
-| `quiescent` | 真实新输入 | 开启新 cycle | `executing`/`planning` |
+| `quiescent` | 真实新输入 | 调用 `executionAllowed(targetGoalId)`；有匹配的 committed goal 且无 active onboarding 才开启新 cycle，否则 onboarding | `executing`/原 draft 阶段 |
+| 任意 | `start` / `--no-start` 后启动 / native continuation | 调用 `executionAllowed(targetGoalId)`；无匹配 committed goal 或 active onboarding 时不得执行，保留原 draft 阶段；确认前 native continuation 被仲裁阻止 | 原 draft 阶段 / `paused_by_owner` |
+| 任意 | `btw_promote` / mainline 替换 | 必须引用 owner 证据和 btwId；生成新 GoalDraft，旧 goal 保留并暂停，不直接 `startTurn` | `draft_grounding` |
 
 优先级（高 → 低）：
 
@@ -696,6 +914,9 @@ interface SmartTodoReportRecord {
 
 ### 强制验收案例
 
+0. **Goal onboarding 正例**：owner 在对话里说“把这个文档作为 goal 启动 smart todo”或 `/smart-todo goal` → 只创建 GoalDraft、发 Onboarding Brief；不创建 t0/requirements/任务树，不启动执行；主对话先 grounding（repo/memory/web），只有真实阻塞问题才问 owner；plan 完成后 rephrase 一次；owner 明确确认当前 proposalId/draftVersion 后才原子 init。全新普通对话在 Smart TODO dormant 时也能走通。
+0b. **Goal onboarding 反例**：agent 未获 owner 确认就 `goal_confirm`/`init`、伪造 owner 证据、owner 只回复“开始 smart todo”但未确认 plan、确认旧 draftVersion、同版本但旧 proposal/旧 draftId、proposal delivery pending/failed/indeterminate 时确认、确认早于 `deliveredSeq`、无关问答后的模糊“好”、确认被撤回/未生效、native continuation 在确认前自行续跑、`btw_promote`/`completed` 新目标/`--no-start` 跳过 onboarding、旧 goal 被替换期间 resume 误执行、重启后重复 init、owner 取消或要求修改——均不得 init；修改生成新 draftVersion 并重新 rephrase；取消不删除旧 goal 且不自动恢复；proposal 发送崩溃恢复按 proposalId 不重复 rephrase。
+0c. **Goal onboarding 恢复/审查/对话控制**：部分澄清回答保持 clarifying，未回答进入 draft_blocked 而非 planning；review 失败有界重试/耗尽 draft_blocked；review 必须在 propose 前，propose 后旧 review 被拒；暂停后恢复回到精确 draftPhase；普通对话关闭 Smart TODO（disable 引用 owner 消息）后，未经 owner 明确重新启用不得由 agent 自动重启 onboarding。
 1. **完成正例**：非空有效 ledger、全部验证通过、无未结义务，尚未 ack 时恰好请求一次总结。
 2. **完成反例**：空 ledger、只有 `met` claim、关键检查 timeout、scope 漏项、未处理报告、未解决线程均不得完成。
 3. **总结关联**：正常最终文本可 ack；工具调用、进度说明、取消、失败、其他用户问题不能 ack；发送后进程退出再恢复不能重复成功总结。
@@ -718,9 +939,9 @@ interface SmartTodoReportRecord {
 
 ---
 
-# 附录 A：阶段 0 必须冻结的六份协议表（v4）
+# 附录 A：阶段 0 必须冻结的协议表（v4；含 A.7 onboarding）
 
-本附录针对第三轮评审“方向保留、补六份协议表”的要求。阶段 0 只有这六张表都冻结并通过短复审，才允许进入自动推进实现。
+本附录针对第三轮评审“方向保留、补六份协议表”的要求，并补充 A.7 目标 onboarding/对话操作协议。阶段 0 只有这些协议表都冻结并通过短复审，才允许进入自动推进实现。
 
 ## A.1 完成与 ack 表
 
@@ -789,7 +1010,7 @@ interface SmartTodoReportRecord {
 | 判断类型 | 必须绑定的依赖 | 实际读取材料 | 失效后 |
 |---|---|---|---|
 | ledger | inputEventId、inputWatermark、goalId/goalVersion、requirements/decisions/threads 版本 | owner 消息、现有需求/决策/线程、goal | 旧结果审计；若输入水位仍新则重新入队 |
-| plan | goalVersion、businessVersion（task map）、requirementVersion、controlVersion/scope | 需求台账、任务树、控制状态 | 旧结果审计；若规划仍需审查则补判 |
+| plan | draftId/draftVersion/controlVersion/inputWatermark（草案审查）；goalVersion/businessVersion/requirementVersion（正式规划） | 草案或需求台账、任务树、控制状态 | 旧结果审计；草案修改/proposal/取消/确认后到达的旧 review 拒绝；仅当对应 draft 仍有效时补判 |
 | triage | reportId/reportVersion、source nodeVersion、goalVersion、requirementVersion | 报告、lineage、候选、需求 | 报告/节点变化则重判；旧结果不改节点 |
 | acceptance | reportId/reportVersion、nodeVersion（purpose/acceptance/serves/children）、owner threadVersion、goal/requirement/evidence 版本 | 节点、子节点、报告、需求、owner 线程 | 旧结果审计；若报告/节点仍有效则补判；B 节点变化不应使 A 失效 |
 | stop | goalVersion、requirement/evidence/thread/control/completion 版本、lastAssistantMessageId、inputWatermark | owner 消息、需求/claims、任务图、open/answered 线程、最终消息 | 旧结果审计；控制/新输入优先；若仍需判断则补判 |
@@ -804,7 +1025,7 @@ interface SmartTodoReportRecord {
 - final 若把 partial 的 agent gap 改为 owner，必须撤销/作废 partial 创建的任务或标 superseded，再开/追加线程；
 - stale / cancelled / skipped / timeout / failed 分别记录；释放 in-flight；仍存在的义务重新入队；重试耗尽进入 blocked/inconclusive；
 - timeout 必须在调度器层解除占用，不能只 abort 底层 Promise 还等它返回；
-- 目标身份（goalId）、nodeVersion、planVersion 必须进入依赖。
+- 已提交判断：目标身份（goalId）、nodeVersion、planVersion 必须进入依赖；草案审查使用 `kind:"draft"` 的 `draftId/draftVersion`，不得要求尚未存在的 goal/task map/ledger 身份。
 
 ## A.4 有限调度表
 
@@ -812,8 +1033,9 @@ interface SmartTodoReportRecord {
 
 - `control.mode`（active/paused/scope_uncertain/completed）是唯一控制事实源；`scope.mode` 是它的派生视图，不独立存储第二份真相；
 - `workPhase`（uninitialized/planning/executing/verifying/waiting_judge/waiting_report/waiting_agent/waiting_owner/blocked/inconclusive/quiescent）；
+- `onboardingPhase`（无/ draft_grounding/draft_clarifying/draft_planning/draft_review/draft_publishing/draft_proposed/draft_blocked/draft_cancelled）；有 onboarding 草案时它是权威阶段，未确认前禁止进入执行态；取消可从任意 onboarding 阶段发生；`draft_blocked` 可由 owner 回答/明确重试/修改回到 clarifying/planning，或取消；
 - `summaryState`（见 A.1）；
-- 三者独立，不互相覆盖。
+- 三者独立，不互相覆盖；onboarding 不与 workPhase 混用。
 
 ### 补充状态转换
 
@@ -828,7 +1050,7 @@ interface SmartTodoReportRecord {
 | waiting_agent | 解释/任务失败、取消、超时、宿主丢失 | 有界重试；耗尽 | blocked/inconclusive（不得永久悬挂） |
 | blocked/inconclusive | 新 owner 输入/新证据/reopen | 若 scope 允许则重新评估 | waiting_judge/executing；否则 paused/scope |
 | 任意 | 用户撤回输入 | 按 eventId 移除对应输入屏障；不直接回滚到屏障前状态；依据剩余输入与最新有效控制事件重新计算；不撤销已消耗预算 | 按剩余输入重新计算 |
-| 任意 | plan mode 退出 / --no-start 后 start | 重新计算 plan/start | planning/executing |
+| 任意 | plan mode 退出 / --no-start 后 start | 调用 `executionAllowed(targetGoalId)`；无 committed goal 或存在 active onboarding 时不得执行，保留/恢复原 draft 阶段 | onboarding 原阶段 / `planning`/`executing` |
 | executing + waiting_owner 并存 | 有可独立推进工作 | 推进独立工作，不重复问 owner；无独立工作才 waiting_owner | executing 或 waiting_owner |
 
 ### 预算不可内部重置
@@ -936,10 +1158,28 @@ interface OwnerAuthorization {
 - 提交顺序：input 事件 → 原始报告 → reducer 业务状态 → reconcile → wake 意图 → 宿主接受 → wake 回执；
 - 发送成功但回执前崩溃：按幂等键重试，至少一次投递 + 去重；不能重复成功总结；超时/重启先按 attemptId 查询宿主投递与最终消息，确认旧尝试终止/失效后才允许新尝试；
 - 多条排队输入撤回：按 eventId 移除对应屏障，按剩余输入与最新有效控制事件重新计算，不回滚已消耗预算；
-- native Goal continuation 与插件自动推进必须共用唯一续跑仲裁；暂停、范围不明、预算耗尽时宿主 continuation 不得自动启动；
+- native Goal continuation 与插件自动推进必须共用唯一续跑仲裁；暂停、范围不明、预算耗尽、**onboarding 未确认**时宿主 continuation 不得自动启动；`syncGoal` 在确认前只记录 native goal 身份/草案，不建 t0，且 native 替换/drop/恢复绑定 native goal 身份；
 - 身份：`sessionId + branchId + goalId + eventId`；分支继承点明确；换 goal 不重用节点/verdict/decision 局部 ID；
 - 磁盘失败：进入显式降级模式（会话可继续，但禁止不可恢复的自动动作，提示审计不完整）；
 - 旧历史缺失字段标 `unavailable`；不能从裁剪 journal 恢复。
+
+## A.7 目标 onboarding 与对话操作表
+
+| 项 | 冻结规则 |
+|---|---|
+| 入口与旁路 | `/smart-todo goal`、native goal、`btw_promote`、`completed` 后新目标、mainline 替换、`start/--no-start` 都必须经过 onboarding；没有已确认并 init 的 goal 时任何入口不得进入 `planning/executing` |
+| 主对话操作面 | `smart_todo` tool 提供 `help/ops、goal_start、goal_ground、goal_ask_owner、goal_answer、goal_plan、goal_revise、goal_propose、goal_status、goal_cancel、goal_confirm、answer、pause、resume、disable、btw/btw_add、btw_promote、view`；`init` 不是 agent 可调用 op；`RULES`/系统提示始终带简短操作说明，`help` 返回完整版 |
+| 关闭时 bootstrap | 默认 dormant 时工具以受限模式可用：owner 明确要求启动时允许 `help/goal_start/goal_status` 进入 onboarding；显式 off/user_disabled 后须 owner 明确重新启用；`disable` 可经普通对话调用但必须引用 owner 消息；全新普通对话无需 slash |
+| Grounding | 主对话先查 repo/memory/web/文档/环境；能自行验证不询问；只有无法自行验证且改变范围/成功标准/约束/授权的问题才 `goal_ask_owner`，每草案最多一轮汇总询问；`goal_answer` 必须引用真实 owner 消息/UI 回答 |
+| Rephrase | `goal_propose` 只在 review 通过/显式跳过后发一次；绑定 `proposalId/messageId/sessionId/branchId/draftId/draftVersion/proposalSeq` 与 `deliveryState`；内容含我的理解、成功标准、计划、假设、待确认项；使用 owner 语言；发送前持久化意图，按 proposalId 幂等恢复 |
+| 确认 | `goal_confirm` 必须引用真实 owner 消息/UI 确认事件，`proposal.deliveryState === "delivered"` 且 `ownerEvent.seq > proposal.deliveredSeq`、inputEventId 已生效未撤回，绑定当前 proposalId/draftId/draftVersion；UI/slash/自然语言同 payload；agent 不能自我确认；pending/failed/indeterminate、模糊/旧版本/“开始 smart todo”/无关问答后的“好”不算确认 |
+| Init | 确认与 init 是一个原子 reducer 事务；`goal_confirmed` 不持久化为可执行中间态；`init` 仅内部/历史迁移并校验确认身份；未确认草案拒绝；重启/重复确认幂等 |
+| 修改/取消/恢复 | 修改生成新 draftId/version，重新 grounding/planning/rephrase；取消可从任意 draft 阶段发生，不 init、不删除旧 goal；旧 goal 保持 paused，**不自动恢复**，必须 owner 明确 resume；重启恢复原 draft 阶段；部分回答/未回答保持 clarifying 或 draft_blocked；review 失败有界重试/耗尽 draft_blocked；暂停保存精确 draftPhase |
+| 旧 goal | 新 goal 草案创建时旧 goal 保留历史并进入 `paused_by_owner`/`goal_change_pending`；确认后切换，取消后保持 paused |
+| Native Goal | native goal 同样先建草案；确认前不挂正式任务树、不建 t0、不改变 draft 阶段；native continuation 进入唯一续跑仲裁并被阻止；替换/drop/恢复绑定 native goal 身份 |
+| 草案审查 | plan review 必须在 `goal_propose` 前完成：`draft_planning → draft_review → [通过] goal_propose → draft_publishing → draft_proposed`；`[需修改] → draft_planning`；`[失败]` 有界重试/耗尽 `draft_blocked`；显式跳过才可直达 propose；依赖 draftId/draftVersion/controlVersion/inputWatermark，不依赖尚未存在的 goal/task map/ledger；草案修改/proposal/取消/确认后旧 review 拒绝；review 不能静默修改已 proposal 草案 |
+| 执行谓词 | `executionAllowed(targetGoalId)` 必须同时满足 committed goal 存在、无 active onboarding、targetGoalId 匹配、control 允许；`start/--no-start/resume/quiescent/native continuation/plan mode 退出` 全部调用；有 draft 时保留原阶段 |
+| UI | onboarding 显示草案版本/阶段/问题/待确认计划；确认后才显示正式任务树；面板可确认/修改/取消 |
 
 ### 阶段 0 放行清单
 
@@ -949,4 +1189,5 @@ interface OwnerAuthorization {
 - [ ] A.4 状态转换/预算不可重置
 - [ ] A.5 输入/授权/全部 reducer 消费点
 - [ ] A.6 报告采集/权威读写/恢复幂等
-- [ ] A.7 总结超时查询/重启恢复、partial 版本隔离、排队输入撤回重算、native Goal 续跑仲裁、waiting_agent 失败终态（v5 补充）
+- [ ] A.7 目标 onboarding：goal_start/grounding/planning/rephrase/owner 确认/原子 init、主对话对话操作面、关闭时 bootstrap、旧 goal/native Goal 边界、确认 proposal 身份与恢复幂等
+- [ ] A.1/A.3–A.6 v5 补充：总结超时查询/重启恢复、partial 版本隔离、排队输入撤回重算、native Goal 续跑仲裁、waiting_agent 失败终态
