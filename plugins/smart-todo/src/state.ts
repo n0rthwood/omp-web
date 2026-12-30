@@ -541,7 +541,34 @@ function ensureFits(state: SmartTodoState, limits?: Limits): void {
 	}
 }
 /** Re-establish derived invariants, bump seq/revision, enforce the byte cap. */
+/** A node blocked on an owner decision is unblocked once the owner answers it.
+ *  The placeholder answer written by closeUnanswered is not an owner answer. */
+function unblockAnsweredOwnerNodes(state: SmartTodoState): boolean {
+	let changed = false;
+	for (const node of state.nodes) {
+		if (node.status !== "blocked") continue;
+		const decisions = state.decisions.filter((d) => d.nodeId === node.id);
+		if (decisions.length === 0) continue;
+		const answered = decisions.every((d) => d.status === "answered" && !(d.answer ?? "").startsWith("(no answer:"));
+		if (!answered) continue;
+		node.status = "pending";
+		delete node.rationale;
+		node.updatedSeq = state.seq + 1;
+		changed = true;
+	}
+	return changed;
+}
+
+/** Repair a restored snapshot whose owner decision was answered before the
+ *  unblock rule existed (or by a ledger judge). Returns undefined when clean. */
+export function reconcileOwnerBlocks(prev: SmartTodoState, limits?: Limits): SmartTodoState | undefined {
+	const next = clone(prev);
+	if (!unblockAnsweredOwnerNodes(next)) return undefined;
+	return commit(next, limits);
+}
+
 function commit(next: SmartTodoState, limits?: Limits): SmartTodoState {
+	unblockAnsweredOwnerNodes(next);
 	if (next.focus) {
 		const focus = findNode(next, next.focus);
 		if (!focus || isTerminal(focus.status)) next.focus = null;

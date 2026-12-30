@@ -252,6 +252,19 @@ test("owner files a decision and only the user can answer it", () => {
 	assert.throws(() => user(state, { op: "answer", id: "d7", answer: "x" }), /unknown owner decision/);
 });
 
+test("answering an owner decision unblocks the node waiting on it", () => {
+	const base = applyReport(tree(), "t1.1", { result: "r", caveats: ["A finding"] }, LIMITS).state;
+	const blocked = verdict(base, "triage", {
+		items: [{ id: "t1.1.1", verdict: "owner", reasoning: "Needs the owner", question: "Buy the board?", options: ["buy", "skip"] }],
+		reasoning: "r",
+	}, { subject: "t1.1" }).state;
+	assert.equal(node(blocked, "t1.1.1").status, "blocked");
+	const answered = checked(user(blocked, { op: "answer", id: "d1", answer: "buy" }));
+	assert.equal(node(answered, "t1.1.1").status, "pending");
+	assert.equal(node(answered, "t1.1.1").rationale, undefined);
+	assert.equal(decision(answered, "d1").status, "answered");
+});
+
 // ---------------------------------------------------------------------------
 // Invariants
 // ---------------------------------------------------------------------------

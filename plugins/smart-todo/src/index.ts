@@ -14,7 +14,7 @@ import {
 } from "./render";
 import { loadSettings, settingsFor, type Settings } from "./settings";
 import {
-	applyReport, applyVerdict, chargeSpend, completionBlockers, detectLanguage, escapeData, isState, lineage, mutate, parameters, recap, registerDispatch, syncGoal, uiProjection,
+	applyReport, applyVerdict, chargeSpend, completionBlockers, detectLanguage, escapeData, isState, lineage, mutate, parameters, recap, reconcileOwnerBlocks, registerDispatch, syncGoal, uiProjection,
 	type SmartTodoState, type SmartTodoVerdictKind,
 } from "./state";
 import { appendStoreEvent, migrateJournalSnapshots } from "./store";
@@ -1206,6 +1206,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const restored = snapshot(ctx);
 			switched = restored.switched;
 			state = restored.state;
+			if (state) {
+				const repaired = reconcileOwnerBlocks(state, limits());
+				if (repaired) state = repaired;
+			}
 			// Backfill the durable store from journal history (new session only).
 			if (fresh && id) {
 				try {
@@ -1218,7 +1222,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// The store is a mirror; rebuild never depends on it.
 				}
 			}
-			persistedRevision = restored.state?.revision;
+			persistedRevision = state?.revision;
 			jobs = restored.jobs;
 			captured = restored.done;
 			human = restored.human;

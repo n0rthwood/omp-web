@@ -1277,6 +1277,19 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     return String(text ?? "");
   }
 
+  async function executeExtensionCommand(message: string): Promise<boolean> {
+    if (!message.startsWith("/")) return false;
+    const space = message.indexOf(" ");
+    const name = space === -1 ? message.slice(1) : message.slice(1, space);
+    const args = space === -1 ? "" : message.slice(space + 1);
+    const runner = session.extensionRunner;
+    const command = runner?.getCommand(name);
+    if (!runner || !command) return false;
+    const ctx = runner.createCommandContext(command.extensionPath);
+    await runner.runScoped(() => command.handler(args, ctx));
+    return true;
+  }
+
   async function executeSlashCommand(message: string): Promise<SlashCommandOutcome> {
     const output: string[] = [];
     const result: AcpBuiltinSlashCommandResult = await executeAcpBuiltinSlashCommand(message, {
@@ -1296,7 +1309,10 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
         applyForcedEmptySystemPrompt();
       },
     });
-    if (result === false) return { handled: false, output };
+    if (result === false) {
+      if (await executeExtensionCommand(message)) return { handled: true, output };
+      return { handled: false, output };
+    }
     return {
       handled: true,
       output,

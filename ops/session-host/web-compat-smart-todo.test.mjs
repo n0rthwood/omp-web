@@ -8,7 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createWebCompat, buildSmartTodoAnswerText, buildSmartTodoStartText } from "./web-compat.ts";
 
-function makeCompat(t) {
+function makeCompat(t, { commands = {} } = {}) {
   const savedRunDir = process.env.OMP_WEB_HOST_RUN_DIR;
   const runDir = mkdtempSync(join(tmpdir(), "omp212-"));
   process.env.OMP_WEB_HOST_RUN_DIR = runDir;
@@ -30,7 +30,12 @@ function makeCompat(t) {
   };
   const session = {
     agent: { state: { messages: [], systemPrompt: "", thinkingLevel: "off" } },
-    extensionRunner: { getRegisteredCommands: () => [] },
+    extensionRunner: {
+      getRegisteredCommands: () => [],
+      getCommand: (name) => commands[name],
+      createCommandContext: () => ({}),
+      runScoped: (fn) => fn(),
+    },
     isStreaming: false,
     isCompacting: false,
     isBashRunning: false,
@@ -101,6 +106,22 @@ test("smart-todo answer text: validated, whitespace-collapsed, single-token id",
   assert.throws(() => buildSmartTodoAnswerText("d 1", "x"), /single token/);
   assert.throws(() => buildSmartTodoAnswerText("d1", "  "), /answer/);
   assert.equal(buildSmartTodoStartText(), "/smart-todo start");
+});
+
+test("smart_todo_answer dispatches an extension command and emits state-changed", async (t) => {
+  const calls = [];
+  const { compat, frames } = makeCompat(t, {
+    commands: {
+      "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } },
+    },
+  });
+  compat.handleInboundFrame({ type: "smart_todo_answer", id: "a1", decisionId: "d1", answer: "yes, go" });
+  await until(() => frames.some((frame) => frame.type === "response" && frame.id === "a1"), "answer response");
+  const response = frames.find((frame) => frame.type === "response" && frame.id === "a1");
+  assert.equal(response.success, true);
+  assert.deepEqual(response.data, { handled: true, decisionId: "d1" });
+  assert.deepEqual(calls, ["answer d1 yes, go"]);
+  assert.ok(frames.some((frame) => frame.type === "smart-todo:state-changed" && frame.decisionId === "d1"));
 });
 
 test("steer admission emits a queued receipt; failure emits failed", async (t) => {
