@@ -22,13 +22,24 @@
 import { fingerprint, isIncomplete, parseReport, type ParsedReport } from "./dispatch";
 import type { SmartTodoOwnerDecision, SmartTodoRequirement, SmartTodoReportRecord, SmartTodoState, SmartTodoVerdict } from "./state";
 
+/** One durable report record as read back through `ReportStoreApi`. */
+export interface ReportStoreRecord {
+	reportId: string;
+	nodeId: string;
+	version: number;
+	fullAvailable?: boolean;
+	previewOnly?: boolean;
+	rawText?: string;
+	unavailable?: string;
+}
+
 /** The store surface capture needs. Structural so tests can pass a fake. */
 export interface ReportStoreApi {
 	appendReportRaw(sessionId: string, input: Record<string, unknown>, options?: Record<string, unknown>): unknown;
 	appendReportSummary(sessionId: string, input: Record<string, unknown>, options?: Record<string, unknown>): unknown;
 	appendReportUpgrade(sessionId: string, input: Record<string, unknown>, options?: Record<string, unknown>): unknown;
 	appendReportUnavailable(sessionId: string, input: Record<string, unknown>, options?: Record<string, unknown>): unknown;
-	readReport(sessionId: string, reportId: string, base?: string): { reportId: string; nodeId: string; version: number; fullAvailable?: boolean; previewOnly?: boolean; rawText?: string; unavailable?: string } | undefined;
+	readReport(sessionId: string, reportId: string, base?: string): ReportStoreRecord | undefined;
 }
 
 /** One capture target: session identity + the store to record into. */
@@ -176,15 +187,46 @@ function identityFields(captured: CapturedReport): Record<string, unknown> {
  * after their node closed/archived are recorded anyway and flagged `late`
  * (`nodeStatus`: "completed" | "dropped" | anything else).
  */
+/** True when `next` replaces `previous` at a strictly higher report
+ *  version (preview → full upgrade or a newer report for the same id).
+ *  Callers bump `state.versions.evidenceVersion` on exactly this signal so
+ *  dependent judgments re-validate against the new evidence. */
+export function reportReplacementBumpsEvidence(
+	previous: { version?: number } | undefined,
+	next: { version?: number },
+): boolean {
+	return (next.version ?? 1) > (previous?.version ?? 0);
+}
+
 export function recordCapturedReport(session: ReportStoreSession, captured: CapturedReport, extra: { nodeStatus?: string } = {}): RecordOutcome {
 	const { store, sessionId, base, options } = session;
+	const appendOpts = { ...options, ...(base ? { base } : {}) };
 	let rawRecorded = false;
 	let summaryRecorded = false;
 	if (captured.rawText !== undefined) {
-		rawRecorded = store.appendReportRaw(sessionId, { ...identityFields(captured), rawText: captured.rawText }, { ...options, ...(base ? { base } : {}) }) !== undefined;
-		if (captured.summary) summaryRecorded = store.appendReportSummary(sessionId, { ...identityFields(captured), summary: captured.summary }, { ...options, ...(base ? { base } : {}) }) !== undefined;
+		let existing: ReportStoreRecord | undefined;
+		try {
+			existing = store.readReport(sessionId, captured.reportId, base);
+		} catch {
+			existing = undefined;
+		}
+		// A full text arriving after a preview must UPGRADE the record, not
+		// be discarded by the raw version guard (both captures default to
+		// version 1). A later full is never silently dropped.
+		const upgrade = captured.fullAvailable && !captured.previewOnly && existing !== undefined
+			&& !(existing.fullAvailable === true && typeof existing.rawText === "string" && existing.rawText === captured.rawText);
+		if (upgrade) {
+			const version = Math.max(captured.version ?? 1, (existing.version ?? 1) + 1);
+			const upCaptured = { ...captured, version };
+			rawRecorded = store.appendReportUpgrade(sessionId, { ...identityFields(upCaptured), rawText: captured.rawText }, appendOpts) !== undefined;
+			if (captured.summary) summaryRecorded = store.appendReportSummary(sessionId, { ...identityFields(upCaptured), summary: captured.summary }, appendOpts) !== undefined;
+		} else {
+			rawRecorded = store.appendReportRaw(sessionId, { ...identityFields(captured), rawText: captured.rawText }, appendOpts) !== undefined;
+			if (!rawRecorded && existing?.rawText === captured.rawText) rawRecorded = true;
+			if (captured.summary) summaryRecorded = store.appendReportSummary(sessionId, { ...identityFields(captured), summary: captured.summary }, appendOpts) !== undefined;
+		}
 	} else {
-		rawRecorded = store.appendReportUnavailable(sessionId, { ...identityFields(captured), unavailable: captured.unavailable ?? "unavailable" }, { ...options, ...(base ? { base } : {}) }) !== undefined;
+		rawRecorded = store.appendReportUnavailable(sessionId, { ...identityFields(captured), unavailable: captured.unavailable ?? "unavailable" }, appendOpts) !== undefined;
 	}
 	return { rawRecorded, summaryRecorded, late: extra.nodeStatus === "completed" || extra.nodeStatus === "dropped" };
 }

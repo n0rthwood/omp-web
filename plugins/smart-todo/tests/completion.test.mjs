@@ -20,11 +20,12 @@ import {
 	unhandledReports,
 } from "../src/completion.ts";
 import { MAX_SUMMARY_ATTEMPTS } from "../src/protocol.ts";
-import { applyReport, applyVerdict, mutate, syncGoal } from "../src/state.ts";
+import { applyReport, applyVerdict, mutate, mutateInternal, syncGoal } from "../src/state.ts";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params) => mutate(state, params, LIMITS, "agent");
-const user = (state, params) => mutate(state, params, LIMITS, "user");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "judge") : mutate(state, params, LIMITS, "agent");
+const user = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "user") : mutate(state, params, LIMITS, "user");
 const snapshot = (state) => JSON.stringify(state);
 
 function verifiedParams(state, requirementId = "R1") {

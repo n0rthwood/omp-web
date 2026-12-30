@@ -46,7 +46,7 @@ import { persistExplicitStartupPreferences } from "../../lib/startup-preferences
 import { FOREIGN_LEASE_ERROR } from "../../lib/session-host-transport";
 import { createSessionTransport, sessionSocketPath } from "./transport";
 import { decorateWebUiContext, type WebUiDecoration } from "./ui-decoration";
-import { createWebCompat, withExtensionTools } from "./web-compat";
+import { createSmartTodoAttemptQuery, createWebCompat, withExtensionTools } from "./web-compat";
 import { startIdleReaper } from "./idle";
 import { beginCrashMarker, restoreInterruptedWork } from "./restore";
 import { bindPromptProfile } from "../../lib/prompt-store";
@@ -293,9 +293,12 @@ async function main(): Promise<void> {
     // untrusted path alike, never for the `none` preset, and a PluginManager
     // install of the same package is dropped from the path list so it cannot
     // load twice (see ./builtin-extensions.ts).
+    // Production host channel for Smart TODO summary recovery: rebuilds
+    // ask the host (full-journal view) by attemptId instead of deriving
+    // the status from the branch snapshot alone.
     const builtin = resolveBuiltinExtensionOptions({
       restricted: toolsOption !== undefined,
-      factories: [createSmartTodo({ builtin: true })],
+      factories: [createSmartTodo({ builtin: true, deps: { querySummaryAttempt: createSmartTodoAttemptQuery(sessionManager) } })],
       discoveredExtensionPaths: extensionPaths,
       untrustedExtensionPaths: untrusted?.preloadedExtensionPaths,
     });

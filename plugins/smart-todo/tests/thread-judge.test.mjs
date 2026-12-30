@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildJudgeRequest, parseJudgeOutput } from "../src/judge.ts";
 import { threadMaterials } from "../src/render.ts";
-import { mutate, syncGoal } from "../src/state.ts";
+import { mutate, mutateInternal, syncGoal } from "../src/state.ts";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params) => mutate(state, params, LIMITS, "agent");
-const user = (state, params) => mutate(state, params, LIMITS, "user");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "judge") : mutate(state, params, LIMITS, "agent");
+const user = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "user") : mutate(state, params, LIMITS, "user");
 
 const materials = { goal: "Ship the Jetson port", docs: [{ label: "Latest owner reply", text: "owner said: use 24 fps" }] };
 
@@ -44,4 +45,38 @@ test("threadMaterials includes question, latest owner reply, recent thread, stat
 	assert.match(m.docs[3].text, /Control: active/);
 	assert.match(m.docs[4].text, /no authorization records/);
 	assert.equal(threadMaterials(state, "d99"), undefined);
+});
+
+test("judge queue timeout releases the slot and ignores a provider that never settles on abort", async () => {
+	const { judgeQueue } = await import("../src/judge-queue.ts");
+	const timers = new Map();
+	let id = 0;
+	const asks = [];
+	const queue = judgeQueue({
+		ask: (_kind, _materials, signal) => { const p = Promise.withResolvers(); asks.push({ signal, ...p }); return p.promise; },
+		charge: () => {},
+		setTimeout: (fn, ms) => { timers.set(++id, { fn, ms }); return id; },
+		clearTimer: (key) => timers.delete(key),
+	});
+	const job = (kind) => ({ kind, timeoutMs: 5000, materials: () => ({ goal: "g", docs: [] }), fresh: () => true });
+	const first = queue.enqueue(job("triage"));
+	const second = queue.enqueue(job("ledger"));
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(asks.length, 1);
+	assert.equal(queue.size(), 2);
+	// Fire the timeout without settling the provider: the slot must free at once.
+	[...timers.values()][0].fn();
+	assert.equal(asks[0].signal.aborted, true);
+	const timedOut = await first;
+	assert.equal(timedOut.status, "timeout");
+	assert.equal(timedOut.result.error, "judge timed out");
+	await new Promise((r) => setTimeout(r, 0));
+	assert.equal(asks.length, 2, "next job started without waiting for the aborted provider");
+	assert.equal(queue.size(), 1);
+	// A late provider result is ignored and does not disturb the running job.
+	asks[0].resolve({ dropped: [], output: { late: true }, spend: { calls: 1, inputTokens: 1, outputTokens: 1 }, ms: 1 });
+	asks[1].resolve({ dropped: [], output: {}, spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 1 });
+	assert.equal((await second).status, "ok");
+	await queue.drained();
+	assert.equal(queue.size(), 0);
 });

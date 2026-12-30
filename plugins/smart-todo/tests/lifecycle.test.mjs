@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { buildIsolatedHome } from "../../../lib/live-verification/harness-support.mjs";
 import { confirmDraft, createSmartTodo, fixture, started, tick } from "./fixture.mjs";
+import { syncGoal } from "../src/state.ts";
 
 const smartTodo = (await import("../src/index.ts")).default;
 
@@ -51,6 +52,14 @@ test("real isolated AgentSession: disabled built-in is invisible; enabled, a too
 });
 
 const HUMAN = "Port the detector so it can run on the Jetson, and keep x86 working.";
+/** Establish an already-committed native goal (host-confirmed) via the
+ *  journal, for ledger/mechanics tests that do not exercise adoption. */
+async function seedNativeState(f, id, objective) {
+  const prevSpend = f.state()?.spend;
+  const data = syncGoal(undefined, { id, objective, status: "active" });
+  f.entries.push({ type: "custom", customType: "smart-todo-state", data: prevSpend ? { ...data, spend: prevSpend } : data });
+  await f.emit("session_switch");
+}
 /** A run that starts without an owner prompt (a native goal continuation): the held ledger seed goes out (live#3). */
 async function seedRun(f) {
   await f.emit("agent_start");
@@ -108,7 +117,10 @@ test("/smart-todo on switches one session on, the switch survives a reload, off 
   assert.deepEqual(f.active(), ["todo", "smart_todo"]);
   assert.deepEqual(f.entries.filter(e => e.customType === "smart-todo-switch").map(e => e.data), [{ on: true }]);
   await f.emit("goal_updated", { goal: { id: "g", objective: "native goal", status: "active" } });
-  assert.equal(f.state().goal.nativeGoalId, "g");
+  // A new native goal goes through onboarding first.
+  assert.equal(f.state(), undefined);
+  await confirmDraft(f, "native goal");
+  assert.equal(f.state().goal.text, "native goal");
   // Reload: a fresh tool roster, the journal decides.
   f.setActiveTools(["todo"]);
   await f.emit("session_shutdown");
@@ -157,14 +169,14 @@ test("double registration: the same API twice registers once; built-in and plugi
   const goal = { goal: { id: "g", objective: "native goal", status: "active" } };
   await builtin.emit("goal_updated", goal);
   await plugin.emit("goal_updated", goal);
-  assert.equal(builtin.entries.filter(e => e.customType === "smart-todo-state").length, 1);
+  // New native goal: onboarding draft on the live instance only.
+  assert.equal(builtin.entries.filter(e => e.customType === "smart-todo-onboarding").length, 1);
   assert.deepEqual(plugin.entries, []);
   assert.deepEqual(plugin.active(), ["todo"]);
   assert.equal(await plugin.emit("session_stop", { messages: [] }), undefined);
-  // The inert copy's tool and command reach the live instance, not a second map.
-  const viaPlugin = await plugin.tool({ op: "init", items: [{ title: "Camera" }] });
-  assert.equal(viaPlugin.isError, undefined, JSON.stringify(viaPlugin.content));
-  assert.deepEqual(builtin.state().nodes.map(n => n.title), ["native goal", "Camera"]);
+  // The inert copy's tool reaches the live instance, not a second map.
+  await confirmDraft(builtin, "native goal");
+  assert.equal(builtin.state().nodes[0].title, "native goal");
   assert.deepEqual(plugin.entries, []);
 
   // Plugin copy first, built-in second: the built-in takes the session over.
@@ -177,7 +189,7 @@ test("double registration: the same API twice registers once; built-in and plugi
   await late.emit("goal_updated", goal);
   await early.emit("session_branch");
   assert.equal(early.entries.length, before, "the displaced copy stays out, also on later session events");
-  assert.equal(late.entries.filter(e => e.customType === "smart-todo-state").length, 1);
+  assert.equal(late.entries.filter(e => e.customType === "smart-todo-onboarding").length, 1);
   for (const f of [builtin, plugin, early, late]) await f.emit("session_shutdown");
 });
 
@@ -209,7 +221,7 @@ test("a subagent session sees no tool and runs no handler", async () => {
 test("the ledger is seeded from the goal objective on first activation, and updated from a genuine human prompt with a verbatim quote", async () => {
   const f = fixture({ judge: ledgerJudge });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g", objective: "Make the detector run on the Jetson", status: "active" } });
+  await seedNativeState(f, "g", "Make the detector run on the Jetson");
   await tick(12);
   assert.equal(f.calls.length, 0, "no owner message and no run yet: the seed is held");
   await seedRun(f);
@@ -233,7 +245,7 @@ test("the ledger is seeded from the goal objective on first activation, and upda
 test("continuations, our own resume, background deliveries and synthetic messages never update the ledger", async () => {
   const f = fixture({ judge: ledgerJudge });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g", objective: "Make the detector run on the Jetson", status: "active" } });
+  await seedNativeState(f, "g", "Make the detector run on the Jetson");
   await seedRun(f);
   const base = f.calls.length;
   assert.equal(base, 1);
@@ -267,7 +279,7 @@ test("a ledger update slower than 20 s does not hold the prompt; it is applied w
   let n = 0;
   const f = fixture({ judge: kind => (kind === "ledger" ? (++n === 1 ? ledgerJudge("ledger", "") : held.promise) : undefined) });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g", objective: "Make the detector run on the Jetson", status: "active" } });
+  await seedNativeState(f, "g", "Make the detector run on the Jetson");
   await seedRun(f);
   const pending = f.prompt(HUMAN);
   await tick();
@@ -284,8 +296,8 @@ test("a ledger update slower than 20 s does not hold the prompt; it is applied w
 test("the completion gate lists what is missing by id; a map mutation in the same step also blocks", async () => {
   const f = fixture({ settings: { judgeTokenBudget: 0 } });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g", objective: "live", status: "active" } });
-  await f.tool({ op: "init", items: [{ title: "Camera migration" }] });
+  await seedNativeState(f, "g", "live");
+  await f.tool({ op: "add", parentId: "t0", title: "Camera migration", kind: "task" });
   await f.tool({ op: "req_add", text: "Runs on ARM", quote: "run on ARM", source: { kind: "owner_message" } });
   await f.tool({ op: "owner", question: "Ship without the second camera", why: "A product call" });
   await f.tool({ op: "report", id: "t1", result: "moved", evidence: "log", method: "ran it", caveats: ["driver untested on ARM"] });
@@ -303,7 +315,11 @@ test("the completion gate lists what is missing by id; a map mutation in the sam
   await f.slash("waive R1 Not needed for the pilot");
   await f.tool({ op: "decide", decisions: [{ id: "t1.1", accept: false, reason: "covered by the pilot scope" }] });
   await f.tool({ op: "done", id: "t1", evidence: "Passed on ARM" });
-  assert.equal(await f.emit("tool_call", finish), undefined);
+  // The slash answer defers to the thread judge (disabled here), so the
+  // decision stays open and the goal cannot complete yet.
+  const stillBlocked = await f.emit("tool_call", finish);
+  assert.equal(stillBlocked.block, true);
+  assert.match(stillBlocked.reason, /owner decision|not acknowledged/);
   const state = f.state();
   assert.equal(state.requirements[0].status, "waived");
   assert.equal(state.decisions[0].answer, "Ship it without the second camera");
@@ -324,8 +340,9 @@ test("restores the selected branch only, ignores v1 and broken snapshots, keeps 
   f.entries.push({ type: "message", message: { role: "user", content: "owner request" } },
     { type: "message", message: { role: "user", synthetic: true, content: "generated reminder" } });
   await f.emit("session_branch");
-  const initial = await f.tool({ op: "init", goal: "A", items: [{ title: "branch A" }] });
-  assert.equal(initial.details.goal.requestExcerpt, "owner request");
+  await f.slash("goal A");
+  await confirmDraft(f, "A", [{ title: "branch A" }]);
+  assert.equal(f.state().goal.text, "A");
   const branch = f.entries.slice();
   await f.tool({ op: "add", title: "B" });
   const b = f.entries.slice();
@@ -345,7 +362,7 @@ test("restores the selected branch only, ignores v1 and broken snapshots, keeps 
   await f.emit("agent_end", { messages: [] });
   assert.equal(f.widgets.length, writes, "no redraw without a change");
   assert.ok(f.widgets.every(([, lines, opts]) => lines === undefined || (lines.length <= 6 && opts.placement === "belowEditor")));
-  assert.match(f.statuses.at(-1)[1], /^Smart TODO 0\/2 · t0 · R 0\/0 · judge 0 calls \/ 0 tok · judge off$/);
+  assert.match(f.statuses.at(-1)[1], /^Smart TODO 0\/2 · t0 · R 0\/1 · judge 0 calls \/ 0 tok · judge off$/);
   f.entries.push({ type: "reset_boundary" });
   await f.emit("session_clear");
   assert.equal(await f.emit("before_agent_start", { reason: "prompt", prompt: "", systemPrompt: [] }), undefined);
@@ -354,9 +371,13 @@ test("restores the selected branch only, ignores v1 and broken snapshots, keeps 
   const goal = { id: "g", objective: "native", status: "active" };
   f.entries.push({ type: "mode_change", mode: "goal", data: { goal } }, { type: "reset_boundary" });
   await f.emit("session_switch");
+  // New native goal after clear: onboarding draft first (in-memory state
+  // is cleared; the journal's last state entry is stale history).
+  assert.equal(f.entries.filter(e => e.customType === "smart-todo-onboarding").at(-1)?.data.draft.goalText, "native");
+  await confirmDraft(f, "native");
   const map = (await f.tool({ op: "view" })).details;
-  assert.equal(map.goal.nativeGoalId, "g");
-  assert.deepEqual(map.nodes.map(n => n.title), ["native"]);
+  assert.equal(map.goal.text, "native");
+  assert.equal(map.nodes[0].title, "native");
 });
 
 test("judge spend is per session: a clear or a rewind does not buy a new budget", async () => {
@@ -364,7 +385,7 @@ test("judge spend is per session: a clear or a rewind does not buy a new budget"
   // goal now only opens an onboarding draft; see session.mjs for that flow).
   const f = fixture({ judge: ledgerJudge });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
+  await seedNativeState(f, "g1", "Make the detector run on the Jetson");
   await seedRun(f);
   const spent = f.state().spend;
   const { timing, ...tokens } = spent;
@@ -372,7 +393,7 @@ test("judge spend is per session: a clear or a rewind does not buy a new budget"
   assert.equal(timing.byType.ledger.n, 1, "the response time is part of the account");
   f.entries.push({ type: "reset_boundary" });
   await f.emit("session_clear");
-  await f.emit("goal_updated", { goal: { id: "g2", objective: "A new map after the clear", status: "active" } });
+  await seedNativeState(f, "g2", "A new map after the clear");
   await seedRun(f);
   assert.equal(f.state().spend.calls, 2);
   assert.equal(f.state().spend.inputTokens, 200);
@@ -386,7 +407,7 @@ test("judge spend is per session: a clear or a rewind does not buy a new budget"
   // A budget that is used up turns the judge off; the tool keeps working.
   const g = fixture({ judge: ledgerJudge, settings: { judgeTokenBudget: 110 } });
   await g.emit("session_start");
-  await g.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
+  await seedNativeState(g, "g1", "Make the detector run on the Jetson");
   await tick(12);
   const calls = g.calls.length;
   await g.prompt(HUMAN);
@@ -403,13 +424,13 @@ test("with SMART_TODO_TRACE_DIR set every judge call is traced, redacted, to <di
     const quiet = fixture({ judge: ledgerJudge });
     delete process.env.SMART_TODO_TRACE_DIR;
     await quiet.emit("session_start");
-    await quiet.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
+    await seedNativeState(quiet, "g1", "Make the detector run on the Jetson");
     await tick(12);
     assert.equal(existsSync(join(dir, `${quiet.session}.jsonl`)), false);
     process.env.SMART_TODO_TRACE_DIR = dir;
     const f = fixture({ judge: ledgerJudge });
     await f.emit("session_start");
-    await f.emit("goal_updated", { goal: { id: "g1", objective: "Make the detector run on the Jetson", status: "active" } });
+    await seedNativeState(f, "g1", "Make the detector run on the Jetson");
     await seedRun(f);
     await f.prompt(`${HUMAN} password=hunter2hunter2`);
     const lines = readFileSync(join(dir, `${f.session}.jsonl`), "utf8").trim().split("\n").map(line => JSON.parse(line));

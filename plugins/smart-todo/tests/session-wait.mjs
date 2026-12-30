@@ -142,7 +142,10 @@ async function start() {
     assert.equal(out.isError, undefined, JSON.stringify(out.content));
     return out;
   };
-  await run({ op: "goal_start", goalText: "Make the probe run", ownerMessageId: "owner-start", inputEventId: "input-start" });
+  // Slash goal records a real owner input, then the draft is finished
+  // through the tool path and confirmed via the slash path.
+  const action = session.extensionRunner.getCommand("smart-todo");
+  await action.handler("goal Make the probe run --no-start", session.extensionRunner.createContext());
   await run({ op: "goal_ground", facts: [{ claim: "Make the probe run", source: "document", locator: "fixture" }] });
   await run({
     op: "goal_plan",
@@ -155,7 +158,7 @@ async function start() {
   });
   await run({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" });
   await run({ op: "goal_propose" });
-  await run({ op: "goal_confirm", ownerMessageId: "owner-confirm", inputEventId: "input-confirm", text: "确认，按这个计划开始" });
+  await action.handler("confirm 确认，按这个计划开始", session.extensionRunner.createContext());
   current = session;
   judged.length = 0;
   requests.length = 0;

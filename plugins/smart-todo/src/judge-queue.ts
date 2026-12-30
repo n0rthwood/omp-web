@@ -61,6 +61,7 @@ export interface JudgeJob {
 
 export type JudgeOutcome =
 	| { status: "ok"; result: JudgeResult }
+	| { status: "timeout"; result: JudgeResult }
 	| { status: "stale" | "cancelled" | "skipped"; result?: JudgeResult };
 
 export interface JudgeQueueHost {
@@ -121,19 +122,32 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 		controllers.add(controller);
 		running++;
 		let timer: TimerHandle;
+		// Race the provider against an explicit timeout outcome: aborting is
+		// only a hint — a provider that never settles on abort must not hold
+		// the slot. On timeout the slot is released at once and any late
+		// provider result is ignored.
+		const { promise: timeout, resolve: resolveTimeout } = Promise.withResolvers<"timeout">();
 		try {
-			timer = host.setTimeout(() => controller.abort(), Math.max(1, job.timeoutMs));
+			timer = host.setTimeout(() => { controller.abort(); resolveTimeout("timeout"); }, Math.max(1, job.timeoutMs));
 		} catch {
 			timer = undefined;
+			resolveTimeout("timeout");
 		}
-		let result: JudgeResult;
+		let raced: { kind: "result"; result: JudgeResult } | { kind: "timeout" };
 		try {
 			const info: AskInfo = { blocking: job.blocking === true, queuedMs: Math.max(0, clock() - queuedAt) };
-			result = job.run
-				? await job.run(controller.signal, info)
-				: await host.ask(job.kind, materials, controller.signal, tierOf(job.kind, job.tier), info);
+			const provider = (async () => job.run
+				? job.run(controller.signal, info)
+				: host.ask(job.kind, materials, controller.signal, tierOf(job.kind, job.tier), info))();
+			// A late settle after a timeout must never surface as an
+			// unhandled rejection or change the outcome.
+			provider.catch(() => {});
+			raced = await Promise.race([
+				provider.then((result) => ({ kind: "result" as const, result })),
+				timeout.then(() => ({ kind: "timeout" as const })),
+			]);
 		} catch {
-			result = { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
+			raced = { kind: "result", result: { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 } };
 		} finally {
 			running--;
 			controllers.delete(controller);
@@ -143,6 +157,10 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 				// A host that cannot clear a fired timer is not our problem.
 			}
 		}
+		if (raced.kind === "timeout") {
+			return { status: "timeout", result: { dropped: [], error: "judge timed out", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 } };
+		}
+		const result = raced.result;
 		let stale = born !== generation;
 		if (!stale) {
 			try {

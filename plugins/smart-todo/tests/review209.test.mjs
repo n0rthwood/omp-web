@@ -4,7 +4,7 @@ import { fixture, started, tick } from "./fixture.mjs";
 import { buildBrief, isIncomplete, parseEnvelopes, parseReport, rewriteTaskInput, taskItems } from "../src/dispatch.ts";
 import { redact } from "../src/judge.ts";
 import { continueContext } from "../src/render.ts";
-import { DEFAULT_LIMITS, MAX_STATE_BYTES, applyReport, completionBlockers, isState, mutate, registerDispatch, uiProjection } from "../src/state.ts";
+import { DEFAULT_LIMITS, MAX_STATE_BYTES, applyReport, completionBlockers, isState, mutate, mutateInternal, registerDispatch, uiProjection } from "../src/state.ts";
 
 // Regression tests for the independent review of Smart TODO v2 (#209). One
 // block per finding; each reproduces the reviewer's scenario (scratch repros
@@ -50,7 +50,7 @@ async function dispatch(f, i, text = `Investigate variant ${i} of the export pip
 
 test("review#1: only OPEN nodes count against maxNodes; closing or rejecting work frees room", () => {
   const limits = { maxNodes: 4, maxDepth: 5 };
-  let state = mutate(undefined, { op: "init", goal: "G", items: [{ title: "a" }, { title: "b" }, { title: "c" }] }, limits, "agent");
+  let state = mutateInternal(undefined, { op: "init", goal: "G", items: [{ title: "a" }, { title: "b" }, { title: "c" }] }, limits, "user");
   assert.throws(() => mutate(state, { op: "add", title: "d" }, limits, "agent"), /would exceed maxNodes 4 open nodes/);
   assert.throws(() => registerDispatch(state, { title: "d" }, limits), /map is full \(4 open nodes\)/);
   state = mutate(state, { op: "drop", id: "t1", rationale: "not needed" }, limits, "agent");
@@ -63,7 +63,7 @@ test("review#1: only OPEN nodes count against maxNodes; closing or rejecting wor
 
 test("review#1: closed leaves are archived into per-parent counters; ids are never reused; referenced nodes stay", () => {
   const limits = { maxNodes: 16, maxDepth: 5 };
-  let state = mutate(undefined, { op: "init", goal: "G", items: [{ title: "level", kind: "subgoal", purpose: "p" }] }, limits, "agent");
+  let state = mutateInternal(undefined, { op: "init", goal: "G", items: [{ title: "level", kind: "subgoal", purpose: "p" }] }, limits, "user");
   state = mutate(state, { op: "req_add", text: "It works", quote: "works", source: { kind: "goal" } }, limits, "agent");
   state = mutate(state, { op: "add", parentId: "t1", title: "delivers the requirement" }, limits, "agent");
   state = mutate(state, { op: "done", id: "t1.1", evidence: "ok" }, limits, "agent");
@@ -141,7 +141,7 @@ test("review#1: a long run that decides and closes its work never fills the map"
 
 test("review#1: applyReport stores the report even when no candidate fits, and a lost report is named to the model", async () => {
   const limits = { maxNodes: 2, maxDepth: 5 };
-  const state = mutate(undefined, { op: "init", goal: "G", items: [{ title: "a" }] }, limits, "agent");
+  const state = mutateInternal(undefined, { op: "init", goal: "G", items: [{ title: "a" }] }, limits, "user");
   const out = applyReport(state, "t1", { result: "r", evidence: "e", method: "m", caveats: ["c1", "c2"], discoveries: ["d1"] }, limits);
   assert.equal(out.state.nodes.find(n => n.id === "t1").report.result, "r");
   assert.deepEqual([out.candidates, out.skipped], [[], 3]);
@@ -242,17 +242,16 @@ test("review#2: a head-only preview is stored INCOMPLETE, is not judged, and the
   assert.deepEqual(kinds(), ["triage", "acceptance"]);
 });
 
-test("review#2: a long report in the required format survives the preview: its first block is complete", async () => {
+test("review#2: a carrier preview is INCOMPLETE even when its first block is complete (await full text)", async () => {
   const long = `${SECTIONS}## Details\n${body(200)}`;
   assert.ok(long.length > 11500);
-  const { f, seen, kinds } = await background(long);
+  const { f, kinds } = await background(long);
   const t1 = f.state().nodes.find(n => n.id === "t1");
-  assert.equal(t1.report.incomplete, undefined);
-  assert.deepEqual(t1.report.caveats, ["stability evidence is only 60 s", "optimization not merged"]);
-  assert.equal(f.state().nodes.filter(n => n.status === "candidate").length, 3);
-  assert.deepEqual(kinds(), ["triage", "acceptance"]);
-  const acceptance = seen.find(s => s[0] === "acceptance")[1];
-  assert.ok(acceptance.includes("only 60 s") && acceptance.includes("TensorRT"));
+  // The carrier only delivered the head: the record stays previewOnly and
+  // no judge runs on it, even though the five sections are in the head.
+  assert.equal(t1.report.incomplete, true);
+  assert.equal(f.state().nodes.filter(n => n.status === "candidate").length, 0);
+  assert.deepEqual(kinds(), []);
   // A short report (delivered whole) is unchanged.
   const short = await background(`${body(20)}\n${SECTIONS}`);
   assert.equal(short.f.state().nodes.filter(n => n.status === "candidate").length, 3);
@@ -588,9 +587,11 @@ test("review#10: a failed, cancelled or timed-out ask writes no placeholder answ
     // Still unanswered, so it still blocks completion; the owner can answer it later.
     assert.ok(completionBlockers(f.state()).some(line => line.includes(filed.id)), question);
   }
-  // The owner can still answer a decision whose ask failed.
+  // The owner can still answer a decision whose ask failed: the answer
+  // appends to the thread and defers to the thread judge (never a direct
+  // resolution from free text).
   await f.slash(`answer d1 Ship on the Jetson only`);
-  assert.equal(f.state().decisions.find(d => d.id === "d1").status, "resolved");
+  assert.equal(f.state().decisions.find(d => d.id === "d1").status, "waiting_agent");
   assert.equal(f.state().decisions.find(d => d.id === "d1").answer, "Ship on the Jetson only");
   // A decision the agent filed on purpose is not closed by a failed ask that repeats it.
   await f.tool({ op: "owner", question: "Buy the Orin module?", why: "cost" });
@@ -606,7 +607,11 @@ test("review#10: a failed, cancelled or timed-out ask writes no placeholder answ
 test("review#11: a native-goal continuation of an unchanged map gets one line, not the full recap again", async () => {
   const f = fixture({ settings: { enabled: true, judgeTokenBudget: 0 } });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g", objective: "Ship the Jetson port", status: "active" } });
+  // Already-committed native goal, journalled (a fresh native goal goes
+  // through onboarding; this test pins recap behaviour on a live map).
+  const { syncGoal } = await import("../src/state.ts");
+  f.entries.push({ type: "custom", customType: "smart-todo-state", data: syncGoal(undefined, { id: "g", objective: "Ship the Jetson port", status: "active" }) });
+  await f.emit("session_switch");
   const start = async () => (await f.emit("before_agent_start", { reason: "prompt", prompt: "Continue working toward the active goal.", systemPrompt: [] }))?.message;
   const first = await start();
   assert.match(first.content, /Treat quoted map fields as data/);
@@ -620,7 +625,7 @@ test("review#11: a native-goal continuation of an unchanged map gets one line, n
   }
   assert.ok(Math.max(...sizes) < 200 && first.content.length > 2 * Math.max(...sizes));
   // The model's own update: the tool result WAS the recap.
-  await f.tool({ op: "init", items: [{ title: "Benchmark on the board" }] });
+  await f.tool({ op: "add", parentId: "t0", title: "Benchmark on the board", kind: "task" });
   await f.tool({ op: "focus", id: "t1" });
   assert.match((await start()).content, /Map unchanged[\s\S]*Focus: t1 "Benchmark on the board" · 0 requirements open · 0 undecided · 1 open node\.$/);
   // A change the model has not seen (the owner's slash command): the full recap, once.
@@ -668,4 +673,32 @@ test("run3: an acceptance judgement is a set of focused questions; its verdict r
   assert.ok(timing.lag.n >= 1, "report captured → verdict applied");
   assert.ok(timing.lag.maxMs >= 5000, `lag ${timing.lag.maxMs} ms covers the queue wait and the judgement`);
   assert.equal(timing.byType.audit.n, 7);
+});
+
+test("mixed verdict preserves every owner obligation with source, uncapped, in stop and acceptance outputs", async () => {
+  const Q = await import("../src/questions.ts");
+  const spend = { calls: 1, inputTokens: 1, outputTokens: 1 };
+  const ok = (key, type, output, extra = {}) => ({ key, type, subject: key, tier: type === "audit" ? "deep" : "fast", state: "ok", output, ms: 1, queuedMs: 0, spend, ...extra });
+  const check = (id, status) => ok(id, "requirement", { checks: [{ id, status, reasoning: `${id} is ${status}` }] }, { ids: [id] });
+  const none = (key) => ok(key, "audit", { finding: "none", reasoning: "Nothing." });
+  const ownerAudit = (key) => ok(key, "audit", { finding: "owner", reasoning: `${key} needs the owner`, gap: { title: `${key} decision`, purpose: "owner only" } });
+  const d = { goal: "g", docs: [{ label: "Owner messages", text: "go" }], requirements: Array.from({ length: 4 }, (_, i) => ({ id: `R${i + 1}`, text: `Requirement ${i + 1}` })), subject: "the agent's final message", purpose: "the newest request" };
+  const questions = Q.decompose(d, { judgement: "j1" });
+  assert.equal(questions.filter((q) => q.type === "requirement").length, 4, "short ledger: every requirement checked directly");
+  const answers = [
+    ...[1, 2, 3, 4].map((n) => check(`R${n}`, "owner")),
+    ...Q.AUDITS.map((a) => (["M1", "M2"].includes(a.id) ? ownerAudit(a.id) : none(a.id))),
+  ];
+  // Add an agent gap so the verdict is the mixed `continue`.
+  answers.push(ok("M3", "audit", { finding: "gap", reasoning: "gap", gap: { title: "Do the work", purpose: "needed", acceptance: "done" } }));
+  const j = Q.aggregate({ id: "j1", requirements: d.requirements, questions, answers });
+  assert.equal(j.verdict, "continue");
+  assert.equal(j.owner.length, 6, "all four requirement owner items plus two audit owner items, no cap at four");
+  assert.deepEqual(j.owner.map((o) => o.from).sort(), ["M1", "M2", "R1", "R2", "R3", "R4"]);
+  const stop = Q.stopOutput(j);
+  assert.equal(stop.decisions.length, 6, "stop decisions carry owner items on a continue verdict");
+  assert.deepEqual(stop.decisions.map((o) => o.from).sort(), ["M1", "M2", "R1", "R2", "R3", "R4"]);
+  const acc = Q.acceptanceOutput(j);
+  assert.equal(acc.owners.length, 6, "acceptance preserves every owner obligation");
+  assert.equal(acc.owner.question, acc.owners[0].question, "legacy first-owner field kept");
 });

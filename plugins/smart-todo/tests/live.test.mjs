@@ -6,7 +6,7 @@ import test from "node:test";
 import { buildIsolatedHome } from "../../../lib/live-verification/harness-support.mjs";
 import { fixture, started, tick } from "./fixture.mjs";
 import { agentReadDelivery, jobDeliveries, parseEnvelopes, textDeliveries } from "../src/dispatch.ts";
-import { applyVerdict, DEFAULT_LIMITS, mutate } from "../src/state.ts";
+import { applyVerdict, DEFAULT_LIMITS, mutate, mutateInternal, syncGoal } from "../src/state.ts";
 import { ledgerMaterials } from "../src/render.ts";
 
 // The three defects of the first live run (#209). All data here is synthetic.
@@ -17,6 +17,12 @@ import { ledgerMaterials } from "../src/render.ts";
 //   live#3  the goal objective and the owner's first message are one ledger
 //           call, and a restated requirement is not added.
 
+/** Already-committed native goal, journalled (fresh native goals go
+ *  through onboarding; these tests pin ledger-call mechanics). */
+async function seedNativeState(f, id, objective) {
+  f.entries.push({ type: "custom", customType: "smart-todo-state", data: syncGoal(undefined, { id, objective, status: "active" }) });
+  await f.emit("session_switch");
+}
 const REPORT = (name, extra = "") => [
   "## Result", `${name}: measured on the board.`,
   "## Evidence", "bench.log, three runs",
@@ -403,7 +409,7 @@ test("live#3 the goal objective and the owner's first message are read in ONE le
   } : undefined);
   const f = fixture({ judge: ledger });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g", objective: OBJECTIVE, status: "active" } });
+  await seedNativeState(f, "g", OBJECTIVE);
   await tick(12);
   assert.equal(f.calls.length, 0, "no owner message and no run yet: the goal-only seed is held");
   await f.prompt("Get the detector going on the Jetson; x86 still has to work.");
@@ -426,7 +432,7 @@ test("live#3 a prompt the host did not announce still shares its ledger call wit
   const ledger = kind => (kind === "ledger" ? { reasoning: "x", add: [{ text: "The detector runs on the Jetson", quote: "run on the Jetson" }], modify: [], waive: [], answers: [] } : undefined);
   const f = fixture({ judge: ledger });
   await f.emit("session_start");
-  await f.emit("goal_updated", { goal: { id: "g", objective: OBJECTIVE, status: "active" } });
+  await seedNativeState(f, "g", OBJECTIVE);
   // No `input` event: the run start cannot tell whose prompt this is.
   await f.emit("before_agent_start", { reason: "prompt", prompt: "Please run on the Jetson.", systemPrompt: [] });
   await f.emit("agent_start");
@@ -442,7 +448,7 @@ test("live#3 a prompt the host did not announce still shares its ledger call wit
 
   const g = fixture({ judge: ledger });
   await g.emit("session_start");
-  await g.emit("goal_updated", { goal: { id: "g", objective: OBJECTIVE, status: "active" } });
+  await seedNativeState(g, "g", OBJECTIVE);
   await g.emit("before_agent_start", { reason: "prompt", prompt: "Continue working toward the active goal.", systemPrompt: [] });
   await g.emit("agent_start");
   await tick(12);
@@ -465,12 +471,12 @@ test("live#3 the ledger prompt shows the existing requirements and forbids resta
   assert.match(call.system, /Use "modify" only for an owner change/);
   assert.match(call.system, /add only the new, independently checkable part/);
   assert.match(call.user, /Current requirements =====\nR1 \[open\] Ship the Jetson port — quote: "Ship the Jetson port"\nR2 \[open\] Must run on the Jetson — quote: "run on the Jetson"/);
-  const state = mutate(undefined, { op: "init", goal: "g" }, DEFAULT_LIMITS, "user");
+  const state = mutateInternal(undefined, { op: "init", goal: "g" }, DEFAULT_LIMITS, "user");
   assert.equal(ledgerMaterials(state, { goal: true, messages: ["m"] }).docs[0].label, "Current requirements");
 });
 
 test("live#3 applyVerdict drops a ledger add that restates an existing requirement: same text or the same owner quote", () => {
-  let state = mutate(undefined, { op: "init", goal: OBJECTIVE }, DEFAULT_LIMITS, "user");
+  let state = mutateInternal(undefined, { op: "init", goal: OBJECTIVE }, DEFAULT_LIMITS, "user");
   state = mutate(state, { op: "req_add", text: "The detector runs on the Jetson", quote: "run on the Jetson", source: { kind: "goal" } }, DEFAULT_LIMITS, "agent");
   const out = applyVerdict(state, "ledger", {
     reasoning: "The message repeats the objective.",

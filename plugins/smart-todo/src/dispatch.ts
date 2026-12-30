@@ -325,13 +325,16 @@ export interface TaskEnvelope {
 }
 
 /**
- * Whether a delivered report is head-only: a `<preview>` envelope, or a text
- * of preview size, whose summary block is missing a section or was not closed.
+ * Whether a delivered report is head-only. A carrier-marked preview is
+ * ALWAYS head-only — even when its five-section summary block happens to
+ * be complete and closed: the carrier only delivered the head, so the
+ * record must stay previewOnly and await the full text. Without a carrier
+ * flag, a preview-sized text missing sections is also head-only.
  */
 export function isIncomplete(parsed: ParsedReport, text: string, preview: boolean): boolean {
+	if (preview) return true;
 	const size = [...text].length;
-	const cut = preview || (size >= PREVIEW_CHARS / 2 && size <= PREVIEW_CHARS);
-	return cut && (parsed.missing.length > 0 || (preview && !parsed.closed));
+	return size >= PREVIEW_CHARS / 2 && size <= PREVIEW_CHARS && parsed.missing.length > 0;
 }
 
 /**

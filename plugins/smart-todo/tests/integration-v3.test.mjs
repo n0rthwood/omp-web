@@ -1,12 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fixture, started, tick } from "./fixture.mjs";
+import { fixture, ownerInput, started, tick } from "./fixture.mjs";
+import { mutate, mutateInternal, syncGoal } from "../src/state.ts";
+
+const LIMITS = { maxNodes: 96, maxDepth: 5 };
 
 const draftOf = (f) => f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
 
 async function onboard(f, goalText = "Ship the Jetson port") {
 	await f.emit("session_start");
-	let out = await f.tool({ op: "goal_start", goalText, ownerMessageId: "m-start", inputEventId: "e-start" });
+	const startId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	let out = await f.tool({ op: "goal_start", goalText, ownerMessageId: startId, inputEventId: startId });
 	assert.equal(out.isError, undefined, out.content[0].text);
 	out = await f.tool({ op: "goal_ground", facts: [{ claim: "Jetson board present", source: "repo", locator: "boards/jetson" }], assumptions: [] });
 	assert.equal(out.isError, undefined, out.content[0].text);
@@ -34,12 +38,9 @@ test("onboarding: draft -> review -> propose -> owner confirm -> init; self-conf
 	const self = await f.tool({ op: "goal_confirm", proposalId: draftOf(f).proposal.proposalId });
 	assert.equal(self.isError, true, self.content[0].text);
 	assert.equal(f.state(), undefined);
-	// Owner confirm with real evidence atomically inits.
-	const ok = await f.tool({
-		op: "goal_confirm", proposalId: draftOf(f).proposal.proposalId,
-		ownerMessageId: "m-confirm", inputEventId: "e-confirm", text: "确认，按这个计划开始",
-	});
-	assert.equal(ok.isError, undefined, ok.content[0].text);
+	// Owner confirm (slash path, real recorded input) atomically inits.
+	await f.slash("confirm 确认，按这个计划开始");
+	assert.match(f.notices.at(-1)[0], /confirmed and initialized/);
 	const state = f.state();
 	assert.equal(state.goal.text, "Ship the Jetson port");
 	assert.equal(state.nodes[0].id, "t0");
@@ -47,7 +48,8 @@ test("onboarding: draft -> review -> propose -> owner confirm -> init; self-conf
 	// Execution gate during a fresh draft: start is blocked.
 	const g = fixture();
 	await g.emit("session_start");
-	await g.tool({ op: "goal_start", goalText: "Blocked goal", ownerMessageId: "m1", inputEventId: "e1" });
+	const blockedId = await ownerInput(g, "把这个作为 goal 启动 smart todo");
+	await g.tool({ op: "goal_start", goalText: "Blocked goal", ownerMessageId: blockedId, inputEventId: blockedId });
 	await g.slash("start");
 	assert.match(g.notices.at(-1)[0], /blocked/);
 	assert.equal(g.state(), undefined);
@@ -65,10 +67,13 @@ test("answer slash flags parse, thread judge runs, duplicate inputEventId is ide
 	await tick(12);
 	const state = f.state();
 	const d = state.decisions.find((x) => x.id === "d1");
-	assert.equal(d.thread.at(-1).text, "What do you mean by SERP?", "flags must not leak into answer text");
-	assert.equal(d.thread.at(-1).inputEventId, "evt-42");
-	// Thread judge classified it as agent work (not resolved by the judge).
+	const ownerEntry = d.thread.find((m) => m.role === "owner");
+	assert.equal(ownerEntry.text, "What do you mean by SERP?", "flags must not leak into answer text");
+	assert.equal(ownerEntry.inputEventId, "evt-42");
+	// Thread judge returned no usable verdict: bounded needs_agent outcome
+	// (persisted concrete follow-up), never a hang.
 	assert.equal(d.status, "waiting_agent");
+	assert.match(d.thread.at(-1).text, /needs_agent/);
 	// Duplicate delivery of the same inputEventId: no second thread message.
 	const lenBefore = d.thread.length;
 	await f.slash(cmd);
@@ -92,7 +97,7 @@ test("pause input blocks auto-continue (0 wakes); resume works; ambiguous scope 
 });
 
 test("completion request -> ack -> t0 close; non-ack does not close", async () => {
-	const f = await started(() => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }), "Ship the Jetson port", [{ title: "Only task" }]);
+	const f = await started({ judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
 	await tick();
 	// Drive the map to a satisfied, work-clear state through the tool.
 	// Onboarding seeded R1 (the goal itself); req_add becomes R2. Both
@@ -101,18 +106,15 @@ test("completion request -> ack -> t0 close; non-ack does not close", async () =
 	await f.tool({ op: "done", id: "t1", evidence: "e" });
 	await f.tool({ op: "req_met", id: "R1", evidence: "port runs", nodes: ["t1"] });
 	await f.tool({ op: "req_met", id: "R2", evidence: "p95 12 ms", nodes: ["t1"] });
-	for (const requirementId of ["R1", "R2"]) {
-		const v = f.state().versions;
-		const ver = await f.tool({
-			op: "verification", requirementId, kind: "deliverable", status: "verified", verifiedBy: "evidence",
-			verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: v.goalVersion, validForEvidenceVersion: v.evidenceVersion,
-			requirementVersion: v.requirementVersion, evidenceRefs: [{ id: "t1", kind: "artifact", locator: "t1.log" }],
-		});
-		assert.equal(ver.isError, undefined, ver.content[0].text);
-	}
-	// Stop: exactly one completion request, no continue.
+	// No hand-injected verifications: the stop judge must verify the met
+	// claims itself (B2 verification pipeline), then completion is requested.
 	const out = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
 	assert.equal(out, undefined);
+	assert.ok(f.state().verifications.filter((v) => v.status === "verified").length >= 2, "judge must create verification records for met claims");
+	// A second stop must not double-request: the attempt is already requested.
+	const out2 = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
+	assert.equal(out2, undefined);
+	assert.equal(f.sent.filter((s) => s.payload.customType === "smart-todo:complete").length, 1);
 	assert.equal(f.state().completion.summaryState, "requested");
 	assert.equal(f.sent.filter((s) => s.payload.customType === "smart-todo:complete").length, 1);
 	// A tool-carrying assistant message must not ack.
@@ -142,13 +144,17 @@ test("parseSmartTodoAnswerText mirrors the host grammar", async () => {
 	const { parseSmartTodoAnswerText } = await import("../src/index.ts");
 	const parsed = parseSmartTodoAnswerText("answer d2 yes please --input-event-id=e9 --expected-thread-seq=3 --owner-message-id=m9");
 	assert.deepEqual(parsed, { decisionId: "d2", answer: "yes please", meta: { inputEventId: "e9", expectedThreadSeq: 3, ownerMessageId: "m9" } });
+	const scoped = parseSmartTodoAnswerText("answer d2 yes please --branch-id=br-1 --goal-id=g-1 --input-event-id=e9");
+	assert.deepEqual(scoped.meta, { branchId: "br-1", goalId: "g-1", inputEventId: "e9" });
+	assert.equal(scoped.answer, "yes please");
 });
 
 test("goal_confirm: one state commit, draft_confirmed journaled, old goalHistory preserved", async () => {
 	const f = await started(() => undefined, "Old goal");
 	await tick();
+	const start2Id = await ownerInput(f, "把这个作为 goal 启动 smart todo");
 	const steps = [
-		{ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: "m-start2", inputEventId: "e-start2" },
+		{ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: start2Id, inputEventId: start2Id },
 		{ op: "goal_ground", facts: [{ claim: "Jetson board present", source: "repo", locator: "boards/jetson" }], assumptions: [] },
 		{ op: "goal_plan", vision: { original: "Ship the Jetson port", successCriteria: ["Jetson port runs"], constraints: [] }, phases: [{ title: "Port", purpose: "Port the build", acceptance: "Jetson port runs" }], requirements: [{ text: "Jetson port runs", quote: "Ship the Jetson port" }] },
 		{ op: "goal_review", verdict: "accept", reasoning: "plan is sound" },
@@ -159,8 +165,8 @@ test("goal_confirm: one state commit, draft_confirmed journaled, old goalHistory
 		assert.equal(out.isError, undefined, out.content[0].text);
 	}
 	const stateBefore = f.entries.filter((e) => e.customType === "smart-todo-state").length;
-	const ok = await f.tool({ op: "goal_confirm", proposalId: draftOf(f).proposal.proposalId, ownerMessageId: "m-confirm2", inputEventId: "e-confirm2", text: "确认，按这个计划开始" });
-	assert.equal(ok.isError, undefined, ok.content[0].text);
+	await f.slash("confirm 确认，按这个计划开始");
+	assert.match(f.notices.at(-1)[0], /confirmed and initialized/);
 	assert.equal(f.entries.filter((e) => e.customType === "smart-todo-state").length, stateBefore + 1, "confirm must persist exactly one state commit (no init + req_add loop)");
 	const state = f.state();
 	assert.equal(state.goalId, `goal-${draftOf(f).draftId}`);
@@ -196,23 +202,25 @@ test("dedicated thread judge: structured verdicts applied, unbacked resolve degr
 });
 
 test("native goal completion: payload recorded exactly once, only after ack", async () => {
-	const f = await started(() => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }), "Ship the Jetson port", [{ title: "Only task" }]);
-	await tick();
-	// Adopt a native goal (mode_change + reset, as the host delivers it).
-	f.entries.push({ type: "mode_change", mode: "goal", data: { goal: { id: "g-native", objective: "Ship the Jetson port", status: "active" } } }, { type: "reset_boundary" });
-	await f.emit("session_switch");
-	const init = await f.tool({ op: "init", items: [{ title: "Only task" }] });
-	assert.equal(init.isError, undefined, init.content[0].text);
-	await f.tool({ op: "req_add", text: "Must be fast", quote: "make it fast", source: "goal" });
-	await f.tool({ op: "done", id: "t1", evidence: "e" });
-	await f.tool({ op: "req_met", id: "R1", evidence: "p95 12 ms", nodes: ["t1"] });
-	const v = f.state().versions;
-	const ver = await f.tool({
+	const f = fixture({ judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) });
+	await f.emit("session_start");
+	// Establish an already-committed native goal (host-confirmed) through
+	// the reducer, journalled — a fresh native goal now goes through
+	// onboarding instead of init.
+	let state = syncGoal(undefined, { id: "g-native", objective: "Ship the Jetson port", status: "active" });
+	state = mutate(state, { op: "add", parentId: "t0", title: "Only task", kind: "task" }, LIMITS, "agent");
+	state = mutate(state, { op: "done", id: "t1", evidence: "e" }, LIMITS, "agent");
+	state = mutate(state, { op: "req_add", text: "Must be fast", quote: "make it fast", source: "goal" }, LIMITS, "agent");
+	state = mutate(state, { op: "req_met", id: "R1", evidence: "p95 12 ms", nodes: ["t1"] }, LIMITS, "agent");
+	const v = state.versions;
+	state = mutateInternal(state, {
 		op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence",
 		verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: v.goalVersion, validForEvidenceVersion: v.evidenceVersion,
 		requirementVersion: v.requirementVersion, evidenceRefs: [{ id: "t1", kind: "artifact", locator: "t1.log" }],
-	});
-	assert.equal(ver.isError, undefined, ver.content[0].text);
+	}, LIMITS, "judge");
+	f.entries.push({ type: "custom", customType: "smart-todo-state", data: state });
+	await f.emit("session_switch");
+	await tick();
 	const completions = () => f.entries.filter((e) => e.customType === "smart-todo-completion");
 	await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
 	assert.equal(completions().length, 0, "no payload before ack");
@@ -288,4 +296,203 @@ test("direct-save audit: thread judge verdict is journaled as its own state entr
 	assert.ok(stateEntries.length > before, "thread judge resolution must append a state entry");
 	const last = stateEntries.at(-1);
 	assert.equal(last.data.decisions.find((d) => d.id === "d1").status, "waiting_agent");
+});
+
+// ---------------------------------------------------------------------------
+// B2 regressions (node:t7.2.10.5)
+// ---------------------------------------------------------------------------
+
+test("B2: stop judge satisfaction lands verification records and reaches completion", async () => {
+	const f = await started({ judge: () => ({ verdict: "done", reasoning: "Met.", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	await f.tool({ op: "done", id: "t1", evidence: "e" });
+	await f.tool({ op: "req_met", id: "R1", evidence: "port runs", nodes: ["t1"] });
+	const out = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
+	assert.equal(out, undefined);
+	assert.ok(f.state().verifications.some((v) => v.requirementId === "R1" && v.status === "verified"), "judge satisfaction must create a verified record");
+	assert.equal(f.state().completion.summaryState, "requested");
+});
+
+test("B2: paused session performs 0 auto-continues", async () => {
+	const f = await started({ judge: () => ({ verdict: "continue", reasoning: "keep going", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Camera" }]);
+	await tick();
+	await f.prompt("停下来，你在干什么先给我说清楚");
+	assert.equal(f.state().control.mode, "paused_by_owner");
+	const wakesBefore = f.state().cycle?.wakesSent ?? 0;
+	const out = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "Stopping." } });
+	assert.equal(out, undefined);
+	assert.equal(f.state().cycle?.wakesSent ?? 0, wakesBefore, "paused must not wake");
+});
+
+test("B2: answer with stale expectedThreadSeq errors and does not commit", async () => {
+	const f = await started({ judge: () => undefined }, "Ship the Jetson port", [{ title: "Camera" }]);
+	await tick();
+	await f.tool({ op: "owner", question: "What is a SERP?", why: "Owner asked", options: [] });
+	const before = f.state().decisions.find((d) => d.id === "d1").thread.length;
+	await f.slash("answer d1 some answer --expected-thread-seq=99");
+	assert.equal(f.state().decisions.find((d) => d.id === "d1").thread.length, before, "stale seq must not append");
+	assert.match(f.notices.at(-1)[0], /stale|expectedThreadSeq/i);
+});
+
+test("B2: host attempt status derives from persisted completion", async () => {
+	const { smartTodoAttemptStatusFromState } = await import("../../../ops/session-host/web-compat.ts");
+	const waiting = { completion: { summaryState: "waiting_ack", attemptId: "a1", acknowledged: false } };
+	assert.equal(smartTodoAttemptStatusFromState(waiting, "a1"), "running");
+	assert.equal(smartTodoAttemptStatusFromState(waiting, "other"), "not_found");
+	assert.equal(smartTodoAttemptStatusFromState({ completion: { summaryState: "acked", attemptId: "a1", acknowledged: true } }, "a1"), "completed");
+	assert.equal(smartTodoAttemptStatusFromState({ completion: { summaryState: "failed", attemptId: "a1" } }, "a1"), "failed");
+	assert.equal(smartTodoAttemptStatusFromState(undefined, "a1"), "unknown");
+});
+
+test("B2: normal owner input persists a durable input record", async () => {
+	const f = await started({ settings: { judgeTokenBudget: 0 } }, "Ship the Jetson port", [{ title: "Camera" }]);
+	await tick();
+	await f.prompt("please keep going with the camera work");
+	const inputs = f.state().inputs;
+	assert.ok(inputs.length > 0 && inputs.every((e) => e.eventId && e.state === "applied"), "every owner message must persist an applied input record");
+});
+
+test("B2: withdrawing a pause input recomputes control without resetting cycle budget", async () => {
+	const f = await started({ settings: { judgeTokenBudget: 0 } }, "Ship the Jetson port", [{ title: "Camera" }]);
+	await tick();
+	const beforeCycle = f.state().cycle?.cycleId;
+	await f.prompt("停下来，你在干什么先给我说清楚");
+	assert.equal(f.state().control.mode, "paused_by_owner");
+	const pauseEvent = f.state().inputs.find((e) => e.state === "applied" && /停下来/.test(e.text));
+	assert.ok(pauseEvent, "pause input must be persisted");
+	const wakesBefore = f.state().cycle?.wakesSent ?? 0;
+	await f.slash(`withdraw ${pauseEvent.eventId}`);
+	assert.notEqual(f.state().control.mode, "paused_by_owner", "withdrawal must recompute control");
+	assert.equal(f.state().inputs.find((e) => e.eventId === pauseEvent.eventId).state, "withdrawn");
+	assert.equal(f.state().cycle?.wakesSent ?? 0, wakesBefore, "withdrawal must not restore spent budget");
+	assert.equal(f.state().cycle?.cycleId, beforeCycle ?? f.state().cycle?.cycleId);
+});
+
+test("B2: stop judgement pages through every due requirement beyond 24", async () => {
+	const f = await started({ judge: () => ({ verdict: "done", reasoning: "Met.", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	for (let i = 2; i <= 26; i++) await f.tool({ op: "req_add", text: `Requirement ${i}`, quote: `owner asked ${i}`, source: "goal" });
+	await f.tool({ op: "done", id: "t1", evidence: "e" });
+	for (const r of f.state().requirements) await f.tool({ op: "req_met", id: r.id, evidence: "done", nodes: ["t1"] });
+	const out = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
+	assert.equal(out, undefined);
+	const verified = new Set(f.state().verifications.filter((v) => v.status === "verified").map((v) => v.requirementId));
+	assert.equal(verified.size, f.state().requirements.length, `every due requirement must be verified, got ${[...verified].join(",")}`);
+});
+
+// ---------------------------------------------------------------------------
+// Host attempt-status query wired into rebuild (node:t7.2.10.5.4)
+// ---------------------------------------------------------------------------
+
+/** Seed a persisted waiting_ack attempt and re-emit session_start so
+ *  rebuild reconciles it through the injected host query. */
+async function startedWithPendingAttempt(querySummaryAttempt, { attempts = 0, finalMessage } = {}) {
+	const calls = [];
+	const f = await started({ querySummaryAttempt: (id, runId) => { calls.push([id, runId]); return querySummaryAttempt(id, runId); } }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	const base = f.state();
+	f.pi.appendEntry("smart-todo-state", {
+		...base, revision: base.revision + 1,
+		completion: { ...base.completion, summaryState: "waiting_ack", completionId: "completion-host-1", completionVersion: base.completion.completionVersion + 1, attemptId: "att-host", runId: "run-host", attempts, acknowledged: false, summaryFailed: false, requestedAt: "2026-12-30T10:00:00Z" },
+	});
+	if (finalMessage) f.entries.push({ type: "message", message: finalMessage });
+	return { f, calls };
+}
+
+const hostFinal = (over = {}) => ({ role: "assistant", id: "m-final-host", runId: "run-host", stopReason: "stop", content: [{ type: "text", text: "All verified; no open risks." }], ...over });
+
+test("rebuild: host running waits and queries by attemptId/runId", async () => {
+	const { f, calls } = await startedWithPendingAttempt(() => "running");
+	await f.emit("session_start");
+	assert.deepEqual(calls, [["att-host", "run-host"]]);
+	assert.equal(f.state().completion.summaryState, "waiting_ack");
+	assert.equal(f.state().completion.attempts, 0);
+	assert.equal(f.state().completion.attemptId, "att-host");
+});
+
+test("rebuild: host unknown waits (indeterminate is never non-delivery)", async () => {
+	const { f, calls } = await startedWithPendingAttempt(async () => "unknown");
+	await f.emit("session_start");
+	assert.deepEqual(calls, [["att-host", "run-host"]]);
+	assert.equal(f.state().completion.summaryState, "waiting_ack");
+	assert.equal(f.state().completion.attempts, 0);
+});
+
+test("rebuild: host completed with a valid final text acks exactly that attempt", async () => {
+	const { f } = await startedWithPendingAttempt(() => "completed", { finalMessage: hostFinal() });
+	await f.emit("session_start");
+	assert.equal(f.state().completion.summaryState, "acked");
+	assert.equal(f.state().completion.acknowledged, true);
+	assert.equal(f.state().completion.summaryMessageId, "m-final-host");
+});
+
+test("rebuild: host completed without a deliverable final text resends once, bounded", async () => {
+	const { f } = await startedWithPendingAttempt(() => "completed");
+	await f.emit("session_start");
+	assert.equal(f.state().completion.summaryState, "requested", "completed without a valid ack must not wait forever");
+	assert.equal(f.state().completion.attempts, 1);
+	assert.equal(f.state().completion.attemptId, undefined);
+});
+
+test("rebuild: host completed but final text is for another run does not ack", async () => {
+	const { f } = await startedWithPendingAttempt(() => "completed", { finalMessage: hostFinal({ runId: "run-other" }) });
+	await f.emit("session_start");
+	assert.equal(f.state().completion.summaryState, "requested");
+	assert.equal(f.state().completion.acknowledged, false);
+	assert.equal(f.state().completion.attempts, 1);
+});
+
+test("rebuild: host failed resends once, then fails at the attempt cap", async () => {
+	const first = await startedWithPendingAttempt(() => "failed");
+	await first.f.emit("session_start");
+	assert.equal(first.f.state().completion.summaryState, "requested");
+	assert.equal(first.f.state().completion.attempts, 1);
+	const second = await startedWithPendingAttempt(() => "failed", { attempts: 1 });
+	await second.f.emit("session_start");
+	assert.equal(second.f.state().completion.summaryState, "failed");
+	assert.equal(second.f.state().completion.summaryFailed, true);
+	assert.equal(second.f.state().completion.attempts, 2);
+});
+
+test("rebuild: host not_found resends once, then fails at the attempt cap", async () => {
+	const first = await startedWithPendingAttempt(() => "not_found");
+	await first.f.emit("session_start");
+	assert.equal(first.f.state().completion.summaryState, "requested");
+	assert.equal(first.f.state().completion.attempts, 1);
+	const second = await startedWithPendingAttempt(() => "not_found", { attempts: 1 });
+	await second.f.emit("session_start");
+	assert.equal(second.f.state().completion.summaryState, "failed");
+	assert.equal(second.f.state().completion.attempts, 2);
+});
+
+test("rebuild: a throwing or garbage host query falls back to the journal-derived wait", async () => {
+	const throwing = await startedWithPendingAttempt(() => { throw new Error("host down"); });
+	await throwing.f.emit("session_start");
+	assert.equal(throwing.f.state().completion.summaryState, "waiting_ack", "throwing host channel must not resend");
+	const garbage = await startedWithPendingAttempt(() => "delivered");
+	await garbage.f.emit("session_start");
+	assert.equal(garbage.f.state().completion.summaryState, "waiting_ack", "non-status host answer must not resend");
+});
+
+test("rebuild: no host query at all keeps the journal-derived wait", async () => {
+	const f = await started({}, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	const base = f.state();
+	f.pi.appendEntry("smart-todo-state", {
+		...base, revision: base.revision + 1,
+		completion: { ...base.completion, summaryState: "waiting_ack", completionId: "completion-host-1", completionVersion: base.completion.completionVersion + 1, attemptId: "att-host", runId: "run-host", attempts: 0, acknowledged: false, summaryFailed: false },
+	});
+	await f.emit("session_start");
+	assert.equal(f.state().completion.summaryState, "waiting_ack");
+	assert.equal(f.state().completion.attemptId, "att-host");
+});
+
+test("B2: tight judge budget rejects calls without leaking reservations", async () => {
+	const f = await started({ settings: { judgeTokenBudget: 2000 } }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	const out1 = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "Stopping." } });
+	assert.equal(typeof out1 === "undefined" || out1.continue === true, true);
+	const out2 = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "Stopping again." } });
+	assert.equal(typeof out2 === "undefined" || out2.continue === true, true);
+	assert.ok(f.state(), "state survives budget-rejected judge calls");
 });

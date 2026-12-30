@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	applyReport, applyVerdict, detectLanguage, isState, mutate, rootPlanGaps, syncGoal,
+	applyReport, applyVerdict, detectLanguage, isState, mutate, mutateInternal, rootPlanGaps, syncGoal,
 } from "../src/state.ts";
 import { dispatchTitle, scoutValidationClaim, taskItems } from "../src/dispatch.ts";
 import { parseJudgeOutput } from "../src/judge.ts";
@@ -15,8 +15,9 @@ import { readNewestSmartTodo } from "../../../lib/smart-todo-journal.ts";
 import { fixture, started, tick } from "./fixture.mjs";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params, limits = LIMITS) => mutate(state, params, limits, "agent");
-const user = (state, params, limits = LIMITS) => mutate(state, params, limits, "user");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "judge") : mutate(state, params, limits, "agent");
+const user = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "user") : mutate(state, params, limits, "user");
 const node = (state, id) => state.nodes.find((n) => n.id === id);
 const verdict = (state, kind, output, meta = {}, limits = LIMITS) => applyVerdict(state, kind, output, meta, limits);
 
@@ -271,19 +272,17 @@ test("acceptance delivery carries answered owner decisions so a resolved blocker
 // Owner answers, progress, start
 // ---------------------------------------------------------------------------
 
-test("owner answer via /smart-todo answer resumes the mainline", async () => {
+test("owner answer via /smart-todo answer appends to the thread and defers to the thread judge", async () => {
 	const f = await started({ settings: { judgeTokenBudget: 0 } }, "Ship the Jetson port");
 	await f.tool({ op: "owner", question: "Ship without the second camera?", why: "cost" });
-	const before = f.sent.length;
 	await f.slash("answer d1 Ship without it");
-	const resume = f.sent.slice(before).find((s) => s.options?.triggerTurn && s.payload.customType === "smart-todo:answer");
-	assert.ok(resume, "a triggerTurn resume was sent");
-	assert.match(resume.payload.content, /Ship without it/);
-	assert.equal(f.state().decisions[0].status, "resolved");
+	// Plain free text never resolves directly: it appends and waits for
+	// the thread judge (disabled here, so a bounded needs_agent note).
+	assert.equal(f.state().decisions[0].status, "waiting_agent");
 	assert.equal(f.state().decisions[0].answer, "Ship without it");
-	assert.equal(f.state().decisions[0].resolution.by, "owner");
-	assert.equal(f.state().decisions[0].thread.at(-1).role, "owner");
-	assert.equal(f.state().decisions[0].thread.at(-1).text, "Ship without it");
+	const ownerEntry = f.state().decisions[0].thread.find((m) => m.role === "owner");
+	assert.equal(ownerEntry.text, "Ship without it");
+	assert.equal(f.state().decisions[0].resolution, undefined);
 });
 
 test("agent_end emits a deterministic progress event", async () => {

@@ -1,14 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-	isState, migrateStateV2toV3, mutate, normalizeState, syncGoal,
+	isState, migrateStateV2toV3, mutate, mutateInternal, normalizeState, syncGoal,
 	goalVerificationForState, stateExecutionAllowed, applyVerdict,
 	completionBlockers, stateUnhandledReports, applyReport,
 } from "../src/state.ts";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params) => mutate(state, params, LIMITS, "agent");
-const user = (state, params) => mutate(state, params, LIMITS, "user");
+// Internal state-machine ops go through the trusted entry (host/judge
+// events); public agent/user ops use the public path. Agent-origin
+// internal ops are asserted to fail in the negative authority tests.
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params) => INTERNAL_OPS.has(params.op)
+	? mutateInternal(state, params, LIMITS, ["verification", "obligation", "cycle"].includes(params.op) ? "judge" : "system")
+	: mutate(state, params, LIMITS, "agent");
+const user = (state, params) => INTERNAL_OPS.has(params.op)
+	? mutateInternal(state, params, LIMITS, "user")
+	: mutate(state, params, LIMITS, "user");
+/** Record an applied owner input event (trusted host event). */
+const recordInput = (state, eventId, text = "owner input") => mutateInternal(state, { op: "input", eventId, text, state: "applied", arrivedAt: "t" }, LIMITS, "system");
+/** Proposed state with the confirmation input already recorded applied. */
+const proposedRecorded = (base, over) => recordInput(proposedWith(base, over), "in1", "确认，按这个计划开始");
 const snapshot = (state) => JSON.stringify(state);
 const decision = (state, id) => state.decisions.find((d) => d.id === id);
 
@@ -333,7 +345,7 @@ test("onboarding attach blocks execution; confirm atomically inits only on a del
 	const before = snapshot(proposed);
 	assert.throws(() => agent(proposed, { op: "onboarding", action: "confirm", confirmation: { ...confirmation, draftVersion: 1 }, ownerEvent: { ...vague, text: "确认，按这个计划开始" } }), /does not match/);
 	assert.equal(snapshot(proposed), before);
-	const confirmed = agent(proposed, { op: "onboarding", action: "confirm", confirmation, ownerEvent: { ...vague, text: "确认，按这个计划开始" } });
+	const confirmed = agent(recordInput(proposed, "in1", "确认，按这个计划开始"), { op: "onboarding", action: "confirm", confirmation, ownerEvent: { ...vague, text: "确认，按这个计划开始" } });
 	assert.equal(confirmed.onboarding.status, "draft_confirmed");
 	assert.equal(confirmed.goalId, "goal-draft-1");
 	assert.equal(confirmed.nodes[0].title, "Ship the Jetson port");
@@ -358,8 +370,8 @@ test("input op accepts an explicit action:\"append\" (and still rejects other ac
 	assert.equal(withdrawn.inputs.at(-1).state, "withdrawn");
 });
 
-function proposedWith(base, over = {}) {
-	return agent(base, {
+function proposedWith(base, over = {}, record = true) {
+	const attached = agent(base, {
 		op: "onboarding", action: "attach",
 		draft: draft({
 			status: "draft_proposed",
@@ -367,6 +379,8 @@ function proposedWith(base, over = {}) {
 			...over,
 		}),
 	});
+	// Confirmations must resolve to a recorded applied owner input.
+	return record && !attached.inputs.some((e) => e.eventId === "in1") ? recordInput(attached, "in1", "确认，按这个计划开始") : attached;
 }
 const CONFIRMATION = { confirmationId: "c1", eventId: "ev1", ownerMessageId: "m1", inputEventId: "in1", sessionId: "s1", branchId: "b1", draftId: "draft-1", draftVersion: 2, proposalId: "p1", proposalSeq: 5, deliveredSeq: 10, confirmedAt: "t" };
 const OWNER_EVENT = { seq: 11, sessionId: "s1", branchId: "b1", inputEventId: "in1", state: "applied", kind: "message", text: "确认，按这个计划开始" };
@@ -419,8 +433,10 @@ test("onboarding confirm rejects stale, mismatched, pending and unapplied confir
 	}
 	const pending = proposedWith(state, { proposal: { proposalId: "p1", messageId: "m1", sessionId: "s1", branchId: "b1", draftId: "draft-1", draftVersion: 2, proposalSeq: 5, deliveryState: "pending", text: "plan" } });
 	assert.throws(() => agent(pending, { op: "onboarding", action: "confirm", confirmation: { ...CONFIRMATION }, ownerEvent: { ...OWNER_EVENT } }), /does not match/);
-	const queuedInput = agent(proposed, { op: "input", action: "append", eventId: "in1", text: "确认", state: "queued", arrivedAt: "t" });
-	assert.throws(() => agent(queuedInput, { op: "onboarding", action: "confirm", confirmation: { ...CONFIRMATION }, ownerEvent: { ...OWNER_EVENT } }), /not applied/);
+	const unrecorded = proposedWith(state, {}, false);
+	assert.throws(() => agent(unrecorded, { op: "onboarding", action: "confirm", confirmation: { ...CONFIRMATION }, ownerEvent: { ...OWNER_EVENT } }), /not recorded as applied/, "absent input event never confirms");
+	const queuedInput = agent(unrecorded, { op: "input", action: "append", eventId: "in1", text: "确认", state: "queued", arrivedAt: "t" });
+	assert.throws(() => agent(queuedInput, { op: "onboarding", action: "confirm", confirmation: { ...CONFIRMATION }, ownerEvent: { ...OWNER_EVENT } }), /not recorded as applied/, "queued input never confirms");
 	assert.equal(snapshot(proposed), before, "rejected confirms leave the state untouched");
 });
 
@@ -569,4 +585,50 @@ test("state completionBlockers: report after close blocks, clean state unaffecte
 	assert.equal(completionBlockers(clean).some((b) => b.includes("unhandled report")), false);
 	const closed = agent(open, { op: "done", id: "t1", evidence: "log" });
 	assert.deepEqual(stateUnhandledReports(closed), []);
+});
+
+// ---------------------------------------------------------------------------
+// Negative authority: internal ops and fabricated owner evidence (review)
+// ---------------------------------------------------------------------------
+
+test("public mutate rejects every internal op from agent origin; mutateInternal is the trusted path", () => {
+	const state = seed();
+	for (const params of [
+		{ op: "init", items: [{ title: "x" }] },
+		{ op: "completion", action: "request" },
+		{ op: "cycle", action: "start", startedBy: "owner_input", cycleId: "c1" },
+		{ op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", evidenceRefs: [{ id: "e", kind: "artifact", locator: "x" }], verifiedBy: "judge", verifiedAt: "t", validForGoalVersion: state.versions.goalVersion, validForEvidenceVersion: state.versions.evidenceVersion, requirementVersion: state.versions.requirementVersion },
+		{ op: "authorization", ownerMessageId: "m1", inputEventId: "e1", action: "a", target: "goal-1", scope: ["a"] },
+		{ op: "resolve", id: "d1", text: "x", reasoning: "r" },
+		{ op: "input", eventId: "e9", text: "hi", state: "applied", arrivedAt: "t" },
+		{ op: "control", mode: "paused_by_owner", reason: "stop", ownerMessageId: "m1" },
+		{ op: "onboarding", action: "attach", draft: draft() },
+		{ op: "obligation", action: "enqueue", kind: "ledger", subjectId: "t1", judgementId: "j1", dependencies: ledgerDeps(state) },
+	]) {
+		assert.throws(() => mutate(state, params, LIMITS, "agent"), /internal state-machine op/, params.op);
+	}
+	assert.throws(() => mutateInternal(state, { op: "view" }, LIMITS, "agent"), /trusted origin/);
+	// Owner origin through the trusted entry still works for control.
+	const paused = mutateInternal(state, { op: "control", mode: "paused_by_owner", reason: "stop", ownerMessageId: "m1" }, LIMITS, "user");
+	assert.equal(paused.control.mode, "paused_by_owner");
+});
+
+test("bare met claims block completion and root close needs ack or ownerEnded", () => {
+	let state = agent(undefined, { op: "init", goal: "G", items: [{ title: "x" }] });
+	state = agent(state, { op: "req_add", text: "Fast", quote: "fast", source: "goal" });
+	state = agent(state, { op: "done", id: "t1", evidence: "e" });
+	state = agent(state, { op: "req_met", id: "R1", evidence: "claim only", nodes: ["t1"] });
+	assert.match(completionBlockers(state).join("\n"), /no current verified record/);
+	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "e", ownerEnded: true }), /cannot complete the goal/);
+});
+
+test("answer validates branch/goal scope when provided and accepts 10000-char owner answers", () => {
+	const base = agent(seed(), { op: "owner", question: "Buy?", why: "w" });
+	const state = { ...structuredClone(base), branchId: "b1", goalId: "goal-1" };
+	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "buy", branchId: "b-other", inputEventId: "e-scope" }, LIMITS, "user"), /does not match current branch/);
+	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "buy", goalId: "goal-other", inputEventId: "e-scope" }, LIMITS, "user"), /does not match current goal/);
+	const long = "x".repeat(10000);
+	const answered = mutate(state, { op: "answer", id: "d1", answer: long, branchId: "b1", goalId: "goal-1", inputEventId: "e-long" }, LIMITS, "user");
+	assert.equal(answered.decisions[0].thread.at(-1).text.length, 10000, "owner answer stored untruncated");
+	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "x".repeat(10001), inputEventId: "e-toolong" }, LIMITS, "user"), /exceeds 10000 chars/);
 });

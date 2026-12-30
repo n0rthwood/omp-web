@@ -13,8 +13,8 @@ import * as S from "../src/scheduler.ts";
 import * as I from "../src/input.ts";
 import * as T from "../src/threads.ts";
 import * as RC from "../src/report-capture.ts";
-import { mutate } from "../src/state.ts";
-import { fixture, started } from "./fixture.mjs";
+import { mutate, mutateInternal } from "../src/state.ts";
+import { fixture, ownerInput, started } from "./fixture.mjs";
 import { smartTodoVerdictStats, parseSmartTodoModel } from "../../../lib/smart-todo-model.ts";
 
 // ---------------------------------------------------------------------------
@@ -25,7 +25,8 @@ const AT = "2026-12-30T10:00:00Z";
 const S1 = "s1";
 const B1 = "b1";
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params) => mutate(state, params, LIMITS, "agent");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "judge") : mutate(state, params, LIMITS, "agent");
 
 const ownerEvent = (seq, text, extra = {}) => ({
 	seq, sessionId: S1, branchId: B1, inputEventId: `in-${seq}`, state: "applied", kind: "message", text, ...extra,
@@ -109,7 +110,8 @@ test("case 0: dormant normal-conversation path — goal_start without owner evid
 	assert.equal(forged.isError, true, forged.content[0].text);
 	assert.equal(f.state(), undefined);
 	assert.equal(f.entries.some((e) => e.customType === "smart-todo-onboarding"), false);
-	const ok = await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: "m-1", inputEventId: "e-1" });
+	const inputEventId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	const ok = await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: inputEventId, inputEventId });
 	assert.equal(ok.isError, undefined, ok.content[0].text);
 	assert.equal(f.state(), undefined, "draft only, still no init");
 	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
@@ -120,7 +122,8 @@ test("case 0: dormant normal-conversation path — goal_start without owner evid
 test("case 0: full happy path through the tool — grounding, plan, review, one rephrase, explicit confirm, atomic init", async () => {
 	const f = fixture();
 	await f.emit("session_start");
-	await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: "m-1", inputEventId: "e-1" });
+	const startId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: startId, inputEventId: startId });
 	await f.tool({ op: "goal_ground", facts: [FACT] });
 	await f.tool({
 		op: "goal_plan",
@@ -137,8 +140,8 @@ test("case 0: full happy path through the tool — grounding, plan, review, one 
 	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
 	assert.equal(draft.status, "draft_proposed");
 	assert.equal(draft.proposal.deliveryState, "delivered");
-	const ok = await f.tool({ op: "goal_confirm", proposalId: draft.proposal.proposalId, ownerMessageId: "m-9", inputEventId: "e-9", text: "确认，按这个计划开始" });
-	assert.equal(ok.isError, undefined, ok.content[0].text);
+	await f.slash("confirm 确认，按这个计划开始");
+	assert.match(f.notices.at(-1)[0], /confirmed and initialized/);
 	const state = f.state();
 	assert.equal(state.goal.text, "Ship the Jetson port");
 	assert.equal(state.nodes[0].id, "t0");
@@ -255,12 +258,12 @@ test("case 0b: native continuation and resume are gated by onboarding + executio
 
 	// Fixture: new draft on an active goal pauses the old goal; cancel does not resume it.
 	const f = await started({}, "Ship the Jetson port");
-	await f.tool({ op: "goal_start", goalText: "Replace it", ownerMessageId: "m-new", inputEventId: "e-new" });
+	const replaceId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	await f.tool({ op: "goal_start", goalText: "Replace it", ownerMessageId: replaceId, inputEventId: replaceId });
 	const during = f.state();
 	assert.equal(during.goal.text, "Ship the Jetson port", "old goal history is kept");
 	assert.equal(during.control.mode, "paused_by_owner");
-	const cancel = await f.tool({ op: "goal_cancel", ownerMessageId: "m-cancel", inputEventId: "e-cancel" });
-	assert.equal(cancel.isError, undefined, cancel.content[0].text);
+	await f.slash("cancel");
 	assert.equal(f.state().control.mode, "paused_by_owner", "cancel never auto-resumes the old goal");
 	const start = await f.slash("start");
 	assert.match(f.notices.at(-1)[0], /blocked/, "start stays blocked after cancel");
@@ -270,7 +273,8 @@ test("case 0b: native continuation and resume are gated by onboarding + executio
 test("case 0b: btw_promote, init and goal --no-start are blocked while an onboarding draft is active", async () => {
 	const f = fixture();
 	await f.emit("session_start");
-	await f.tool({ op: "goal_start", goalText: "Draft goal", ownerMessageId: "m-1", inputEventId: "e-1" });
+	const draftId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	await f.tool({ op: "goal_start", goalText: "Draft goal", ownerMessageId: draftId, inputEventId: draftId });
 	const init = await f.tool({ op: "init", items: [{ title: "Sneaky" }] });
 	assert.equal(init.isError, true, "init blocked during onboarding");
 	const promote = await f.tool({ op: "btw_promote", id: "b1", ownerMessageId: "m-2", inputEventId: "e-2" });
@@ -283,7 +287,8 @@ test("case 0b: btw_promote, init and goal --no-start are blocked while an onboar
 
 test("case 0b: goal_start on an active goal pauses it (goal_change_pending); a fresh draft is a new draftId", async () => {
 	const f = await started({}, "Ship the Jetson port");
-	await f.tool({ op: "goal_start", goalText: "Second goal", ownerMessageId: "m-2", inputEventId: "e-2" });
+	const secondId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	await f.tool({ op: "goal_start", goalText: "Second goal", ownerMessageId: secondId, inputEventId: secondId });
 	assert.equal(f.state().goal.text, "Ship the Jetson port");
 	assert.equal(f.state().control.mode, "paused_by_owner");
 	assert.equal(f.state().control.reason, "goal_change_pending");
@@ -353,31 +358,35 @@ test("case 0c: restart restores the exact draft phase; publishing resolves by pr
 
 test("case 0c: pause/resume via tool preserves the exact draftPhase; disable (owner) blocks agent restart of onboarding", async () => {
 	const f = await started({ settings: { judgeTokenBudget: 0 } }, "Ship the Jetson port");
-	await f.tool({ op: "goal_start", goalText: "Draft goal", ownerMessageId: "m-1", inputEventId: "e-1" });
+	const draftId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	await f.tool({ op: "goal_start", goalText: "Draft goal", ownerMessageId: draftId, inputEventId: draftId });
 	await f.tool({ op: "goal_ground", facts: [FACT] });
 	const before = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
 	assert.equal(before.status, "draft_grounding", "grounding is recorded before any plan exists");
 	// Agent-initiated disable is not owner authority.
 	const forgedDisable = await f.tool({ op: "disable" });
 	assert.equal(forgedDisable.isError, true, "disable requires owner evidence");
-	const paused = await f.tool({ op: "pause", ownerMessageId: "m-p", inputEventId: "e-p", text: "先暂停" });
+	const pauseId = await ownerInput(f, "先暂停");
+	const paused = await f.tool({ op: "pause", ownerMessageId: pauseId, inputEventId: pauseId, text: "先暂停" });
 	assert.equal(paused.isError, undefined, paused.content[0].text);
 	assert.equal(f.state().control.mode, "paused_by_owner");
 	assert.equal(f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft.status, "draft_grounding", "pause preserves the exact draftPhase");
-	const resumed = await f.tool({ op: "resume", ownerMessageId: "m-r", inputEventId: "e-r", text: "继续" });
+	const resumeId = await ownerInput(f, "继续");
+	const resumed = await f.tool({ op: "resume", ownerMessageId: resumeId, inputEventId: resumeId, text: "继续" });
 	assert.equal(resumed.isError, undefined, resumed.content[0].text);
 	assert.equal(f.state().control.mode, "active");
 	assert.equal(f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft.status, "draft_grounding", "resume returns to the exact draftPhase");
-	const disabled = await f.tool({ op: "disable", ownerMessageId: "m-d", inputEventId: "e-d", text: "关闭 smart todo" });
+	const disableId = await ownerInput(f, "关闭 smart todo");
+	const disabled = await f.tool({ op: "disable", ownerMessageId: disableId, inputEventId: disableId, text: "关闭 smart todo" });
 	assert.equal(disabled.isError, undefined, disabled.content[0].text);
 	assert.equal(f.state().disabled, true, "owner disable is persisted");
 	const restart = await f.tool({ op: "goal_start", goalText: "Restart goal" });
 	assert.equal(restart.isError, true, "agent must not auto-restart onboarding after owner disable");
 	assert.equal(f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft.goalText, "Draft goal", "no new draft was created");
 	// Owner explicitly re-enables: cancel the lingering draft, then start with evidence.
-	const cancelled = await f.tool({ op: "goal_cancel", ownerMessageId: "m-cx", inputEventId: "e-cx" });
-	assert.equal(cancelled.isError, undefined, cancelled.content[0].text);
-	const reEnabled = await f.tool({ op: "goal_start", goalText: "Owner restart", ownerMessageId: "m-re", inputEventId: "e-re" });
+	await f.slash("cancel");
+	const reId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	const reEnabled = await f.tool({ op: "goal_start", goalText: "Owner restart", ownerMessageId: reId, inputEventId: reId });
 	assert.equal(reEnabled.isError, undefined, reEnabled.content[0].text);
 });
 

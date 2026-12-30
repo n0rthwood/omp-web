@@ -572,8 +572,12 @@ export function buildProjection(state: SmartTodoState, audience: ProjectionAudie
 	]);
 	if (state.vision) {
 		const vision: string[] = [];
-		if (state.vision.successCriteria.length > 0) vision.push(`Success criteria (${state.vision.successCriteria.length}):`, ...state.vision.successCriteria.slice(0, 12).map((c, i) => `  ${i + 1}. ${quotedData(c)}`), ...(state.vision.successCriteria.length > 12 ? [`  (+${state.vision.successCriteria.length - 12} more)`] : []));
-		if (state.vision.constraints.length > 0) vision.push("Constraints:", ...state.vision.constraints.slice(0, 8).map((c) => `  - ${quotedData(c)}`));
+		// Key inputs are never silently sliced: every success criterion and
+		// every constraint is rendered. If they alone exceed the byte budget
+		// the hard cap below cuts the whole projection and marks it
+		// `…(truncated)` instead of dropping constraints unmarked.
+		if (state.vision.successCriteria.length > 0) vision.push(`Success criteria (${state.vision.successCriteria.length}):`, ...state.vision.successCriteria.map((c, i) => `  ${i + 1}. ${quotedData(c)}`));
+		if (state.vision.constraints.length > 0) vision.push(`Constraints (${state.vision.constraints.length}):`, ...state.vision.constraints.map((c) => `  - ${quotedData(c)}`));
 		add("vision", true, 0, vision);
 	}
 	const control: string[] = [];
@@ -597,12 +601,19 @@ export function buildProjection(state: SmartTodoState, audience: ProjectionAudie
 	const pendingObligations = state.obligations.filter((o) => o.status === "pending" || o.status === "running");
 	add("obligations", true, 0, pendingObligations.length > 0 ? [
 		`Obligations in flight (${pendingObligations.length}):`,
-		...pendingObligations.slice(0, 12).map((o) => `  ${o.id} ${o.kind} ${o.subjectId} [${o.status}] attempt ${o.attempts}`),
-		...(pendingObligations.length > 12 ? [`  (+${pendingObligations.length - 12} more)`] : []),
+		...pendingObligations.map((o) => `  ${o.id} ${o.kind} ${o.subjectId} [${o.status}] attempt ${o.attempts}`),
 	] : []);
+	// Every authorization record, newest first, with its real status: a
+	// revoked or expired record is labelled NOT GRANTED, never presented as
+	// a grant, and judge-sourced records are flagged as never authorizing.
 	add("authorizations", true, 0, state.authorizations.length > 0 ? [
 		`Authorizations (${state.authorizations.length}, newest first):`,
-		...state.authorizations.slice(-3).reverse().map((a) => `  ${a.id}: ${a.action} on ${a.target}${a.scope.length ? ` scope [${a.scope.join(", ")}]` : ""} (granted at seq ${a.grantedAtSeq}, message ${a.ownerMessageId})`),
+		...[...state.authorizations].reverse().map((a) => {
+			const scope = a.scope.length ? ` scope [${a.scope.join(", ")}]` : "";
+			const source = a.source === "judge" ? " source=judge (never authorizes)" : "";
+			if (a.status === "active") return `  ${a.id}: ${a.action} on ${a.target}${scope} [active, granted at seq ${a.grantedAtSeq}, message ${a.ownerMessageId}]${source}`;
+			return `  ${a.id}: ${a.action} on ${a.target}${scope} [${a.status} — NOT GRANTED, recorded at seq ${a.grantedAtSeq}, message ${a.ownerMessageId}${a.revokedBy ? `, revokedBy ${a.revokedBy}` : ""}]${source}`;
+		}),
 	] : []);
 	if (state.verifications.length > 0) {
 		const count = (s: string) => state.verifications.filter((v) => v.status === s).length;

@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mutate, syncGoal } from "../src/state.ts";
+import { mutate, mutateInternal, syncGoal } from "../src/state.ts";
 import {
 	answeredDecisionsText, buildProjection, decisionsText, ownerCard, ownerMessagesText, ownerPending,
 	reportTextForNode, verdictCard,
 } from "../src/render.ts";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params, limits = LIMITS) => mutate(state, params, limits, "agent");
-const user = (state, params, limits = LIMITS) => mutate(state, params, limits, "user");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "judge") : mutate(state, params, limits, "agent");
+const user = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "user") : mutate(state, params, limits, "user");
 
 function tree() {
 	return agent(syncGoal(undefined, { id: "goal-1", objective: "Evaluate moving to Jetson", status: "active" }), {
@@ -196,4 +197,25 @@ test("reportTextForNode renders preview records with a marker and full records w
 	const fullText = reportTextForNode(withFull, "t1");
 	assert.match(fullText, /raw report \(full, untruncated\)/);
 	assert.match(fullText, /the whole report/);
+});
+
+test("projection renders every constraint and every authorization with its status", () => {
+	const state = patched(tree(), (s) => {
+		s.vision = { original: "Evaluate", successCriteria: ["C1"], constraints: Array.from({ length: 12 }, (_, i) => `constraint-${i + 1}`), ownerMessages: [], updatedSeq: 1 };
+		s.authorizations = [
+			{ id: "a-old", ownerMessageId: "m1", inputEventId: "in-1", action: "merge", target: "PR 1", scope: [], grantedAtSeq: 1, status: "active", version: 1 },
+			{ id: "a-revoked", ownerMessageId: "m2", inputEventId: "in-2", action: "deploy", target: "prod", scope: ["prod"], grantedAtSeq: 2, status: "revoked", revokedBy: "m3", version: 1 },
+			{ id: "a-expired", ownerMessageId: "m4", inputEventId: "in-4", action: "release", target: "v1", scope: [], grantedAtSeq: 4, status: "expired", version: 1 },
+			{ id: "a-judge", ownerMessageId: "m5", inputEventId: "in-5", action: "merge", target: "PR 2", scope: [], grantedAtSeq: 5, status: "active", source: "judge", version: 1 },
+		];
+	});
+	const { text, truncated } = buildProjection(state, "main", 65536);
+	assert.equal(truncated, false);
+	for (let i = 1; i <= 12; i++) assert.match(text, new RegExp(`constraint-${i}"`), `constraint ${i} rendered`);
+	assert.match(text, /a-old: merge on PR 1 \[active, granted/);
+	assert.match(text, /a-revoked: deploy on prod.*\[revoked — NOT GRANTED/, "revoked is never shown as granted");
+	assert.match(text, /revokedBy m3/);
+	assert.match(text, /a-expired: release on v1 \[expired — NOT GRANTED/);
+	assert.match(text, /a-judge: merge on PR 2 \[active, granted at seq 5, message m5\] source=judge \(never authorizes\)/);
+	assert.doesNotMatch(text, /Authorizations \(4.*\)[\s\S]*?a-old[\s\S]*a-revoked/, "newest first");
 });

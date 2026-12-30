@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { started, tick } from "./fixture.mjs";
-import { buildBrief, findMarker, htmlToText, parseEnvelopes, parseReport, REPORT_HEADINGS, taskItems } from "../src/dispatch.ts";
+import { buildBrief, findMarker, htmlToText, isIncomplete, parseEnvelopes, parseReport, REPORT_HEADINGS, taskItems } from "../src/dispatch.ts";
 import { judgeQueue } from "../src/judge-queue.ts";
 
 const EN_REPORT = `Work log that precedes the report.
@@ -77,6 +77,16 @@ test("report parsing: missing sections are named, free prose becomes the result,
   assert.deepEqual(parseReport(undefined).missing.length, 5);
   // A heading inside a code fence does not open a section.
   assert.equal(parseReport("## Result\n```\n## Evidence\n```\nstill result").evidence, "");
+});
+
+test("isIncomplete: a carrier preview is always incomplete, even with a complete closed summary block", () => {
+  const complete = parseReport(EN_REPORT);
+  assert.deepEqual(complete.missing, []);
+  assert.equal(isIncomplete(complete, EN_REPORT, true), true, "carrier preview flag wins over a closed five-section head");
+  assert.equal(isIncomplete(complete, EN_REPORT, false), false, "whole delivery without a carrier flag is complete");
+  const partial = parseReport("## Result\nDone.");
+  assert.equal(isIncomplete(partial, "x".repeat(3000), false), true, "preview-sized text missing sections is head-only");
+  assert.equal(isIncomplete(partial, "## Result\nDone.", false), false, "short text without a carrier flag is not a cut preview");
 });
 
 test("task envelopes and ask forms are reduced to their text", () => {
@@ -343,10 +353,15 @@ test("the judge queue runs one job at a time, FIFO, with a timeout per job, and 
   assert.deepEqual([...timers.values()].map(t => t.ms), [5000]);
   [...timers.values()][0].fn();
   assert.equal(asks[0].signal.aborted, true, "the job's own controller is aborted by its own timeout");
-  asks[0].resolve({ dropped: [], error: "aborted", spend, ms: 1 });
-  assert.equal((await first).status, "ok");
+  // The timeout settles the job and releases the slot at once — without
+  // waiting for the provider to settle on the abort.
+  const timedOut = await first;
+  assert.equal(timedOut.status, "timeout");
+  assert.equal(timedOut.result.error, "judge timed out");
   await tick();
-  assert.equal(asks.length, 2);
+  assert.equal(asks.length, 2, "the next job starts without resolving the timed-out provider");
+  asks[0].resolve({ dropped: [], error: "aborted", spend, ms: 1 });
+  assert.equal((await first).status, "timeout", "a late provider result is ignored after timeout");
   asks[1].resolve({ dropped: [], output: {}, spend, ms: 1 });
   assert.equal((await second).status, "stale");
   await tick();
@@ -357,7 +372,7 @@ test("the judge queue runs one job at a time, FIFO, with a timeout per job, and 
   assert.equal((await third).status, "cancelled");
   assert.equal((await skipped).status, "cancelled");
   await queue.drained();
-  assert.deepEqual(applied, [["triage", "aborted"]]);
+  assert.deepEqual(applied, [], "timed-out, stale and cancelled results are never applied");
   assert.deepEqual(charged, [spend, spend], "stale and cancelled results are charged, never applied");
   assert.equal(timers.size, 0);
 });

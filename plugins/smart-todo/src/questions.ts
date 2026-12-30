@@ -628,7 +628,11 @@ export function aggregate(input: AggregateInput): Judgement {
 		...(more ? [`${more} further gap${more === 1 ? "" : "s"} not listed.`] : []),
 	].join(" ");
 	let reasoning = head;
-	const why = verdict === "owner" ? owner.map((o) => `[owner: ${o.from}] ${o.why}`) : decisive;
+	// Owner obligations are preserved in the judgement itself regardless of the
+	// overall verdict: a `continue` still carries every owner item, and the
+	// reasoning names them instead of letting the gaps crowd them out.
+	const ownerLines = owner.map((o) => `[owner: ${o.from}] ${o.why}`);
+	const why = verdict === "owner" ? ownerLines : [...decisive, ...ownerLines];
 	for (const line of why) {
 		const piece = ` ${clip(line, 320)}`;
 		if ([...reasoning].length + [...piece].length > 1500) break;
@@ -638,7 +642,7 @@ export function aggregate(input: AggregateInput): Judgement {
 
 	const first = gaps[0];
 	return {
-		id: input.id, ...(verdict ? { verdict } : {}), gaps, owner: owner.slice(0, 4), satisfied, unmet: unmet.slice(0, 32), notJudged, findings, failed, pending, reasoning,
+		id: input.id, ...(verdict ? { verdict } : {}), gaps, owner, satisfied, unmet: unmet.slice(0, 32), notJudged, findings, failed, pending, reasoning,
 		...(first ? { next: clip(`${first.title} — done when: ${first.acceptance}`, 600) } : owner.length > 0 && verdict === "owner" ? { next: clip(`Ask the owner: ${owner[0].question}`, 600) } : {}),
 		methodOk: count.auditGap === 0,
 	};
@@ -661,7 +665,9 @@ export function stopOutput(judgement: Judgement): Record<string, unknown> | unde
 		satisfied: judgement.satisfied,
 		unmet: judgement.unmet,
 		gaps: judgement.gaps,
-		decisions: judgement.verdict === "owner" ? judgement.owner.map((o) => ({ question: o.question, why: o.why, options: [] })) : [],
+		// Every owner obligation, with its source, on every verdict: a
+		// `continue` judgement still carries the owner items it found.
+		decisions: judgement.owner.map((o) => ({ question: o.question, why: o.why, options: [], from: o.from })),
 		...(judgement.next ? { next: judgement.next } : {}),
 		findings: storedFindings(judgement.findings),
 	};
@@ -679,7 +685,10 @@ export function acceptanceOutput(judgement: Judgement): Record<string, unknown> 
 		reasoning: complete || judgement.verdict !== "done" ? judgement.reasoning : `${judgement.reasoning} Not closed: some questions got no answer.`,
 		quotes: [],
 		gaps: judgement.gaps,
+		// Legacy single-owner field (first item) for older consumers, plus
+		// every owner obligation with its source — never just the first.
 		...(owner ? { owner: { question: owner.question, why: owner.why, options: [] } } : {}),
+		...(judgement.owner.length > 0 ? { owners: judgement.owner.map((o) => ({ question: o.question, why: o.why, options: [], from: o.from })) } : {}),
 		findings: storedFindings(judgement.findings),
 	};
 }

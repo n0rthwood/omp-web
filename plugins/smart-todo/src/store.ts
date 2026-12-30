@@ -35,6 +35,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fstatSync } from "node:fs";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import type { SmartTodoState, SmartTodoVerdict } from "./state";
 
@@ -324,6 +325,10 @@ export function readStoreEvents(
 	}
 	const CHUNK = 64 * 1024;
 	const buffer = Buffer.allocUnsafe(CHUNK);
+	// Streaming decoder: a multibyte character split across a chunk boundary
+	// must be reassembled, never decoded independently per chunk (which
+	// would turn the split bytes into U+FFFD replacement characters).
+	const decoder = new TextDecoder("utf-8");
 	let leftover = "";
 	let bytesRead = 0;
 	let truncated = false;
@@ -336,7 +341,7 @@ export function readStoreEvents(
 			const read = readSync(fd, buffer, 0, want, null);
 			if (read === 0) break;
 			bytesRead += read;
-			leftover += buffer.toString("utf8", 0, read);
+			leftover += decoder.decode(buffer.subarray(0, read), { stream: true });
 			let newline = leftover.indexOf("\n");
 			while (newline !== -1) {
 				const event = parseEventLine(leftover.slice(0, newline));
@@ -347,6 +352,7 @@ export function readStoreEvents(
 			}
 			if (truncated) break;
 		}
+		if (!truncated) leftover += decoder.decode();
 		if (!truncated && leftover.trim()) {
 			const event = parseEventLine(leftover);
 			if (event && event.seq >= fromSeq) events.push(event);
@@ -494,13 +500,13 @@ export function appendReportRaw(sessionId: string, input: StoreReportInput, opti
 	const existing = readReport(sessionId, input.reportId, base);
 	const version = input.version ?? 1;
 	if (existing && version <= existing.version) return undefined;
-	return appendStoreEvent(sessionId, "report_raw", reportData({ ...input, version }), base, { ...opts, ...identityFromData(reportData(input)) });
+	return appendStoreEvent(sessionId, "report_raw", reportData({ ...input, version }), base, { ...identityFromData(reportData(input)), ...opts });
 }
 
 /** Record an acceptance summary for a report. Never replaces raw text. */
 export function appendReportSummary(sessionId: string, input: StoreReportInput, options: StoreAppendOptions & { base?: string } = {}): StoreEvent | undefined {
 	const { base, ...opts } = options;
-	return appendStoreEvent(sessionId, "report_summary", reportData(input), base, { ...opts, ...identityFromData(reportData(input)) });
+	return appendStoreEvent(sessionId, "report_summary", reportData(input), base, { ...identityFromData(reportData(input)), ...opts });
 }
 
 /** Upgrade a preview to full text: increments version. An older-or-equal
@@ -514,7 +520,7 @@ export function appendReportUpgrade(sessionId: string, input: StoreReportInput, 
 	if (!existing && !hasText && !hasUnavailable) return undefined;
 	const version = input.version ?? (existing ? existing.version + 1 : 1);
 	if (existing && version <= existing.version) return undefined;
-	return appendStoreEvent(sessionId, "report_upgrade", reportData({ ...input, version }), base, { ...opts, ...identityFromData(reportData(input)) });
+	return appendStoreEvent(sessionId, "report_upgrade", reportData({ ...input, version }), base, { ...identityFromData(reportData(input)), ...opts });
 }
 
 /** Explicitly mark full text as unrecoverable. Never fakes a full report. */
@@ -525,23 +531,34 @@ export function appendReportUnavailable(sessionId: string, input: StoreReportInp
 	const version = input.version ?? (existing ? existing.version + 1 : 1);
 	if (existing && version <= existing.version) return undefined;
 	const type = existing ? "report_upgrade" : "report_raw";
-	return appendStoreEvent(sessionId, type, reportData({ ...input, version, fullAvailable: false, previewOnly: true }), base, { ...opts, ...identityFromData(reportData(input)) });
+	return appendStoreEvent(sessionId, type, reportData({ ...input, version, fullAvailable: false, previewOnly: true }), base, { ...identityFromData(reportData(input)), ...opts });
 }
 
-/** Read one report by id; rawText is present when full text was persisted. */
-export function readReport(sessionId: string, reportId: string, base?: string): StoreReportRecord | undefined {
+/** Scope check for report records: identity is enforced where the record
+ *  carries it; legacy records with no branch/goal stay readable. */
+function reportInScope(record: StoreReportRecord, scope?: { branchId?: string; goalId?: string }): boolean {
+	if (!scope) return true;
+	if (scope.branchId && record.branchId !== undefined && record.branchId !== scope.branchId) return false;
+	if (scope.goalId && record.goalId !== undefined && record.goalId !== scope.goalId) return false;
+	return true;
+}
+
+/** Read one report by id; rawText is present when full text was persisted.
+ *  With `scope`, only records whose carried branchId/goalId match pass. */
+export function readReport(sessionId: string, reportId: string, base?: string, scope?: { branchId?: string; goalId?: string }): StoreReportRecord | undefined {
 	const dir = smartTodoDir(sessionId, base);
 	if (!existsSync(join(dir, "events.jsonl"))) return undefined;
-	return collectReports(readEvents(dir)).find((r) => r.reportId === reportId);
+	return collectReports(readEvents(dir)).find((r) => r.reportId === reportId && reportInScope(r, scope));
 }
 
 /** All reports for a node, ordered by dispatchId then attemptId (arrival
- *  order as tie-break), so late old dispatches never sort ahead of new ones. */
-export function readReportByNode(sessionId: string, nodeId: string, base?: string): StoreReportRecord[] {
+ *  order as tie-break), so late old dispatches never sort ahead of new ones.
+ *  With `scope`, only records whose carried branchId/goalId match pass. */
+export function readReportByNode(sessionId: string, nodeId: string, base?: string, scope?: { branchId?: string; goalId?: string }): StoreReportRecord[] {
 	const dir = smartTodoDir(sessionId, base);
 	if (!existsSync(join(dir, "events.jsonl"))) return [];
 	return collectReports(readEvents(dir))
-		.filter((r) => r.nodeId === nodeId)
+		.filter((r) => r.nodeId === nodeId && reportInScope(r, scope))
 		.sort((a, b) => (a.dispatchId ?? "").localeCompare(b.dispatchId ?? "") || (a.attemptId ?? "").localeCompare(b.attemptId ?? "") || a.seq - b.seq);
 }
 
@@ -723,6 +740,27 @@ export function storeWatermark(sessionId: string, base?: string): number {
 // Appends.
 // ---------------------------------------------------------------------------
 
+/** If the log does not end with a newline, a crash left a torn (or
+ *  unterminated) trailing line. Isolate it with a newline BEFORE appending,
+ *  so the next event starts on its own line and is not glued to — and lost
+ *  with — the malformed tail on reread. */
+function repairTornTail(dir: string): void {
+	const file = join(dir, "events.jsonl");
+	let fd: number | undefined;
+	try {
+		fd = openSync(file, "r");
+		const { size } = fstatSync(fd);
+		if (size === 0) return;
+		const last = Buffer.allocUnsafe(1);
+		readSync(fd, last, 0, 1, size - 1);
+		if (last[0] !== 0x0a) appendFileSync(file, "\n", { mode: 0o600 });
+	} catch {
+		// No log yet, or unreadable: the append below surfaces any real error.
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
 function appendInternal(sessionId: string, type: StoreEventType, data: unknown, base: string | undefined, options: StoreAppendOptions): StoreEvent | undefined {
 	const dir = smartTodoDir(sessionId, base);
 	const sid = sanitizeId(sessionId);
@@ -734,7 +772,9 @@ function appendInternal(sessionId: string, type: StoreEventType, data: unknown, 
 	const events = readEvents(dir);
 	const fromData = identityFromData(data);
 	const event: StoreEvent = {
-		seq: events.length + 1,
+		// Seq follows the last committed seq, not the count of parseable
+		// lines: a torn/skipped line must not cause a seq collision.
+		seq: (events.at(-1)?.seq ?? events.length) + 1,
 		type,
 		at: options.at ?? Date.now(),
 		sessionId: sid,
@@ -746,6 +786,7 @@ function appendInternal(sessionId: string, type: StoreEventType, data: unknown, 
 	};
 	try {
 		mkdirSync(dir, { recursive: true });
+		repairTornTail(dir);
 		appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify(event)}\n`, { mode: 0o600 });
 		let snapshot: StoreSnapshot;
 		let nodeIds: Set<string>;
@@ -875,13 +916,15 @@ export function recordWakeReceipt(sessionId: string, attemptId: string, data: un
 // Reads + branch/goal boundaries.
 // ---------------------------------------------------------------------------
 
-/** Pure filter: when branchId/goalId are given, only events carrying that
- *  exact identity pass; goals never mix. */
+/** Pure filter: identity is enforced where an event carries it — an event
+ *  with a branchId/goalId passes only on an exact match for that field.
+ *  Legacy events with no identity at all stay readable (they predate
+ *  branch/goal scoping); unscoped reads still return everything. */
 export function filterStoreEvents(events: readonly StoreEvent[], filter: StoreIdentityFilter): StoreEvent[] {
 	return events.filter((event) => {
 		if (filter.sessionId && event.sessionId !== filter.sessionId) return false;
-		if (filter.branchId && event.branchId !== filter.branchId) return false;
-		if (filter.goalId && event.goalId !== filter.goalId) return false;
+		if (filter.branchId && event.branchId !== undefined && event.branchId !== filter.branchId) return false;
+		if (filter.goalId && event.goalId !== undefined && event.goalId !== filter.goalId) return false;
 		return true;
 	});
 }
@@ -894,28 +937,47 @@ export function readStoreForBranch(sessionId: string, filter: { branchId?: strin
 	return { events, snapshot: materialize(events, sanitizeId(sessionId)) };
 }
 
+function maxEventSeq(events: readonly StoreEvent[]): number {
+	let max = 0;
+	for (const event of events) if (typeof event.seq === "number" && event.seq > max) max = event.seq;
+	return max;
+}
+
 /** Read the store for a session (events + snapshot), or undefined when none.
- *  Prefers a fresh checkpoint's snapshot over recomputing from the log. */
+ *  The event log is authoritative. A checkpoint whose seq is behind the
+ *  log's last seq (crash between event append and snapshot/checkpoint
+ *  replacement) is REPLAYED forward over the checkpoint tail; a checkpoint
+ *  ahead of the log is stale-future and rejected. `snapshot.json` alone is
+ *  never trusted: restoring it would resurrect superseded state and drop
+ *  committed events. */
 export function readStore(sessionId: string, base?: string): { events: StoreEvent[]; snapshot: StoreSnapshot; degraded: boolean } | undefined {
 	try {
 		const dir = smartTodoDir(sessionId, base);
 		if (!existsSync(join(dir, "events.jsonl")) && !existsSync(join(dir, "snapshot.json")) && !existsSync(join(dir, "checkpoint.json"))) return undefined;
 		const events = readEvents(dir);
 		const degraded = degradedByDir.has(dir);
+		const lastSeq = maxEventSeq(events);
 		const checkpoint = readCheckpoint(sessionId, base);
-		if (checkpoint && checkpoint.seq === events.length && checkpoint.snapshot) {
-			return { events, snapshot: normalizeSnapshot(checkpoint.snapshot, events), degraded };
-		}
-		let snapshot: StoreSnapshot | undefined;
-		if (existsSync(join(dir, "snapshot.json"))) {
+		if (checkpoint && checkpoint.snapshot && Number.isFinite(checkpoint.seq) && checkpoint.seq <= lastSeq) {
+			if (checkpoint.seq === lastSeq) {
+				return { events, snapshot: normalizeSnapshot(checkpoint.snapshot, events), degraded };
+			}
 			try {
-				const parsed = JSON.parse(readFileSync(join(dir, "snapshot.json"), "utf8")) as StoreSnapshot;
-				if (parsed && Array.isArray(parsed.verdicts)) snapshot = parsed;
+				let snapshot = normalizeSnapshot(checkpoint.snapshot, events);
+				let nodeIds = new Set(checkpoint.nodeIds ?? []);
+				for (const event of events) {
+					if (event.seq > checkpoint.seq) {
+						const applied = applyEventToSnapshot(snapshot, nodeIds, event);
+						snapshot = applied.snapshot;
+						nodeIds = applied.nodeIds;
+					}
+				}
+				return { events, snapshot, degraded };
 			} catch {
-				// Rebuild from events below.
+				// Replay failure: fall through to a full materialize.
 			}
 		}
-		return { events, snapshot: snapshot ? normalizeSnapshot(snapshot, events) : materialize(events, sanitizeId(sessionId)), degraded };
+		return { events, snapshot: materialize(events, sanitizeId(sessionId)), degraded };
 	} catch {
 		return undefined;
 	}

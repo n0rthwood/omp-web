@@ -7,8 +7,12 @@
 // matter how long the session is. It works on the file alone: dead and live
 // sessions alike, and it never attaches to (or wakes) a session host.
 //
-// Not branch-aware: it returns the newest state in the file, which is the
-// active branch's for every session that was not navigated back in-file.
+// Branch-scoped when the caller names a branch: records carrying a
+// branch identity from another branch are skipped (older matching ones
+// still win); records with no branch identity stay readable for legacy
+// journals. The newest `smart-todo-onboarding` draft is surfaced
+// separately, so a draft-only session (no committed state / t0 yet)
+// still renders.
 
 import { open, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -18,6 +22,7 @@ const STATE = "smart-todo-state";
 const SWITCH = "smart-todo-switch";
 const SPEND = "smart-todo-spend";
 const DISPATCH = "smart-todo-dispatch";
+const ONBOARDING = "smart-todo-onboarding";
 
 const CHUNK_BYTES = 1 << 20;
 /** Stop looking for a state this far behind the tail. */
@@ -44,6 +49,10 @@ export interface SmartTodoHistory {
 export interface SmartTodoJournalSnapshot {
   /** The newest state entry's data, verbatim (untrusted: parse before rendering). Null when there is none or the feature is switched off. */
   state: unknown | null;
+  /** The newest onboarding draft's `data.draft`, verbatim (untrusted: parse before rendering). Present even when `state` is null — a draft-only session has no t0 yet. */
+  onboarding?: unknown;
+  /** Timestamp of that onboarding journal entry. */
+  onboardingUpdatedAt?: string;
   /** Timestamp of that journal entry. */
   updatedAt?: string;
   /** Node ids with a dispatched subagent that has not delivered a report yet. */
@@ -82,6 +91,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Branch identity of a state/onboarding record, when the writer stamped
+ *  one: `data.branchId`, the goal proposal's branch, or the draft's
+ *  proposal branch. Undefined for legacy records (kept readable). */
+export function smartTodoRecordBranchId(data: unknown): string | undefined {
+  if (!isRecord(data)) return undefined;
+  if (typeof data.branchId === "string" && data.branchId) return data.branchId;
+  if (isRecord(data.proposal) && typeof data.proposal.branchId === "string" && data.proposal.branchId) return data.proposal.branchId;
+  if (isRecord(data.draft) && isRecord(data.draft.proposal) && typeof data.draft.proposal.branchId === "string" && data.draft.proposal.branchId) return data.draft.proposal.branchId;
+  return undefined;
+}
+
 /** Lines of a file, last line first, without loading the file whole. */
 async function* linesBackward(filePath: string, size: number): AsyncGenerator<Buffer> {
   const handle = await open(filePath, "r");
@@ -113,8 +133,9 @@ function verdictIds(state: unknown): string[] {
   return state.verdicts.flatMap((verdict) => (isRecord(verdict) && typeof verdict.id === "string" ? [verdict.id] : []));
 }
 
-async function scan(filePath: string, size: number): Promise<SmartTodoJournalSnapshot> {
+async function scan(filePath: string, size: number, branchId?: string): Promise<SmartTodoJournalSnapshot> {
   const snapshot: SmartTodoJournalSnapshot = { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() };
+  let onboardingFound = false;
   let switched: boolean | undefined;
   let spend: unknown;
   let dispatchSeen = false;
@@ -133,7 +154,7 @@ async function scan(filePath: string, size: number): Promise<SmartTodoJournalSna
     const head = line.subarray(0, 96).toString("utf8");
     const type = /^\{"type":"custom","customType":"(smart-todo-[a-z]+)"/.exec(head)?.[1];
     if (!type) continue;
-    if (found && type !== STATE) continue;
+    if (found && type !== STATE && !(type === ONBOARDING && !onboardingFound)) continue;
     let entry: unknown;
     try {
       entry = JSON.parse(line.toString("utf8"));
@@ -143,6 +164,20 @@ async function scan(filePath: string, size: number): Promise<SmartTodoJournalSna
     if (!isRecord(entry)) continue;
     const data = entry.data;
     const timestamp = typeof entry.timestamp === "string" ? entry.timestamp : undefined;
+    // Branch scope: skip scoped records from another branch; unscoped
+    // (legacy) records stay readable.
+    if ((type === STATE || type === ONBOARDING) && branchId) {
+      const recordBranch = smartTodoRecordBranchId(data);
+      if (recordBranch !== undefined && recordBranch !== branchId) continue;
+    }
+    if (type === ONBOARDING) {
+      if (!onboardingFound && isRecord(data) && isRecord(data.draft) && typeof data.draft.draftId === "string") {
+        onboardingFound = true;
+        snapshot.onboarding = data.draft;
+        if (timestamp) snapshot.onboardingUpdatedAt = timestamp;
+      }
+      continue;
+    }
     if (type === SWITCH) {
       if (switched === undefined) switched = isRecord(data) && data.on === true;
     } else if (type === SPEND) {
@@ -241,19 +276,20 @@ const cache = new Map<string, { mtimeMs: number; size: number; snapshot: SmartTo
  * `(mtimeMs, size)`. Stat-first: a journal that is gone returns null instead
  * of a remembered state.
  */
-export async function readNewestSmartTodo(filePath: string): Promise<SmartTodoJournalSnapshot | null> {
+export async function readNewestSmartTodo(filePath: string, options?: { branchId?: string }): Promise<SmartTodoJournalSnapshot | null> {
   let info: { mtimeMs: number; size: number };
   try {
     info = await stat(filePath);
   } catch {
-    cache.delete(filePath);
+    for (const key of [...cache.keys()]) if (key.startsWith(`${filePath}\0`)) cache.delete(key);
     return null;
   }
-  const hit = cache.get(filePath);
+  const branchKey = options?.branchId ?? "";
+  const hit = cache.get(`${filePath}\0${branchKey}`);
   if (hit && hit.mtimeMs === info.mtimeMs && hit.size === info.size) return hit.snapshot;
-  const snapshot = await scan(filePath, info.size);
-  cache.delete(filePath);
-  cache.set(filePath, { mtimeMs: info.mtimeMs, size: info.size, snapshot });
+  const snapshot = await scan(filePath, info.size, options?.branchId);
+  cache.delete(`${filePath}\0${branchKey}`);
+  cache.set(`${filePath}\0${branchKey}`, { mtimeMs: info.mtimeMs, size: info.size, snapshot });
   while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value as string);
   return snapshot;
 }

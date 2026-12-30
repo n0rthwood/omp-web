@@ -11,6 +11,12 @@
 // (stale seq → 409). The host forwards the owner source identity so the
 // reducer records which owner input produced the thread message.
 
+// The single answer-length authority: the reducer in
+// plugins/smart-todo/src/state.ts rejects anything longer. Re-exported
+// here so the route, panel and host never drift from the reducer.
+export { MAX_DECISION_ANSWER_CHARS } from "../plugins/smart-todo/src/state";
+import { MAX_DECISION_ANSWER_CHARS } from "../plugins/smart-todo/src/state";
+
 export class SmartTodoAnswerValidationError extends Error {
 	constructor(message: string, public readonly status: number) {
 		super(message);
@@ -29,6 +35,10 @@ export interface SmartTodoAnswerBody {
 	/** Owner source message id recorded on the thread message; defaults
 	 *  to `inputEventId` when the caller does not supply one. */
 	ownerMessageId?: string;
+	/** Scope of the goal/branch the answer was written against. Required
+	 *  for v3 (new-protocol) states; a mismatch with the journal state is
+	 *  a 409, so a stale tab cannot answer a decision on a replacement
+	 *  goal at a coincidentally matching thread seq. */
 	branchId?: string;
 	goalId?: string;
 }
@@ -57,8 +67,8 @@ export function parseSmartTodoAnswerBody(body: unknown): SmartTodoAnswerBody {
 		throw new SmartTodoAnswerValidationError("answer must be a non-empty string", 400);
 	}
 	const answer = raw.answer.trim();
-	if (answer.length > 10000) {
-		throw new SmartTodoAnswerValidationError("answer must be at most 10000 characters", 400);
+	if (answer.length > MAX_DECISION_ANSWER_CHARS) {
+		throw new SmartTodoAnswerValidationError(`answer must be at most ${MAX_DECISION_ANSWER_CHARS} characters`, 400);
 	}
 	const inputEventId = tokenField(raw.inputEventId, "inputEventId", 200);
 	const parsed: SmartTodoAnswerBody = { decisionId, answer, inputEventId };
@@ -72,6 +82,34 @@ export function parseSmartTodoAnswerBody(body: unknown): SmartTodoAnswerBody {
 	if (raw.branchId !== undefined) parsed.branchId = tokenField(raw.branchId, "branchId", 200);
 	if (raw.goalId !== undefined) parsed.goalId = tokenField(raw.goalId, "goalId", 200);
 	return parsed;
+}
+
+/** Scope identity carried by a journal state snapshot, from whichever
+ *  field the writer set: `branchId` / `goalId` directly, or the goal's
+ *  native id. Undefined when the snapshot carries no scope (legacy). */
+export function stateScope(state: unknown): { branchId?: string; goalId?: string } {
+	if (typeof state !== "object" || state === null || Array.isArray(state)) return {};
+	const record = state as Record<string, unknown>;
+	const goal = isRecordValue(record.goal) ? record.goal : undefined;
+	const branchId = typeof record.branchId === "string" && record.branchId ? record.branchId : undefined;
+	const goalId = (typeof record.goalId === "string" && record.goalId ? record.goalId : undefined)
+		?? (typeof goal?.nativeGoalId === "string" && goal.nativeGoalId ? goal.nativeGoalId : undefined)
+		?? (typeof goal?.id === "string" && goal.id ? goal.id : undefined);
+	return { ...(branchId ? { branchId } : {}), ...(goalId ? { goalId } : {}) };
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The scope fields a v3 (new-protocol) answer must carry. v3 states
+ *  only exist after a scoped goal commit, so a scope-less v3 answer is a
+ *  stale client, not a legacy one. */
+export function requireAnswerScope(parsed: SmartTodoAnswerBody, state: unknown): void {
+	const isV3 = isRecordValue(state) && state.version === 3;
+	if (!isV3) return;
+	if (!parsed.branchId) throw new SmartTodoAnswerValidationError("branchId is required for v3 answers", 400);
+	if (!parsed.goalId) throw new SmartTodoAnswerValidationError("goalId is required for v3 answers", 400);
 }
 
 /** The decision in the newest journal state, or null when there is no
@@ -145,7 +183,9 @@ export function findCommittedAnswer(
 ): { threadMessageId: string; threadMessageSeq: number; text: string } | null {
 	const keys = new Set([inputEventId, ...(ownerMessageId ? [ownerMessageId] : [])]);
 	for (const message of threadMessages(decision)) {
-		if (typeof message.evidence === "string" && keys.has(message.evidence)
+		const evidence = typeof message.evidence === "string" ? message.evidence : undefined;
+		const inputEventId = typeof message.inputEventId === "string" ? message.inputEventId : undefined;
+		if (((evidence !== undefined && keys.has(evidence)) || (inputEventId !== undefined && keys.has(inputEventId)))
 			&& typeof message.seq === "number" && Number.isFinite(message.seq)) {
 			return {
 				threadMessageId: threadMessageIdFor(String(decision.id ?? ""), Math.floor(message.seq)),

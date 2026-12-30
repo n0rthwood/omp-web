@@ -33,7 +33,7 @@ mock.module("@/lib/web-session-guard", () => ({
 const { POST } = await import("./route.ts");
 const {
   parseSmartTodoAnswerBody, findSmartTodoDecision, decisionStatus, isAnswerableDecision,
-  decisionThreadSeq, findCommittedAnswer, stateThreadVersion, threadMessageIdFor,
+  decisionThreadSeq, findCommittedAnswer, stateThreadVersion, threadMessageIdFor, MAX_DECISION_ANSWER_CHARS,
 } = await import("@/lib/smart-todo-answer");
 
 afterAll(() => rmSync(workDir, { recursive: true, force: true }));
@@ -46,6 +46,8 @@ function writeJournal(overrides = {}) {
     version: 3,
     seq: 50,
     revision: 3,
+    branchId: "br-1",
+    goalId: "g-1",
     versions: { threadVersion: 5, controlVersion: 1, inputWatermark: 50 },
     nodes: [],
     decisions: [
@@ -83,7 +85,7 @@ function post(body) {
   });
 }
 
-const answer = (over = {}) => ({ decisionId: "d1", answer: "host A", inputEventId: "evt-1", ...over });
+const answer = (over = {}) => ({ decisionId: "d1", answer: "host A", inputEventId: "evt-1", branchId: "br-1", goalId: "g-1", ...over });
 
 test("parseSmartTodoAnswerBody validates v3 fields", () => {
   assert.throws(() => parseSmartTodoAnswerBody(null), /JSON object/);
@@ -96,6 +98,8 @@ test("parseSmartTodoAnswerBody validates v3 fields", () => {
   assert.throws(() => parseSmartTodoAnswerBody(answer({ expectedThreadSeq: -1 })), /non-negative integer/);
   assert.throws(() => parseSmartTodoAnswerBody(answer({ expectedThreadSeq: 1.5 })), /non-negative integer/);
   assert.throws(() => parseSmartTodoAnswerBody(answer({ ownerMessageId: "m 1" })), /ownerMessageId/);
+  assert.throws(() => parseSmartTodoAnswerBody(answer({ answer: "x".repeat(MAX_DECISION_ANSWER_CHARS + 1) })), new RegExp(`at most ${MAX_DECISION_ANSWER_CHARS} characters`), "the reducer's MAX_DECISION_ANSWER_CHARS is the limit");
+  assert.equal(parseSmartTodoAnswerBody(answer({ answer: "x".repeat(MAX_DECISION_ANSWER_CHARS) })).answer.length, MAX_DECISION_ANSWER_CHARS);
   const parsed = parseSmartTodoAnswerBody(answer({ expectedThreadSeq: 3, ownerMessageId: "m1", branchId: "b1", goalId: "g1" }));
   assert.deepEqual(parsed, { decisionId: "d1", answer: "host A", inputEventId: "evt-1", expectedThreadSeq: 3, ownerMessageId: "m1", branchId: "b1", goalId: "g1" });
   assert.equal(parseSmartTodoAnswerBody(answer()).expectedThreadSeq, undefined);
@@ -149,8 +153,37 @@ test("waiting_owner answer dispatches with inputEventId and returns the committe
     data: { decisionId: "d1", handled: true, inputEventId: "evt-1", threadMessageId: "d1:41", threadMessageSeq: 41, threadVersion: 6 },
   });
   assert.deepEqual(fixture.session.calls, [
-    { type: "smart_todo_answer", decisionId: "d1", answer: "host A", inputEventId: "evt-1", ownerMessageId: "evt-1" },
+    { type: "smart_todo_answer", decisionId: "d1", answer: "host A", inputEventId: "evt-1", ownerMessageId: "evt-1", branchId: "br-1", goalId: "g-1" },
   ]);
+});
+
+test("v3 answers require scope; a scope mismatch is a 409 even at a matching thread seq", async () => {
+  writeJournal();
+  fixture.session = fakeSession();
+  const missing = await POST(post({ decisionId: "d1", answer: "host A", inputEventId: "evt-1" }), { params: Promise.resolve({ id: "sess-212" }) });
+  assert.equal(missing.status, 400);
+  assert.match((await missing.json()).error, /branchId is required/);
+  const wrongGoal = await POST(post(answer({ goalId: "g-other", expectedThreadSeq: 0 })), { params: Promise.resolve({ id: "sess-212" }) });
+  assert.equal(wrongGoal.status, 409);
+  assert.match((await wrongGoal.json()).error, /goalId mismatch/);
+  const wrongBranch = await POST(post(answer({ branchId: "br-other", expectedThreadSeq: 0 })), { params: Promise.resolve({ id: "sess-212" }) });
+  assert.equal(wrongBranch.status, 409);
+  assert.match((await wrongBranch.json()).error, /branchId mismatch/);
+  assert.equal(fixture.session.calls.length, 0, "no dispatch for missing or mismatched scope");
+});
+
+test("a host result that never committed is not a 200: committed:false maps to 409/422, bare handled to 422", async () => {
+  writeJournal();
+  fixture.session = fakeSession(() => ({ handled: true, committed: false, error: "stale expectedThreadSeq for d1: expected 0" }));
+  const conflict = await POST(post(answer()), { params: Promise.resolve({ id: "sess-212" }) });
+  assert.equal(conflict.status, 409);
+  fixture.session = fakeSession(() => ({ handled: true, committed: false, error: "Smart TODO did not commit an answer for d1" }));
+  const uncommitted = await POST(post(answer()), { params: Promise.resolve({ id: "sess-212" }) });
+  assert.equal(uncommitted.status, 422);
+  // Legacy bare handled:true with no thread id and no journal commit.
+  fixture.session = fakeSession(() => ({ handled: true }));
+  const bare = await POST(post(answer()), { params: Promise.resolve({ id: "sess-212" }) });
+  assert.equal(bare.status, 422);
 });
 
 test("waiting_owner answer with matching expectedThreadSeq dispatches", async () => {
@@ -220,6 +253,7 @@ test("unknown decisions 404; legacy open dispatches and legacy answered 409", as
   const unknown = await POST(post(answer({ decisionId: "d9" })), { params: Promise.resolve({ id: "sess-212" }) });
   assert.equal(unknown.status, 404);
   assert.match((await unknown.json()).error, /Unknown owner decision/);
+  fixture.session = fakeSession(() => ({ handled: true, committed: true, threadMessageId: "d1:31", threadMessageSeq: 31 }));
   const legacyOpen = await POST(post(answer({ decisionId: "d1" })), { params: Promise.resolve({ id: "sess-212" }) });
   assert.equal(legacyOpen.status, 200);
   writeJournal({ decisions: [{ id: "d1", question: "host?", status: "answered", answer: "host A", options: [], seq: 30 }] });

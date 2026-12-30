@@ -19,7 +19,7 @@ import {
 } from "./protocol";
 import {
 	goalVerificationForState as stateGoalVerificationForState,
-	mutate,
+	mutateInternal,
 	type SmartTodoRequirement,
 	type SmartTodoState,
 } from "./state";
@@ -358,7 +358,7 @@ export function applyVerificationResults(
 	let next = state;
 	try {
 		for (const item of prepared) {
-			next = mutate(next, item.params, { maxNodes: 1_000_000, maxDepth: 100 }, "agent");
+			next = mutateInternal(next, item.params, { maxNodes: 1_000_000, maxDepth: 100 }, "judge");
 		}
 	} catch (error) {
 		return {
@@ -395,7 +395,7 @@ export function waiveRequirement(
 	if (!Array.isArray(params.scope) || params.scope.length === 0 || params.scope.some((s) => !s.trim())) {
 		throw new Error("waive requires a non-empty scope");
 	}
-	return mutate(state, {
+	return mutateInternal(state, {
 		op: "waive",
 		...(params.id !== undefined ? { id: params.id } : { requirementId: params.requirementId }),
 		sourceOwnerMessageId: params.sourceOwnerMessageId,

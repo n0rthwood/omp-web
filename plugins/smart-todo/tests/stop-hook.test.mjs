@@ -217,7 +217,9 @@ test("a v2 snapshot loads and migrates to v3 on session_start", async () => {
   await f.tool({ op: "owner", question: "Which board revision do we target", why: "Only the owner knows the fleet" });
   await f.slash("answer d1 Revision C");
   await f.tool({ op: "owner", question: "Ship without the second camera?", why: "cost" });
-  assert.deepEqual(f.state().decisions.map(d => d.status), ["resolved", "waiting_owner"]);
+  // Slash answers defer to the thread judge (waiting_agent), never resolve
+  // directly from free text.
+  assert.deepEqual(f.state().decisions.map(d => d.status), ["waiting_agent", "waiting_owner"]);
   const v2 = JSON.parse(JSON.stringify(f.state()));
   for (const key of ["versions", "vision", "verifications", "authorizations", "control", "onboarding", "completion", "cycle", "obligations", "inputs", "reports", "goalId"]) delete v2[key];
   v2.version = 2;
@@ -225,7 +227,9 @@ test("a v2 snapshot loads and migrates to v3 on session_start", async () => {
     const base = { id: d.id, question: d.question, why: d.why, options: d.options, seq: d.seq,
       ...(d.recommendation !== undefined ? { recommendation: d.recommendation } : {}),
       ...(d.nodeId !== undefined ? { nodeId: d.nodeId } : {}) };
-    return d.status === "resolved" ? { ...base, status: "answered", answer: d.resolution.text } : { ...base, status: "open" };
+    // v2 had no waiting_agent: an owner answer that the v3 thread judge
+    // left with the agent serializes as v2's answered state.
+    return d.status === "resolved" ? { ...base, status: "answered", answer: d.resolution.text } : d.answer ? { ...base, status: "answered", answer: d.answer } : { ...base, status: "open" };
   });
   f.pi.appendEntry("smart-todo-state", v2);
   await f.emit("session_start");

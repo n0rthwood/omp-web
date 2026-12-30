@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-	completionBlockers, isState, mutate, openWork, recap, renderFull, syncGoal, uiProjection, USER_ONLY_OPS,
+	completionBlockers, isState, mutate, mutateInternal, openWork, recap, renderFull, syncGoal, uiProjection, USER_ONLY_OPS,
 } from "../src/state.ts";
 import { parseJudgeOutput } from "../src/judge.ts";
 import { buildProjection } from "../src/render.ts";
 import { started, tick } from "./fixture.mjs";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params, limits = LIMITS) => mutate(state, params, limits, "agent");
-const user = (state, params, limits = LIMITS) => mutate(state, params, limits, "user");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "judge") : mutate(state, params, limits, "agent");
+const user = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "user") : mutate(state, params, limits, "user");
 const checked = (state) => {
 	assert.equal(isState(state), true, "state must satisfy isState");
 	return state;
@@ -111,7 +112,12 @@ test("command: /smart-todo btw runs the fast tier and files a side-track answer,
 
 	await f.slash("promote b1");
 	const promoted = f.state();
-	assert.equal(promoted.mainline.text, "How warm does the Jetson get under load?");
-	assert.equal(promoted.audit.length, 1);
-	assert.equal(promoted.btw.find((b) => b.status === "superseded").question, "Ship the Jetson port");
+	// Promotion routes through onboarding: a draft for the btw question,
+	// old goal paused (goalChangePending), mainline unchanged until the
+	// owner confirms the new goal.
+	assert.equal(promoted.mainline.text, "Ship the Jetson port");
+	assert.equal(promoted.goalChangePending, true);
+	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+	assert.equal(draft.goalText, "How warm does the Jetson get under load?");
+	assert.equal(draft.status, "draft_grounding");
 });

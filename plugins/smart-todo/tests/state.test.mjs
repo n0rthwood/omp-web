@@ -19,6 +19,7 @@ import {
 	isState,
 	lineage,
 	mutate,
+	mutateInternal,
 	openWork,
 	parameters,
 	recap,
@@ -34,8 +35,9 @@ const node = (state, id) => state.nodes.find((n) => n.id === id);
 const req = (state, id) => state.requirements.find((r) => r.id === id);
 const decision = (state, id) => state.decisions.find((d) => d.id === id);
 const snapshot = (state) => JSON.stringify(state);
-const agent = (state, params, limits = LIMITS) => mutate(state, params, limits, "agent");
-const user = (state, params, limits = LIMITS) => mutate(state, params, limits, "user");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "judge") : mutate(state, params, limits, "agent");
+const user = (state, params, limits = LIMITS) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, limits, "user") : mutate(state, params, limits, "user");
 const verdict = (state, kind, output, meta = {}, limits = LIMITS) => applyVerdict(state, kind, output, meta, limits);
 /** Every returned state must be a valid, input-preserving v3 snapshot. */
 function checked(state) {
@@ -140,7 +142,7 @@ test("init on an existing map adds items, keeps a native goal read-only and stor
 	const state = nativeSeed();
 	assert.throws(() => agent(state, { op: "init", goal: "Something else" }), /cannot overwrite a native goal/);
 	assert.equal(agent(state, { op: "init" }), state);
-	const next = checked(mutate(state, { op: "init", items: [{ title: "First" }] }, LIMITS, "agent", "please token=abc123 do it"));
+	const next = checked(mutateInternal(state, { op: "init", items: [{ title: "First" }] }, LIMITS, "user", "please token=abc123 do it"));
 	assert.equal(node(next, "t1").title, "First");
 	assert.equal(next.goal.requestExcerpt, "please token=[redacted] do it");
 	assert.throws(() => agent(state, { op: "init", items: [{ title: "x", bogus: 1 }] }), /unknown field: bogus/);
@@ -382,7 +384,9 @@ test("invariant: a plugin root completes only when nothing blocks completion", (
 	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "e" }), /cannot complete the goal: requirement R1 is not met/);
 	state = agent(state, { op: "req_met", id: "R1", evidence: "p95 12 ms", nodes: ["t1"] });
 	state = agent(state, { op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: state.versions.goalVersion, validForEvidenceVersion: state.versions.evidenceVersion, requirementVersion: state.versions.requirementVersion, evidenceRefs: [{ id: "bench", kind: "artifact", locator: "p95 12 ms" }] });
-	const closed = checked(agent(state, { op: "done", id: "t0", evidence: "everything delivered" }));
+	// Root close needs an acked summary, or the explicit owner-ended exception.
+	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "everything delivered" }), /summary is not acked/);
+	const closed = checked(agent(state, { op: "done", id: "t0", evidence: "everything delivered", ownerEnded: true }));
 	assert.equal(node(closed, "t0").status, "completed");
 });
 
@@ -592,7 +596,6 @@ test("ledger verdict applies per item: add, modify, waive, answers", () => {
 		"ledger add #1: added R3",
 		"ledger modify R1: restated by the owner",
 		"ledger waive R2: waived by the owner",
-		"ledger answer d1: answered",
 	]);
 	assert.deepEqual(result.dropped, [
 		"ledger add #2: quote is required",
@@ -600,7 +603,8 @@ test("ledger verdict applies per item: add, modify, waive, answers", () => {
 		"ledger add #4: not an object",
 		"ledger modify R9: unknown requirement",
 		"ledger waive R2: quote is required",
-		"ledger answer d1: decision is already answered",
+		"ledger answer d1: ledger answer needs a recorded applied owner input event",
+		"ledger answer d1: ledger answer needs a recorded applied owner input event",
 		"ledger answer d5: unknown owner decision",
 	]);
 	assert.deepEqual(req(state, "R3"), {
@@ -609,12 +613,14 @@ test("ledger verdict applies per item: add, modify, waive, answers", () => {
 	});
 	assert.equal(req(state, "R1").quote, "the Orin");
 	assert.equal(req(state, "R2").status, "waived");
-	assert.equal(decision(state, "d1").answer, "FP16 is fine");
+	// Judge-supplied answers without a recorded applied owner input are
+	// dropped: the decision stays unanswered until the owner speaks.
+	assert.equal(decision(state, "d1").answer, undefined);
 	const record = state.verdicts.at(-1);
-	assert.equal(record.conclusion, "1 added, 1 modified, 1 waived, 1 answered");
+	assert.equal(record.conclusion, "1 added, 1 modified, 1 waived, 0 answered");
 	assert.equal(record.reasoning, "From the owner's last message.");
 	assert.equal(record.model, "judge/x");
-	assert.equal(record.quotes.length, 4);
+	assert.equal(record.quotes.length, 3, "dropped judge answers contribute no owner quote");
 });
 
 test("triage verdict: required becomes proposed, not_required is dropped with the reasoning, owner blocks", () => {
@@ -796,15 +802,17 @@ test("stop verdict: continue proposes gaps, with refs and dependent items", () =
 		"stop gap 1: proposed t3 under t0",
 		"stop gap 2: proposed t3.1 under t3",
 		"stop gap 5: proposed t2.1 under t2",
+		"stop decision 1: filed owner decision d1",
 	]);
 	assert.deepEqual(result.dropped, [
 		"stop gap 3: kind must be subgoal or task",
 		"stop gap 4: depends on skipped item bad",
-		"stop: decisions ignored on verdict continue",
 	]);
 	assert.deepEqual(["t3", "t3.1", "t2.1"].map((id) => [node(state, id).status, node(state, id).origin]), Array(3).fill(["proposed", "judge"]));
-	assert.equal(state.verdicts.at(-1).conclusion, "continue: 3 gaps proposed — next: delegate the optimization study");
-	assert.deepEqual(state.decisions, []);
+	assert.equal(state.verdicts.at(-1).conclusion, "continue: 3 gaps proposed, 1 decision filed — next: delegate the optimization study");
+	// Owner obligations are preserved even on a continue verdict.
+	assert.equal(state.decisions.length, 1);
+	assert.equal(state.decisions[0].question, "ignored?");
 });
 
 test("stop verdict: owner files decisions, done changes nothing, an invalid verdict is dropped", () => {
@@ -1236,6 +1244,11 @@ test("scenario: 'Jetson is 4.7x slower' cannot end the goal while the owner's pu
 	state = agent(state, { op: "req_met", id: "R1", evidence: "NVDEC + FP16 brings Jetson to 1.3x", nodes: ["t1.1", "t2"] });
 	state = agent(state, { op: "done", id: "t3", evidence: "500/500 frames identical" });
 	state = agent(state, { op: "req_met", id: "R2", evidence: "500/500 frames identical", nodes: ["t3"] });
+	// Claims alone never clear the gate: current verified records do.
+	assert.match(completionBlockers(state).join("\n"), /no current verified record/);
+	for (const id of ["R1", "R2"]) {
+		state = agent(state, { op: "verification", requirementId: id, kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: state.versions.goalVersion, validForEvidenceVersion: state.versions.evidenceVersion, requirementVersion: state.versions.requirementVersion, evidenceRefs: [{ id: "bench", kind: "artifact", locator: "measured" }] });
+	}
 	checked(state);
 	assert.deepEqual(completionBlockers(state), []);
 	assert.deepEqual(openWork(state), { nodes: [], undecided: [], requirements: [], decisions: [] });

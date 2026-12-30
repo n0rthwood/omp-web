@@ -459,12 +459,22 @@ export interface OwnerEvent {
 
 const EXPLICIT_CONFIRM_RE = /(确认|同意.*(计划|方案)|按(这个|此)计划|初始化|confirm(?:ed)?|approve[ds]?\s+(?:the\s+)?plan)/i;
 const VAGUE_CONFIRM_RE = /^(好|好的|嗯|行|ok|okay|继续|开始|开始\s*smart\s*todo|go\s*ahead)$/i;
+// Negation immediately before a confirm word ("不要确认", "not confirmed",
+// "先不确认", "取消确认") makes the statement a refusal, never a confirmation.
+const NEGATION_RE = /(不要|不|没|别|先不|暂缓|取消|拒绝|not|no|don['’]?t|never|cancel|decline)\s*$/i;
 
-function isExplicitConfirmation(event: OwnerEvent): boolean {
+export function isExplicitConfirmation(event: OwnerEvent): boolean {
 	if (event.kind === "ui") return true;
 	const text = (event.text ?? "").trim();
 	if (text === "" || VAGUE_CONFIRM_RE.test(text)) return false;
-	return EXPLICIT_CONFIRM_RE.test(text);
+	const match = EXPLICIT_CONFIRM_RE.exec(text);
+	if (!match) return false;
+	// A confirm word negated in the preceding window is ambiguous/refusal.
+	const before = text.slice(0, match.index);
+	if (NEGATION_RE.test(before) || /(不要|不|没|别|先不|暂缓|取消|拒绝|not|no|don['’]?t|never|cancel|decline)/i.test(before.slice(-12))) return false;
+	// Trailing negation after the confirm word ("确认不了", "confirm not") also negates.
+	if (/(不了|不要|不|no|not|never)/i.test(text.slice(match.index + match[0].length, match.index + match[0].length + 6))) return false;
+	return true;
 }
 
 /**
@@ -481,13 +491,15 @@ export function ownerConfirmationValid(
 	ownerEvent: OwnerEvent,
 ): boolean {
 	if (proposal.deliveryState !== "delivered" || proposal.deliveredSeq === undefined) return false;
+	if (ownerEvent.sessionId !== proposal.sessionId || ownerEvent.branchId !== proposal.branchId) return false;
 	if (ownerEvent.seq <= proposal.deliveredSeq) return false;
 	if (confirmation.proposalId !== proposal.proposalId) return false;
 	if (confirmation.draftId !== proposal.draftId || confirmation.draftVersion !== proposal.draftVersion) return false;
 	if (confirmation.sessionId !== proposal.sessionId || confirmation.branchId !== proposal.branchId) return false;
 	if (confirmation.proposalSeq !== proposal.proposalSeq) return false;
 	if (confirmation.deliveredSeq < proposal.deliveredSeq) return false;
-	if (confirmation.inputEventId !== undefined && ownerEvent.inputEventId !== undefined && confirmation.inputEventId !== ownerEvent.inputEventId) return false;
+	if (typeof confirmation.inputEventId !== "string" || confirmation.inputEventId.trim() === "" || confirmation.inputEventId !== ownerEvent.inputEventId) return false;
+	if (!confirmation.ownerMessageId || confirmation.ownerMessageId.trim() === "") return false;
 	if (ownerEvent.state !== "applied") return false;
 	if (!isExplicitConfirmation(ownerEvent)) return false;
 	return true;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mutate, isState } from "../src/state.ts";
+import { mutate, mutateInternal, isState } from "../src/state.ts";
 import { negativeResultSatisfies } from "../src/protocol.ts";
 import {
 	applyVerificationResults,
@@ -12,8 +12,9 @@ import {
 } from "../src/verify.ts";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params) => mutate(state, params, LIMITS, "agent");
-const user = (state, params) => mutate(state, params, LIMITS, "user");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "judge") : mutate(state, params, LIMITS, "agent");
+const user = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "user") : mutate(state, params, LIMITS, "user");
 const snapshot = (state) => JSON.stringify(state);
 const NOW = "2026-12-30T00:00:00Z";
 
@@ -80,7 +81,12 @@ test("all current verified records satisfy; a met claim without one does not", (
 	assert.equal(goalVerificationForState(done).state, "satisfied");
 	const claimed = agent(done, { op: "done", id: "t1", evidence: "e" });
 	const met = agent(claimed, { op: "req_met", id: "R1", evidence: "e", nodes: ["t1"] });
-	assert.equal(goalVerificationForState(met).state, "satisfied", "verified record still backs the claim");
+	// req_met advances requirement/evidence versions: prior records go stale
+	// and the requirement must be re-verified against the new claim.
+	assert.equal(goalVerificationForState(met).state, "open");
+	const reverified = applyVerificationResults(met, [verified("R1"), verified("R2")], { now: NOW });
+	assert.deepEqual(reverified.applied, ["R1", "R2"]);
+	assert.equal(goalVerificationForState(reverified.state).state, "satisfied");
 	const unbacked = agent(seed(1), { op: "done", id: "t1", evidence: "e" });
 	const unbackedMet = agent(unbacked, { op: "req_met", id: "R1", evidence: "e", nodes: ["t1"] });
 	assert.equal(goalVerificationForState(unbackedMet).state, "open");

@@ -8,7 +8,7 @@ import { parseCookieValue } from "@/lib/web-auth-context";
 import { parseUiLocale, UI_LOCALE_COOKIE } from "@/lib/i18n/types";
 import {
 	decisionStatus, decisionThreadSeq, findCommittedAnswer, findSmartTodoDecision, isAnswerableDecision,
-	parseSmartTodoAnswerBody, SmartTodoAnswerValidationError, stateThreadVersion,
+	parseSmartTodoAnswerBody, requireAnswerScope, SmartTodoAnswerValidationError, stateScope, stateThreadVersion,
 } from "@/lib/smart-todo-answer";
 import type { SmartTodoAnswerBody } from "@/lib/smart-todo-answer";
 
@@ -60,6 +60,14 @@ export async function POST(
 			return NextResponse.json({ error: "No Smart TODO state for this session" }, { status: 404 });
 		}
 		const snapshotState = snapshot.state as Record<string, unknown>;
+		try {
+			requireAnswerScope(parsed, snapshotState);
+		} catch (error) {
+			if (error instanceof SmartTodoAnswerValidationError) {
+				return NextResponse.json({ error: error.message }, { status: error.status });
+			}
+			throw error;
+		}
 		const decision = findSmartTodoDecision(snapshotState, parsed.decisionId);
 		if (!decision) {
 			return NextResponse.json({ error: `Unknown owner decision: ${parsed.decisionId}` }, { status: 404 });
@@ -83,12 +91,14 @@ export async function POST(
 				},
 			});
 		}
-		if (parsed.branchId !== undefined && typeof snapshotState.branchId === "string"
-			&& snapshotState.branchId && snapshotState.branchId !== parsed.branchId) {
+		// Scope is checked against every identity the state carries, so an
+		// old tab answering d1 at seq 0 on a replacement goal is a 409
+		// even when the thread seq coincidentally still matches.
+		const scope = stateScope(snapshotState);
+		if (parsed.branchId !== undefined && scope.branchId && scope.branchId !== parsed.branchId) {
 			return NextResponse.json({ error: `branchId mismatch for ${parsed.decisionId}` }, { status: 409 });
 		}
-		if (parsed.goalId !== undefined && typeof snapshotState.goalId === "string"
-			&& snapshotState.goalId && snapshotState.goalId !== parsed.goalId) {
+		if (parsed.goalId !== undefined && scope.goalId && scope.goalId !== parsed.goalId) {
 			return NextResponse.json({ error: `goalId mismatch for ${parsed.decisionId}` }, { status: 409 });
 		}
 		if (!isAnswerableDecision(decision)) {
@@ -132,23 +142,35 @@ export async function POST(
 	}
 }
 
+/** Map a host reducer failure onto the HTTP status the panel acts on:
+ *  conflicts (stale seq, wrong scope, not waiting on the owner) are 409s,
+ *  validation failures are 400s, anything else uncommitted is a 422. */
+function hostFailureStatus(message: string): number {
+	return /stale|conflict|mismatch|waiting|already/i.test(message) ? 409
+		: /must|invalid|required|non-empty|token/i.test(message) ? 400 : 422;
+}
+
 async function answerResponse(result: unknown, parsed: SmartTodoAnswerBody, filePath: string): Promise<NextResponse> {
-	if (typeof result === "object" && result !== null && !Array.isArray(result)
-		&& "handled" in result && result.handled === false) {
+	const host = typeof result === "object" && result !== null && !Array.isArray(result) ? result as Record<string, unknown> : {};
+	if (host.handled === false) {
 		return NextResponse.json({ error: `Smart TODO did not handle the answer for ${parsed.decisionId}` }, { status: 422 });
+	}
+	if (host.committed === false) {
+		const message = typeof host.error === "string" && host.error ? host.error : `Smart TODO did not commit an answer for ${parsed.decisionId}`;
+		return NextResponse.json({ error: message }, { status: hostFailureStatus(message) });
 	}
 	const data: Record<string, unknown> = {
 		decisionId: parsed.decisionId,
 		handled: true,
 		inputEventId: parsed.inputEventId,
 	};
-	const host = typeof result === "object" && result !== null && !Array.isArray(result) ? result as Record<string, unknown> : {};
+	if (host.duplicate === true) data.duplicate = true;
 	if (typeof host.threadMessageId === "string" && host.threadMessageId) data.threadMessageId = host.threadMessageId;
 	if (typeof host.threadMessageSeq === "number" && Number.isFinite(host.threadMessageSeq)) data.threadMessageSeq = Math.floor(host.threadMessageSeq);
 	if (typeof host.threadVersion === "number" && Number.isFinite(host.threadVersion)) data.threadVersion = Math.floor(host.threadVersion);
 	if (data.threadMessageId === undefined) {
-		// The host may have committed without echoing the thread id: read
-		// the authoritative snapshot once and report the committed message.
+		// The host verified the commit but echoed no id: re-read the
+		// authoritative snapshot once and report the committed message.
 		try {
 			const snapshot = await readNewestSmartTodo(filePath);
 			if (snapshot?.state) {
@@ -164,8 +186,16 @@ async function answerResponse(result: unknown, parsed: SmartTodoAnswerBody, file
 				}
 			}
 		} catch {
-			// Best-effort enrichment only; the host accepted the command.
+			// Fall through to the uncommitted check below.
 		}
+	}
+	// Success only when the committed thread message actually exists.
+	// A handled-but-uncommitted host result (reducer rejected, extension
+	// error swallowed by its own handler) is never a 200.
+	if (data.threadMessageId === undefined || data.threadMessageSeq === undefined) {
+		return NextResponse.json({
+			error: `Smart TODO did not commit an answer for ${parsed.decisionId}`,
+		}, { status: 422 });
 	}
 	return NextResponse.json({ success: true, data });
 }

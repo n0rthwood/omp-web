@@ -463,3 +463,26 @@ test("refill does not requeue once the cycle's judge budget is spent", () => {
 	assert.equal(r.obligations[0].status, "blocked");
 	assert.equal(r.cycle.judgeRetries, 2, "no further retry consumption");
 });
+
+// ---------------------------------------------------------------------------
+// 9. Waiting-owner scopes: a thread blocks only its own scope
+// ---------------------------------------------------------------------------
+
+test("deriveWorkPhase: unrelated pending work keeps the phase executing despite a waiting_owner thread", () => {
+	const waiting = [{ id: "d1", status: "waiting_owner", nodeId: "t1" }];
+	assert.equal(S.deriveWorkPhase({ decisions: waiting, obligations: [{ kind: "acceptance", subjectId: "t2", status: "pending" }] }), "executing");
+	assert.equal(S.deriveWorkPhase({ decisions: waiting, openNodeIds: ["t1", "t2"] }), "executing");
+	assert.equal(S.deriveWorkPhase({ decisions: waiting, obligations: [{ kind: "acceptance", subjectId: "t1", status: "pending" }] }), "waiting_owner", "the decision's own scope is blocked");
+	assert.equal(S.deriveWorkPhase({ decisions: waiting }), "waiting_owner");
+	assert.equal(S.deriveWorkPhase({ decisions: waiting, obligations: [{ kind: "acceptance", subjectId: "t2", status: "running" }] }), "waiting_judge");
+	assert.equal(S.deriveWorkPhase({ decisions: [{ id: "d2", status: "waiting_agent" }] }), "waiting_agent");
+	assert.equal(S.deriveWorkPhase({}), "quiescent");
+});
+
+test("waiting_owner gate: unrelated runnable work is allowed, its own scope is not", () => {
+	const base = { control: control("active"), workPhase: "waiting_owner", cycle: freshCycle(), decisions: [{ id: "d1", status: "waiting_owner", nodeId: "t1" }] };
+	assert.equal(S.canAutoAdvance(base, T0).reason, "waiting_owner_no_repeat");
+	assert.equal(S.canAutoAdvance({ ...base, obligations: [{ kind: "acceptance", subjectId: "t2", status: "pending" }] }, T0).allowed, true);
+	assert.equal(S.canAutoAdvance({ ...base, openNodeIds: ["t2"] }, T0).allowed, true);
+	assert.equal(S.canAutoAdvance({ ...base, obligations: [{ kind: "acceptance", subjectId: "t1", status: "pending" }] }, T0).reason, "waiting_owner_no_repeat");
+});

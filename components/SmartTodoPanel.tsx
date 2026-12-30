@@ -68,8 +68,13 @@ function toPayload(value: unknown): Payload | null {
   const history = isRecord(value.history) ? value.history : undefined;
   const historyVerdicts = history && Array.isArray(history.verdicts) ? history.verdicts : undefined;
   const historyTotal = history && isRecord(history.totals) && typeof history.totals.verdicts === "number" ? history.totals.verdicts : undefined;
+  // Draft-only journal: no committed state yet, but the newest onboarding
+  // draft renders on its own (parseSmartTodoModel handles nodes-less input).
+  const state = value.state == null && isRecord(value.onboarding)
+    ? { nodes: [], onboarding: value.onboarding }
+    : value.state;
   return {
-    state: value.state,
+    state,
     running: Array.isArray(value.running) ? value.running.filter((id): id is string => typeof id === "string") : [],
     verdictTimes,
     // The journal's history carries every distinct verdict; the state's own
@@ -213,7 +218,7 @@ export function DecisionThread({ decision }: { decision: SmartTodoDecision }) {
   );
 }
 
-function DecisionCard({ decision, compact, sessionId, onPrefill, onShowNode, onAnswered, onConflict }: {
+function DecisionCard({ decision, compact, sessionId, onPrefill, onShowNode, onAnswered, onConflict, scope }: {
   decision: SmartTodoDecision;
   /** Collapsed panel: the question and the answer button only. */
   compact: boolean;
@@ -223,6 +228,8 @@ function DecisionCard({ decision, compact, sessionId, onPrefill, onShowNode, onA
   onAnswered?: (decisionId: string, answer: string) => void;
   /** Fired on a 409 so the caller can refresh authoritative state. */
   onConflict?: (decisionId: string) => void;
+  /** Goal/branch the decision belongs to; echoed on every answer. */
+  scope?: { branchId?: string; goalId?: string };
 }) {
   const { t } = useI18n();
   const [draft, setDraft] = useState("");
@@ -233,16 +240,23 @@ function DecisionCard({ decision, compact, sessionId, onPrefill, onShowNode, onA
   // One stable inputEventId per submit attempt (same draft text); reused on
   // retry so the reducer dedupes, regenerated when the draft changes.
   const attemptRef = useRef<{ draft: string; inputEventId: string } | null>(null);
-  // Clear a 409 conflict once a refetch brings a decision state that has
-  // actually moved on; never touch the draft or the attempt's inputEventId.
-  const decisionSignature = smartTodoDecisionSignature(decision);
-  const decisionSignatureRef = useRef(decisionSignature);
+  // Reset every local answer control whenever the authoritative identity
+  // advances (goal/branch scope or the decision's status/seq/thread):
+  // a locally "answered" card for the old identity must never linger
+  // over a newer decision, and the stale attempt's inputEventId must not
+  // be reused against the new thread.
+  const identityKey = `${scope?.goalId ?? ""}\0${scope?.branchId ?? ""}\0${smartTodoDecisionSignature(decision)}`;
+  const identityRef = useRef(identityKey);
   useEffect(() => {
-    if (decisionSignatureRef.current === decisionSignature) return;
-    decisionSignatureRef.current = decisionSignature;
+    if (identityRef.current === identityKey) return;
+    identityRef.current = identityKey;
+    attemptRef.current = null;
+    setAnswered(null);
+    setDraft("");
+    setPending(false);
     setConflict(false);
     setError(null);
-  }, [decisionSignature]);
+  }, [identityKey]);
   const command = `/smart-todo answer ${decision.id} `;
   const submit = async () => {
     const value = draft.trim();
@@ -267,6 +281,8 @@ function DecisionCard({ decision, compact, sessionId, onPrefill, onShowNode, onA
       await answerSmartTodoDecision(sessionId, decision.id, value, {
         inputEventId: attemptRef.current.inputEventId,
         expectedThreadSeq: smartTodoExpectedThreadSeq(decision),
+        ...(scope?.branchId ? { branchId: scope.branchId } : {}),
+        ...(scope?.goalId ? { goalId: scope.goalId } : {}),
       });
       attemptRef.current = null;
       setAnswered(value);
@@ -617,11 +633,11 @@ export function OnboardingDraftView({ model, onPrefill }: { model: SmartTodoMode
         </div>
       )}
       <div className="stodo-actions">
-        <button type="button" className="stodo-btn" data-primary="true" data-smart-todo-draft-confirm="true" disabled={!delivered} title={delivered ? undefined : t("smartTodo.onboarding.confirmNeedsDelivery")} onClick={() => onPrefill?.(`/smart-todo confirm `)}>
+        <button type="button" className="stodo-btn" data-primary="true" data-smart-todo-draft-confirm="true" disabled={!delivered} title={delivered ? undefined : t("smartTodo.onboarding.confirmNeedsDelivery")} onClick={() => onPrefill?.(`/smart-todo confirm ${draft.proposal?.proposalId ?? draft.draftId} v${draft.draftVersion} `)}>
           {t("smartTodo.onboarding.confirm")}
         </button>
-        <button type="button" className="stodo-btn" data-smart-todo-draft-revise="true" onClick={() => onPrefill?.(`/smart-todo revise `)}>{t("smartTodo.onboarding.modify")}</button>
-        <button type="button" className="stodo-btn" data-smart-todo-draft-cancel="true" onClick={() => onPrefill?.(`/smart-todo cancel `)}>{t("smartTodo.onboarding.cancel")}</button>
+        <button type="button" className="stodo-btn" data-smart-todo-draft-revise="true" onClick={() => onPrefill?.(`/smart-todo goal_revise ${draft.draftId} v${draft.draftVersion} `)}>{t("smartTodo.onboarding.modify")}</button>
+        <button type="button" className="stodo-btn" data-smart-todo-draft-cancel="true" onClick={() => onPrefill?.(`/smart-todo cancel ${draft.draftId} v${draft.draftVersion} `)}>{t("smartTodo.onboarding.cancel")}</button>
       </div>
       {!delivered && draft.proposal && <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.onboarding.waitingDelivery")}</div>}
     </section>
@@ -754,7 +770,11 @@ export function SmartTodoPanel({ model, sessionId, onPrefill, onConflict, initia
   }, [model, reveal]);
 
   const openDecisions = model.decisions.filter((decision) => decision.open);
-  const answered = model.decisions.filter((decision) => !decision.open);
+  // Resolved (legacy: answered) only. `waiting_agent` is pending-agent work,
+  // not an answer: it renders in its own section below, never as history.
+  const answered = model.decisions.filter((decision) => decision.status === "resolved" || decision.status === "answered");
+  const waitingAgentDecisions = model.decisions.filter((decision) => decision.status === "waiting_agent");
+  const answerScope = { ...(model.branchId ? { branchId: model.branchId } : {}), ...(model.goalId ? { goalId: model.goalId } : {}) };
   const focusNode = model.focus ? model.nodes.get(model.focus) : undefined;
   const runningView = useMemo(() => {
     // Only a real subagent dispatch counts: in_progress alone is not running.
@@ -794,7 +814,7 @@ export function SmartTodoPanel({ model, sessionId, onPrefill, onConflict, initia
             <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 1.5l6 10.5H1z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" /><path d="M7 5.5v3M7 10.2v.1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
             {t("smartTodo.decisions", { count: openDecisions.length })}
           </div>
-          {openDecisions.map((decision) => <DecisionCard key={decision.id} decision={decision} compact={!open} sessionId={sessionId} onPrefill={onPrefill} onShowNode={showNode} onConflict={onConflict} />)}
+          {openDecisions.map((decision) => <DecisionCard key={decision.id} decision={decision} compact={!open} sessionId={sessionId} onPrefill={onPrefill} onShowNode={showNode} onConflict={onConflict} scope={answerScope} />)}
         </div>
       );
 
@@ -864,7 +884,7 @@ export function SmartTodoPanel({ model, sessionId, onPrefill, onConflict, initia
             {open && model.decisions.some((decision) => !decision.awaitingAnswer) && (
               <div data-smart-todo-decision-threads="true">
                 {model.decisions.filter((decision) => !decision.awaitingAnswer).map((decision) => (
-                  <DecisionCard key={decision.id} decision={decision} compact={false} sessionId={sessionId} onPrefill={onPrefill} onShowNode={showNode} onConflict={onConflict} />
+                  <DecisionCard key={decision.id} decision={decision} compact={false} sessionId={sessionId} onPrefill={onPrefill} onShowNode={showNode} onConflict={onConflict} scope={answerScope} />
                 ))}
               </div>
             )}
@@ -927,6 +947,18 @@ export function SmartTodoPanel({ model, sessionId, onPrefill, onConflict, initia
                 {model.requirements.map((requirement) => (
                   <RequirementItem key={requirement.id} requirement={requirement} flash={flash?.kind === "requirement" && flash.id === requirement.id} onShowNode={showNode} />
                 ))}
+                {waitingAgentDecisions.length > 0 && (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="stodo-subhead" style={{ marginTop: 0 }}>{t("smartTodo.decisionStatus.waiting_agent")}</div>
+                    {waitingAgentDecisions.map((decision) => (
+                      <div key={decision.id} style={{ padding: "3px 4px", fontSize: 12, overflowWrap: "anywhere" }} data-smart-todo-waiting-agent={decision.id}>
+                        <span className="stodo-mono stodo-dim" style={{ marginRight: 6 }}>{decision.id}</span>
+                        {decision.question}
+                        <DecisionThread decision={decision} />
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {answered.length > 0 && (
                   <div style={{ marginTop: 10 }}>
                     <div className="stodo-subhead" style={{ marginTop: 0 }}>{t("smartTodo.answeredDecisions")}</div>
@@ -934,7 +966,8 @@ export function SmartTodoPanel({ model, sessionId, onPrefill, onConflict, initia
                       <div key={decision.id} style={{ padding: "3px 4px", fontSize: 12, overflowWrap: "anywhere" }} data-smart-todo-answered={decision.id}>
                         <span className="stodo-mono stodo-dim" style={{ marginRight: 6 }}>{decision.id}</span>
                         {decision.question}
-                        {decision.answer && <div style={{ color: "var(--text)", paddingLeft: 22 }}>→ {decision.answer}</div>}
+                        <DecisionThread decision={decision} />
+                        {decision.answer && decision.thread.length === 0 && <div style={{ color: "var(--text)", paddingLeft: 22 }}>→ {decision.answer}</div>}
                       </div>
                     ))}
                   </div>

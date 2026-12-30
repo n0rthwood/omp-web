@@ -449,13 +449,17 @@ interface QueuedAdmission {
  *  can pass the owner-input identity / expected thread seq to the
  *  authoritative reducer (design §6 / A.5). Appended after the answer
  *  text; `parseSmartTodoAnswerText` strips them again. */
-const ANSWER_FLAG_RE = /--(input-event-id|expected-thread-seq|owner-message-id)=([^\s]+)/g;
-const ANSWER_FLAG_IN_TEXT_RE = /(?:^|\s)--(?:input-event-id|expected-thread-seq|owner-message-id)=[^\s]/;
+const ANSWER_FLAG_RE = /--(input-event-id|expected-thread-seq|owner-message-id|branch-id|goal-id)=([^\s]+)/g;
+const ANSWER_FLAG_IN_TEXT_RE = /(?:^|\s)--(?:input-event-id|expected-thread-seq|owner-message-id|branch-id|goal-id)=[^\s]/;
 
 export interface SmartTodoAnswerMeta {
   inputEventId?: string;
   expectedThreadSeq?: number;
   ownerMessageId?: string;
+  /** Scope the answer was written against; the reducer rejects a
+   *  mismatch against the committed goal/branch atomically. */
+  branchId?: string;
+  goalId?: string;
 }
 
 /** #212: validate + render the Smart TODO owner-answer slash command.
@@ -500,6 +504,15 @@ export function buildSmartTodoAnswerText(decisionId: unknown, answer: unknown, m
       }
       flags.push(`--expected-thread-seq=${meta.expectedThreadSeq}`);
     }
+    for (const [key, flag] of [["branchId", "branch-id"], ["goalId", "goal-id"]] as const) {
+      const value = meta[key];
+      if (value !== undefined) {
+        if (typeof value !== "string" || !value.trim() || /\s/.test(value.trim())) {
+          throw new Error(`${key} must be a single token`);
+        }
+        flags.push(`--${flag}=${value.trim()}`);
+      }
+    }
   }
   return `/smart-todo answer ${id} ${text}${flags.length ? ` ${flags.join(" ")}` : ""}`;
 }
@@ -518,6 +531,8 @@ export function parseSmartTodoAnswerText(commandText: string): { decisionId: str
   answer = answer.replace(ANSWER_FLAG_RE, (_match, name: string, value: string) => {
     if (name === "input-event-id") meta.inputEventId = value;
     else if (name === "owner-message-id") meta.ownerMessageId = value;
+    else if (name === "branch-id") meta.branchId = value;
+    else if (name === "goal-id") meta.goalId = value;
     else if (name === "expected-thread-seq" && /^\d+$/.test(value)) meta.expectedThreadSeq = Number(value);
     return "";
   }).trim();
@@ -529,6 +544,86 @@ export function parseSmartTodoAnswerText(commandText: string): { decisionId: str
  *  the host only routes it and reports the state change. */
 export function buildSmartTodoStartText(): string {
   return "/smart-todo start";
+}
+
+export type SmartTodoAttemptStatus = "running" | "completed" | "failed" | "not_found" | "unknown";
+
+/** Summary attempt status from a persisted Smart TODO state entry: the
+ *  plugin's rebuild queries this (via `smart_todo_attempt_status`) instead
+ *  of assuming "unknown". Pure over the journal state shape. */
+export function smartTodoAttemptStatusFromState(state: unknown, attemptId: string): SmartTodoAttemptStatus {
+  if (typeof attemptId !== "string" || !attemptId.trim()) return "unknown";
+  if (!state || typeof state !== "object" || !("completion" in state)) return "unknown";
+  const completion: unknown = state.completion;
+  if (!completion || typeof completion !== "object" || !("summaryState" in completion) || !("attemptId" in completion)) return "unknown";
+  const c = completion as { summaryState?: unknown; attemptId?: unknown; acknowledged?: unknown };
+  if (typeof c.attemptId !== "string" || c.attemptId !== attemptId) return "not_found";
+  if (c.summaryState === "acked" && c.acknowledged === true) return "completed";
+  if (c.summaryState === "requested" || c.summaryState === "waiting_ack") return "running";
+  if (c.summaryState === "failed") return "failed";
+  return "unknown";
+}
+
+/** True when a journal message entry is a deliverable final assistant text:
+ *  non-empty text, no tool calls, and explicitly final (`isFinal` or a
+ *  `stop` stopReason). Progress / tool-carrying messages never count. */
+function isFinalAssistantMessage(entry: unknown): boolean {
+  if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "message" || !("message" in entry)) return false;
+  const message: unknown = entry.message;
+  if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "assistant") return false;
+  if (!("isFinal" in message) || message.isFinal !== true) {
+    if (!("stopReason" in message) || message.stopReason !== "stop") return false;
+  }
+  if (!("content" in message)) return false;
+  if (typeof message.content === "string") return message.content.trim().length > 0;
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some((block) => typeof block === "object" && block !== null && "type" in block && block.type === "text" && "text" in block && typeof block.text === "string" && block.text.trim().length > 0)
+    && !message.content.some((block) => typeof block === "object" && block !== null && "type" in block && block.type === "toolCall");
+}
+
+/** Host-authoritative attempt status over the FULL journal (`getEntries`,
+ *  not the active branch the plugin sees): the newest `smart-todo-state`
+ *  entry binds the attempt, and a final assistant text recorded after it
+ *  proves the attempt delivered (`completed`) even when the plugin's
+ *  in-memory ack never landed. A persisted requested/waiting_ack binding
+ *  with no final text yet is `running` — a timeout or host restart alone
+ *  is never proof of non-delivery. No state entry / malformed binding is
+ *  `unknown`; a binding for a different attemptId is `not_found`. */
+export function smartTodoAttemptStatusFromEntries(entries: readonly unknown[], attemptId: string, runId?: string): SmartTodoAttemptStatus {
+  if (typeof attemptId !== "string" || !attemptId.trim() || !Array.isArray(entries)) return "unknown";
+  let stateIndex = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (typeof entry === "object" && entry !== null && "type" in entry && entry.type === "custom" && "customType" in entry && entry.customType === "smart-todo-state" && "data" in entry && typeof entry.data === "object" && entry.data !== null) {
+      stateIndex = i;
+      break;
+    }
+  }
+  if (stateIndex === -1) return "unknown";
+  const stateEntry: unknown = entries[stateIndex];
+  const state: unknown = typeof stateEntry === "object" && stateEntry !== null && "data" in stateEntry ? stateEntry.data : undefined;
+  const base = smartTodoAttemptStatusFromState(state, attemptId);
+  if (base !== "running") return base;
+  const boundRunId = typeof state === "object" && state !== null && "completion" in state && typeof state.completion === "object" && state.completion !== null && "runId" in state.completion && typeof state.completion.runId === "string" ? state.completion.runId : undefined;
+  for (let i = entries.length - 1; i > stateIndex; i--) {
+    const entry = entries[i];
+    if (!isFinalAssistantMessage(entry)) continue;
+    const message: unknown = typeof entry === "object" && entry !== null && "message" in entry ? entry.message : undefined;
+    const entryRunId = typeof message === "object" && message !== null && "runId" in message && typeof message.runId === "string" ? message.runId : undefined;
+    if (typeof runId === "string" && entryRunId !== undefined && entryRunId !== runId) continue;
+    if (boundRunId !== undefined && entryRunId !== undefined && entryRunId !== boundRunId) continue;
+    return "completed";
+  }
+  return "running";
+}
+
+/** The `deps.querySummaryAttempt` callback the session host passes to the
+ *  Smart TODO built-in factory (`ops/session-host/main.ts`), so plugin
+ *  rebuilds query the host's full-journal view instead of deriving the
+ *  status from the branch snapshot alone. A throwing `getEntries`
+ *  propagates and the plugin falls back to its journal-derived status. */
+export function createSmartTodoAttemptQuery(sessionManager: { getEntries(): readonly unknown[] }): (attemptId: string, runId?: string) => SmartTodoAttemptStatus {
+  return (attemptId, runId) => smartTodoAttemptStatusFromEntries(sessionManager.getEntries(), attemptId, runId);
 }
 
 export interface WebCompat {
@@ -706,6 +801,38 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       }
     } catch { /* fall through to the in-memory set only */ }
     return false;
+  }
+
+  /** Drain the latest unconsumed `smart-todo-completion` journal payload
+   *  (or an explicit payload) exactly once, only while its goal is the
+   *  active native goal. Returns null when there is nothing to drain or
+   *  the payload is already deduped; throws when the goal is not active
+   *  (callers that auto-drain swallow that, the explicit command does not). */
+  async function drainSmartTodoCompletion(explicit?: NativeGoalCompletionPayload): Promise<{ completed: boolean; goalId: string; completionId: string; deduped?: boolean } | null> {
+    let payload = explicit;
+    if (!payload) {
+      const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry?.type === "custom" && entry.customType === "smart-todo-completion" && entry.data && typeof entry.data === "object" && isNativeGoalCompletionPayload((entry.data as { payload?: unknown }).payload)) {
+          payload = (entry.data as { payload: NativeGoalCompletionPayload }).payload;
+          if (completedNativeGoalCompletions.has(payload.completionId) || hasDurableNativeGoalCompletion(payload.completionId)) continue;
+          break;
+        }
+      }
+    }
+    if (!payload) return null;
+    if (completedNativeGoalCompletions.has(payload.completionId) || hasDurableNativeGoalCompletion(payload.completionId)) {
+      return { completed: true, deduped: true, goalId: payload.goalId, completionId: payload.completionId };
+    }
+    const active = session.getGoalModeState();
+    if (!active || active.goal.id !== payload.goalId || active.goal.status === "complete" || active.goal.status === "dropped") {
+      throw new Error("smart_todo_complete_goal: payload goal is not the active native goal");
+    }
+    const goal = await session.goalRuntime.completeGoalFromTool();
+    await recordDurableNativeGoalCompletion(payload);
+    transport.emitHostFrame({ type: "smart-todo:state-changed", sessionId: session.sessionId });
+    return { completed: true, goalId: typeof goal.id === "string" ? goal.id : payload.goalId, completionId: payload.completionId };
   }
 
   /** Record a successful close durably (journal entry + flush) so a host
@@ -1654,34 +1781,76 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             // the extension command (which appends the owner thread message
             // and queues the thread judge), then broadcasts state-changed
             // so every panel refetches immediately instead of on the next
-            // poll. The inputEventId / expectedThreadSeq ride the slash
-            // text as flags (see parseSmartTodoAnswerText); the reducer
-            // records the owner source id on the thread message.
+            // poll. The inputEventId / expectedThreadSeq / scope ride the
+            // slash text as flags (see parseSmartTodoAnswerText); the
+            // reducer records the owner source id on the thread message.
+            // `handled` alone is NOT success: the extension swallows
+            // reducer rejections into a UI notify, so commitment is
+            // verified against the newest `smart-todo-state` journal
+            // entry after the command runs, and the structured result
+            // carries the committed message id/seq or the failure.
             const decisionId = String(command.decisionId ?? "").trim();
+            const meta = {
+              ...(typeof command.inputEventId === "string" && command.inputEventId ? { inputEventId: command.inputEventId } : {}),
+              ...(typeof command.ownerMessageId === "string" && command.ownerMessageId ? { ownerMessageId: command.ownerMessageId } : {}),
+              ...(typeof command.expectedThreadSeq === "number" && Number.isInteger(command.expectedThreadSeq) && command.expectedThreadSeq >= 0
+                ? { expectedThreadSeq: command.expectedThreadSeq }
+                : {}),
+              ...(typeof command.branchId === "string" && command.branchId ? { branchId: command.branchId } : {}),
+              ...(typeof command.goalId === "string" && command.goalId ? { goalId: command.goalId } : {}),
+            };
             runHostCommand(id, type, async () => {
-              const text = buildSmartTodoAnswerText(command.decisionId, command.answer, {
-                ...(typeof command.inputEventId === "string" && command.inputEventId ? { inputEventId: command.inputEventId } : {}),
-                ...(typeof command.ownerMessageId === "string" && command.ownerMessageId ? { ownerMessageId: command.ownerMessageId } : {}),
-                ...(typeof command.expectedThreadSeq === "number" && Number.isInteger(command.expectedThreadSeq) && command.expectedThreadSeq >= 0
-                  ? { expectedThreadSeq: command.expectedThreadSeq }
-                  : {}),
-              });
-              const result = await executeSlashCommand(text);
-              if (result.handled) {
-                transport.emitHostFrame({
-                  type: "smart-todo:state-changed",
-                  sessionId: session.sessionId,
-                  decisionId,
-                });
-                queueAsyncStateChange(decisionId, "thread_judge_complete", decisionId);
-              }
-              return {
-                handled: result.handled,
+              const base = {
                 decisionId,
-                ...(typeof command.inputEventId === "string" && command.inputEventId ? { inputEventId: command.inputEventId } : {}),
-                ...(typeof command.ownerMessageId === "string" && command.ownerMessageId ? { ownerMessageId: command.ownerMessageId } : {}),
-                ...(typeof command.expectedThreadSeq === "number" ? { expectedThreadSeq: command.expectedThreadSeq } : {}),
+                ...(meta.inputEventId ? { inputEventId: meta.inputEventId } : {}),
+                ...(meta.ownerMessageId ? { ownerMessageId: meta.ownerMessageId } : {}),
+                ...(meta.expectedThreadSeq !== undefined ? { expectedThreadSeq: meta.expectedThreadSeq } : {}),
+                ...(meta.branchId ? { branchId: meta.branchId } : {}),
+                ...(meta.goalId ? { goalId: meta.goalId } : {}),
               };
+              const findCommitted = (): { threadMessageId: string; threadMessageSeq: number; threadVersion?: number } | null => {
+                if (!meta.inputEventId && !meta.ownerMessageId) return null;
+                const keys = new Set([meta.inputEventId, meta.ownerMessageId].filter((v): v is string => !!v));
+                const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
+                for (let i = entries.length - 1; i >= 0; i--) {
+                  const entry = entries[i];
+                  if (entry?.type !== "custom" || entry.customType !== "smart-todo-state" || typeof entry.data !== "object" || entry.data === null) continue;
+                  const state = entry.data as { decisions?: unknown; versions?: { threadVersion?: unknown } };
+                  const decision = Array.isArray(state.decisions) ? state.decisions.find((d): d is { id?: unknown; thread?: unknown } => typeof d === "object" && d !== null && (d as { id?: unknown }).id === decisionId) : undefined;
+                  if (decision && Array.isArray(decision.thread)) {
+                    for (const message of decision.thread) {
+                      if (typeof message !== "object" || message === null) continue;
+                      const m = message as { seq?: unknown; evidence?: unknown; inputEventId?: unknown };
+                      if (typeof m.seq === "number" && Number.isFinite(m.seq) && ((typeof m.evidence === "string" && keys.has(m.evidence)) || (typeof m.inputEventId === "string" && keys.has(m.inputEventId)))) {
+                        return {
+                          threadMessageId: `${decisionId}:${Math.floor(m.seq)}`,
+                          threadMessageSeq: Math.floor(m.seq),
+                          ...(typeof state.versions?.threadVersion === "number" ? { threadVersion: Math.floor(state.versions.threadVersion) } : {}),
+                        };
+                      }
+                    }
+                  }
+                  break; // newest state entry only: older ones predate this answer
+                }
+                return null;
+              };
+              const before = findCommitted();
+              if (before) {
+                return { ...base, handled: true, committed: true, duplicate: true, ...before };
+              }
+              const result = await executeSlashCommand(buildSmartTodoAnswerText(command.decisionId, command.answer, meta));
+              if (!result.handled) return { ...base, handled: false, committed: false, error: `Smart TODO did not handle the answer for ${decisionId}` };
+              const committed = findCommitted();
+              if (!committed) {
+                return { ...base, handled: true, committed: false, error: `Smart TODO did not commit an answer for ${decisionId}` };
+              }
+              transport.emitHostFrame({
+                type: "smart-todo:state-changed",
+                sessionId: session.sessionId,
+                decisionId,
+              });
+              queueAsyncStateChange(decisionId, "thread_judge_complete", decisionId);
+              return { ...base, handled: true, committed: true, duplicate: false, ...committed };
             });
             return;
           }
@@ -1693,6 +1862,18 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
                 queueAsyncStateChange("start", "start_complete");
               }
               return { handled: result.handled };
+            });
+            return;
+          }
+          case "smart_todo_attempt_status": {
+            // B2 host query seam: same full-journal derivation the plugin's
+            // deps.querySummaryAttempt callback uses on rebuild
+            // (createSmartTodoAttemptQuery), so the wire answer and the
+            // in-process answer can never diverge.
+            runHostCommand(id, type, async () => {
+              const attemptId = typeof command.attemptId === "string" ? command.attemptId : "";
+              const status = smartTodoAttemptStatusFromEntries(sessionManager.getEntries(), attemptId, typeof command.runId === "string" ? command.runId : undefined);
+              return { attemptId, status, ...(typeof command.runId === "string" ? { runId: command.runId } : {}) };
             });
             return;
           }
@@ -1713,29 +1894,9 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
               if (raw !== undefined && !isNativeGoalCompletionPayload(raw)) {
                 throw new Error("smart_todo_complete_goal: invalid or unacked completion payload");
               }
-              let payload = raw as NativeGoalCompletionPayload | undefined;
-              if (!payload) {
-                const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
-                for (let i = entries.length - 1; i >= 0; i--) {
-                  const entry = entries[i];
-                  if (entry?.type === "custom" && entry.customType === "smart-todo-completion" && entry.data && typeof entry.data === "object" && isNativeGoalCompletionPayload((entry.data as { payload?: unknown }).payload)) {
-                    payload = (entry.data as { payload: NativeGoalCompletionPayload }).payload;
-                    break;
-                  }
-                }
-              }
-              if (!payload) throw new Error("smart_todo_complete_goal: no acked Smart TODO completion payload");
-              if (completedNativeGoalCompletions.has(payload.completionId) || hasDurableNativeGoalCompletion(payload.completionId)) {
-                return { completed: true, deduped: true, goalId: payload.goalId, completionId: payload.completionId };
-              }
-              const active = session.getGoalModeState();
-              if (!active || active.goal.id !== payload.goalId || active.goal.status === "complete" || active.goal.status === "dropped") {
-                throw new Error("smart_todo_complete_goal: payload goal is not the active native goal");
-              }
-              const goal = await session.goalRuntime.completeGoalFromTool();
-              await recordDurableNativeGoalCompletion(payload);
-              transport.emitHostFrame({ type: "smart-todo:state-changed", sessionId: session.sessionId });
-              return { completed: true, goalId: payload.goalId, completionId: payload.completionId, ...(typeof goal.id === "string" ? { goalId: goal.id } : {}) };
+              const drained = await drainSmartTodoCompletion(raw as NativeGoalCompletionPayload | undefined);
+              if (!drained) throw new Error("smart_todo_complete_goal: no acked Smart TODO completion payload");
+              return drained;
             });
             return;
           }
@@ -1748,6 +1909,11 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             respondSuccess(id, type, await captureDurableJournalBoundary(session, sessionManager, () => transport.currentSeq()));
             return;
           case "get_state":
+            // Auto-drain: an acked Smart TODO completion recorded after the
+            // last settle must close the native goal without a separate
+            // command. Best effort — a not-yet-active goal leaves the
+            // payload unconsumed for a later boundary.
+            void drainSmartTodoCompletion().catch(() => {});
             respondSuccess(id, type, buildWebState());
             return;
           case "get_subagents":
@@ -2105,6 +2271,9 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
         // Smart TODO v2: the run that consumed an answer (or start) has
         // settled — flush the queued async state-change broadcasts.
         flushAsyncStateChanges();
+        // Auto-drain an acked Smart TODO completion payload at this host
+        // boundary (once, deduped durably by completionId).
+        void drainSmartTodoCompletion().catch(() => {});
       }
       emitSessionInfo();
       return;

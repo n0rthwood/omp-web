@@ -59,7 +59,7 @@ export const tick = async (rounds = 6) => {
  * `raw: true` hands every model call to `judge` unbridged (kind = the focused type).
  */
 /** `models`: spec → stub model, for tests that need two tiers (default: the role aliases used by the default settings — "@task" for the deep tier, "@smol" for the fast tier, plus "@default" and the legacy "@judge" — all resolve to one stub model, so both tiers share it unless a test supplies its own map). */
-export function fixture({ builtin = false, settings = {}, judge = () => undefined, raw = false, sessionId, kind = "main", pi: reuse, models = { "@task": { provider: "stub", id: "judge" }, "@smol": { provider: "stub", id: "judge" }, "@default": { provider: "stub", id: "judge" }, "@judge": { provider: "stub", id: "judge" } } } = {}) {
+export function fixture({ builtin = false, settings = {}, judge = () => undefined, raw = false, sessionId, kind = "main", pi: reuse, querySummaryAttempt, models = { "@task": { provider: "stub", id: "judge" }, "@smol": { provider: "stub", id: "judge" }, "@default": { provider: "stub", id: "judge" }, "@judge": { provider: "stub", id: "judge" } } } = {}) {
   const entries = [], events = {}, sent = [], widgets = [], statuses = [], notices = [], timers = new Map(), calls = [], questions = [];
   const answer = raw ? judge : legacyJudge(judge, { onJudgement: call => calls.push(call), onQuestion: q => questions.push(q) });
   const clock = { t: 1_000_000 };
@@ -106,6 +106,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
       getAuth: async () => ({ ok: true, apiKey: "test-only" }),
       loadSettings: async (_cwd, isBuiltin) => settingsFor({ builtin: isBuiltin, user: settings }),
       now: () => clock.t,
+      ...(querySummaryAttempt ? { querySummaryAttempt } : {}),
     },
   })(pi);
   const stateEntries = () => entries.filter(e => e.customType === "smart-todo-state");
@@ -161,6 +162,19 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
  * `/smart-todo goal` slash) through ground -> plan -> review -> propose
  * -> owner confirm, creating the committed tree from `items`.
  */
+/** Last host-recorded applied owner input id in the journal. */
+export function lastOwnerInputId(f) {
+  return f.entries.filter((e) => e.customType === "smart-todo-owner-input").at(-1)?.data.event.inputEventId;
+}
+/** Prompt the owner (real input -> before_agent_start -> message_end) and
+ *  return the recorded inputEventId a goal op may cite. */
+export async function ownerInput(f, text) {
+  await f.prompt(text);
+  const id = lastOwnerInputId(f);
+  if (!id) throw new Error(`ownerInput did not record an event for: ${text}`);
+  return id;
+}
+
 export async function confirmDraft(f, goal = "Ship the Jetson port", items) {
   const must = async (input, label) => {
     const out = await f.tool(input);
@@ -186,17 +200,19 @@ export async function confirmDraft(f, goal = "Ship the Jetson port", items) {
   await must({ op: "goal_propose" }, "goal_propose");
   const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
   if (!draft?.proposal) throw new Error("goal_propose did not deliver a proposal");
-  await must({
-    op: "goal_confirm", proposalId: draft.proposal.proposalId,
-    ownerMessageId: "fixture-owner-confirm", inputEventId: "fixture-input-confirm",
-    text: "确认，按这个计划开始",
-  }, "goal_confirm");
+  // Owner confirmation is owner-only: via the slash path, which records
+  // a real applied owner input before the goal_confirm op runs.
+  const confirmOut = await f.slash("confirm 确认，按这个计划开始");
+  const confirmNotice = f.notices.at(-1)?.[0] ?? "";
+  if (/failed|rejected|error/i.test(confirmNotice)) throw new Error(`goal_confirm (slash): ${confirmNotice}`);
+  void confirmOut;
   await tick();
   return f;
 }
 
 export async function confirmedGoal(f, goal = "Ship the Jetson port", items) {
-  const start = await f.tool({ op: "goal_start", goalText: goal, ownerMessageId: "fixture-owner-1", inputEventId: "fixture-input-1" });
+  const inputEventId = await ownerInput(f, `把以下作为 goal 启动 smart todo: ${goal}`);
+  const start = await f.tool({ op: "goal_start", goalText: goal, ownerMessageId: inputEventId, inputEventId });
   if (start.isError) throw new Error(`goal_start: ${start.content[0].text}`);
   return confirmDraft(f, goal, items);
 }

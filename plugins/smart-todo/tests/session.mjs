@@ -153,7 +153,7 @@ await runOnboarding({
 });
 await runOnboarding({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" });
 await runOnboarding({ op: "goal_propose" });
-await runOnboarding({ op: "goal_confirm", ownerMessageId: "owner-confirm", inputEventId: "input-confirm", text: "确认，按这个计划开始" });
+await action.handler("confirm 确认，按这个计划开始", runner.createContext());
 assert.equal(judged.filter(j => j.kind === "ledger").length, 0, "no goal-time ledger seed under onboarding");
 assert.equal(latest(session).requirements.length, 1);
 

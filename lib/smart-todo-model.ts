@@ -240,6 +240,9 @@ export interface SmartTodoOnboardingDraft {
     deliveredSeq?: number;
     draftVersion?: number;
     text?: string;
+    /** Branch the proposal was made on (from the journal draft). */
+    branchId?: string;
+    draftId?: string;
   };
   confirmation?: { proposalId: string; draftVersion: number; confirmedAt: string };
   ownerQuestions: { id: string; question: string; why: string; answer?: string }[];
@@ -366,6 +369,10 @@ export interface SmartTodoModel {
   focus: string | null;
   revision?: number;
   disabled: boolean;
+  /** Scope of the committed goal, when the state carries it. The panel
+   *  echoes it on answers so a stale tab cannot answer on a replacement goal. */
+  branchId?: string;
+  goalId?: string;
   /** v1 only: the reviewer's drift / blocker note. */
   flag?: { kind: "drift" | "blocker"; note: string };
   roots: SmartTodoNode[];
@@ -847,6 +854,8 @@ function parseOnboarding(value: unknown): SmartTodoOnboardingDraft | undefined {
       ...(num(value.proposal.deliveredSeq) !== undefined ? { deliveredSeq: num(value.proposal.deliveredSeq) } : {}),
       ...(num(value.proposal.draftVersion) !== undefined ? { draftVersion: num(value.proposal.draftVersion) as number } : {}),
       ...(text(value.proposal.text, MAX_EXCERPT_CHARS) ? { text: text(value.proposal.text, MAX_EXCERPT_CHARS) as string } : {}),
+      ...(id(value.proposal.branchId) ? { branchId: id(value.proposal.branchId) as string } : {}),
+      ...(id(value.proposal.draftId) ? { draftId: id(value.proposal.draftId) as string } : {}),
     };
   }
   if (isRecord(value.grounding)) {
@@ -1061,10 +1070,17 @@ function items<T>(value: unknown, parse: (item: unknown) => T | null, max = MAX_
 /**
  * Parse a Smart TODO state (full journal state, compact projection or a v1
  * snapshot) into the view model. Returns null for anything that is not a
- * state with a renderable task tree.
+ * state with a renderable task tree — except a draft-only onboarding
+ * state (no nodes / no t0 yet), which renders the draft and proposal
+ * alone so the owner can confirm before anything is initialized.
  */
 export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = {}): SmartTodoModel | null {
-  if (!isRecord(details) || !Array.isArray(details.nodes)) return null;
+  if (!isRecord(details)) return null;
+  if (!Array.isArray(details.nodes)) {
+    const onboarding = parseOnboarding(details.onboarding);
+    if (!onboarding) return null;
+    return draftOnlyModel(details, onboarding, extras);
+  }
   if (details.focus !== null && details.focus !== undefined && typeof details.focus !== "string") return null;
   const flat: FlatNode[] = [];
   const seen = new Set<string>();
@@ -1074,7 +1090,11 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     seen.add(node.id);
     flat.push(node);
   }
-  if (flat.length === 0) return null;
+  if (flat.length === 0) {
+    const onboarding = parseOnboarding(details.onboarding);
+    if (onboarding) return draftOnlyModel(details, onboarding, extras);
+    return null;
+  }
 
   const running = new Set(extras.running ?? []);
   const awaitingReport = new Set(extras.awaitingReport ?? []);
@@ -1206,6 +1226,9 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     openDecisions: 0,
     btw: [],
   };
+  if (id(details.branchId)) model.branchId = id(details.branchId) as string;
+  if (id(details.goalId)) model.goalId = id(details.goalId) as string;
+  else if (isRecord(details.goal) && id(details.goal.nativeGoalId)) model.goalId = id(details.goal.nativeGoalId) as string;
   const versions = parseVersions(details.versions);
   if (versions) model.versions = versions;
   const vision = parseVision(details.vision);
@@ -1213,7 +1236,10 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
   const control = parseControl(details.control);
   if (control) model.control = control;
   const onboarding = parseOnboarding(details.onboarding);
-  if (onboarding) model.onboarding = onboarding;
+  if (onboarding) {
+    model.onboarding = onboarding;
+    if (!model.branchId && onboarding.proposal?.branchId) model.branchId = onboarding.proposal.branchId;
+  }
   const completion = parseCompletion(details.completion);
   if (completion) model.completion = completion;
   const cycle = parseCycle(details.cycle);
@@ -1271,6 +1297,53 @@ export function parseSmartTodoModel(details: unknown, extras: SmartTodoExtras = 
     const note = text(details.flag.note, MAX_DETAIL_CHARS);
     if (note) model.flag = { kind: details.flag.kind, note };
   }
+  return model;
+}
+
+/** Draft-only model: an onboarding draft with no committed state yet
+ *  (no nodes, no t0). Empty tree/ledger; the draft, its phase, questions
+ *  and proposal identity are all the panel needs to show. */
+function draftOnlyModel(details: Record<string, unknown>, onboarding: SmartTodoOnboardingDraft, extras: SmartTodoExtras): SmartTodoModel {
+  const model: SmartTodoModel = {
+    version: details.version === 3 ? 3 : 2,
+    verifications: [],
+    obligations: [],
+    inputs: [],
+    reports: [],
+    authorizations: [],
+    onboarding,
+    goalText: onboarding.goalText,
+    btw: [],
+    focus: null,
+    disabled: details.disabled === true,
+    roots: [],
+    nodes: new Map(),
+    totalNodes: 0,
+    closedNodes: 0,
+    undecidedNodes: 0,
+    blockedNodes: 0,
+    archivedNodes: 0,
+    truncatedNodes: 0,
+    requirements: [],
+    metRequirements: 0,
+    verdicts: [],
+    totalVerdicts: 0,
+    hasMoreVerdicts: false,
+    archivedNodeList: [],
+    runningNodeIds: [],
+    awaitingReportNodeIds: [],
+    decisions: [],
+    openDecisions: 0,
+  };
+  if (id(details.branchId)) model.branchId = id(details.branchId) as string;
+  else if (onboarding.proposal?.branchId) model.branchId = onboarding.proposal.branchId;
+  if (id(details.goalId)) model.goalId = id(details.goalId) as string;
+  const versions = parseVersions(details.versions);
+  if (versions) model.versions = versions;
+  const control = parseControl(details.control);
+  if (control) model.control = control;
+  if (typeof details.revision === "number" && Number.isFinite(details.revision)) model.revision = details.revision;
+  void extras;
   return model;
 }
 

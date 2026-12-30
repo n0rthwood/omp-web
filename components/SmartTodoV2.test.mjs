@@ -51,6 +51,27 @@ test("threads: waiting_owner gets a form; waiting_agent/resolved are read-only t
   assert.match(html, /data-smart-todo-decision-authorization="d2"[\s\S]*?Objective evidence/);
 });
 
+test("ledger tab: waiting_agent is pending-agent, never answered history; draft-only panel renders the draft", () => {
+  const html = panel(threadState(), { initialTab: "ledger" });
+  assert.match(html, /data-smart-todo-waiting-agent="d2"/, "waiting_agent gets its own pending section");
+  assert.doesNotMatch(html, /data-smart-todo-answered="d2"/, "waiting_agent must not appear under answered decisions");
+  assert.match(html, /data-smart-todo-answered="d3"/, "resolved is answered history");
+  assert.match(html, /data-smart-todo-waiting-agent="d2"[\s\S]*?data-smart-todo-thread="d2"/, "pending-agent row shows the thread");
+
+  const draft = {
+    draftId: "gd-7", draftVersion: 3, goalText: "Arm64 migration", status: "draft_proposed",
+    grounding: { facts: [], assumptions: [], unresolved: [] },
+    vision: { original: "Arm64 migration", successCriteria: ["Runs"], constraints: [], nonGoals: [] },
+    plan: { phases: [], requirements: [], risks: [] }, ownerQuestions: [],
+    proposal: { proposalId: "p7", deliveryState: "delivered", deliveredSeq: 4, draftVersion: 3, text: "proposal" },
+  };
+  const draftHtml = render(React.createElement(I18nProvider, null, React.createElement(SmartTodoPanel, {
+    model: parseSmartTodoModel({ version: 3, onboarding: draft }), onPrefill() {}, sessionId: "s1",
+  })));
+  assert.match(draftHtml, /data-smart-todo-onboarding="true" data-smart-todo-draft-status="draft_proposed" data-smart-todo-draft-version="3"/, "draft-only model renders the onboarding section");
+  assert.match(draftHtml, /Arm64 migration/);
+});
+
 test("expectedThreadSeq comes from the decision thread (last seq, 0 when empty)", () => {
   const model = parseSmartTodoModel(threadState());
   const byId = new Map(model.decisions.map((d) => [d.id, d]));

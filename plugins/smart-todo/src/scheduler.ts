@@ -641,6 +641,21 @@ export interface WakeOutcome {
 	actionId?: string;
 }
 
+/** The slice of an owner decision the phase derivation needs. */
+export interface PhaseDecision {
+	id: string;
+	status: "waiting_owner" | "waiting_agent" | "resolved";
+	nodeId?: string;
+	requirementId?: string;
+}
+
+/** The slice of a judgement obligation the phase derivation needs. */
+export interface PhaseObligation {
+	kind: JudgementKind;
+	subjectId: string;
+	status: string;
+}
+
 export interface SchedulerStateView {
 	control: SmartTodoControl;
 	workPhase?: WorkPhase;
@@ -654,6 +669,57 @@ export interface SchedulerStateView {
 	/** Any obligation currently `running` (blocks duplicate wakes while
 	 *  waiting_judge). */
 	judgementRunning?: boolean;
+	/** Owner decisions, for scoping `waiting_owner`: a decision blocks only
+	 *  its own node/requirement scope, never unrelated runnable work. */
+	decisions?: readonly PhaseDecision[];
+	/** Judgement obligations, for scoping `waiting_owner` the same way. */
+	obligations?: readonly PhaseObligation[];
+	/** Open node ids still runnable (not blocked by a waiting_owner scope). */
+	openNodeIds?: readonly string[];
+}
+
+/** Scopes a waiting_owner decision blocks: its node, requirement, or itself. */
+export function waitingOwnerScopes(decisions: readonly PhaseDecision[] = []): Set<string> {
+	const scopes = new Set<string>();
+	for (const d of decisions) {
+		if (d.status !== "waiting_owner") continue;
+		if (d.nodeId) scopes.add(d.nodeId);
+		if (d.requirementId) scopes.add(d.requirementId);
+		scopes.add(d.id);
+	}
+	return scopes;
+}
+
+/** True when runnable work exists outside every waiting_owner scope. */
+export function hasUnblockedRunnable(state: SchedulerStateView): boolean {
+	const blocked = waitingOwnerScopes(state.decisions ?? []);
+	const runnableObligation = (state.obligations ?? []).some(
+		(o) => (o.status === "pending" || o.status === "running") && !blocked.has(o.subjectId));
+	if (runnableObligation) return true;
+	return (state.openNodeIds ?? []).some((id) => !blocked.has(id));
+}
+
+/**
+ * Derive the work phase from ALL runnable obligations, not from the first
+ * waiting_owner thread: a thread waiting on the owner blocks only its own
+ * scope, so unrelated pending obligations / open nodes keep the phase
+ * `executing` (or `waiting_judge` while a judgement runs) and auto-advance
+ * continues for them. `waiting_owner` is reported only when nothing outside
+ * the waiting scopes can run.
+ */
+export function deriveWorkPhase(input: {
+	decisions?: readonly PhaseDecision[];
+	obligations?: readonly PhaseObligation[];
+	openNodeIds?: readonly string[];
+}): WorkPhase {
+	const obligations = input.obligations ?? [];
+	if (obligations.some((o) => o.status === "running")) return "waiting_judge";
+	const blocked = waitingOwnerScopes(input.decisions ?? []);
+	if (obligations.some((o) => o.status === "pending" && !blocked.has(o.subjectId))) return "executing";
+	if ((input.openNodeIds ?? []).some((id) => !blocked.has(id))) return "executing";
+	if ((input.decisions ?? []).some((d) => d.status === "waiting_owner")) return "waiting_owner";
+	if ((input.decisions ?? []).some((d) => d.status === "waiting_agent")) return "waiting_agent";
+	return "quiescent";
 }
 
 export interface GateDecision {
@@ -707,7 +773,11 @@ export function evaluateGates(state: SchedulerStateView): GateDecision {
 	if (cycle.judgeCalls >= (cycle.maxJudgeCalls ?? DEFAULT_CYCLE_BUDGETS.maxJudgeCalls)) return { allowed: false, reason: "budget_exhausted:maxJudgeCalls", suggestPhase: "quiescent" };
 	if (cycle.rejudgeCalls >= (cycle.maxRejudge ?? DEFAULT_CYCLE_BUDGETS.maxRejudge)) return { allowed: false, reason: "budget_exhausted:maxRejudge", suggestPhase: "quiescent" };
 	if (cycle.autoActions >= (cycle.maxAutoActions ?? DEFAULT_CYCLE_BUDGETS.maxAutoActions)) return { allowed: false, reason: "budget_exhausted:maxAutoActions", suggestPhase: "quiescent" };
-	if (state.workPhase === "waiting_owner") return { allowed: false, reason: "waiting_owner_no_repeat" };
+	// A waiting_owner decision blocks only its own scope: unrelated runnable
+	// obligations / open nodes keep advancing (deriveWorkPhase reports the
+	// phase from all of them). Only when nothing outside the waiting scopes
+	// can run is the whole work phase blocked.
+	if (state.workPhase === "waiting_owner" && !hasUnblockedRunnable(state)) return { allowed: false, reason: "waiting_owner_no_repeat" };
 	if (state.workPhase === "waiting_judge" && state.judgementRunning) return { allowed: false, reason: "waiting_judge_inflight_no_duplicate_wake" };
 	return { allowed: true, reason: "ok" };
 }

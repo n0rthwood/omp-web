@@ -570,7 +570,10 @@ export function applyThreadJudgeOutput(
 			}
 		}
 		case "needs_agent": {
-			const next = appendJudge(`needs_agent: ${output.reasoning}`, output.evidence);
+			// Persist the concrete follow-up the agent must do, not the
+			// judge's reasoning about it (10): the thread must stay actionable.
+			const followUp = output.text.trim() ? output.text : output.reasoning;
+			const next = appendJudge(`needs_agent: ${followUp}${output.reasoning && output.reasoning !== output.text ? ` (${output.reasoning})` : ""}`, output.evidence);
 			return ensureStatus(next, "waiting_agent");
 		}
 		case "needs_owner": {

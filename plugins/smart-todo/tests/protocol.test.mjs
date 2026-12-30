@@ -177,6 +177,18 @@ test("ownerConfirmationValid: only delivered, post-delivery, applied, explicit, 
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ kind: "ui", text: "" })), true, "UI confirm event is explicit");
 });
 
+test("ownerConfirmationValid rejects negated or ambiguous confirmations", () => {
+	for (const text of ["不要确认", "not confirmed", "先不确认", "别确认了", "暂缓确认", "取消确认", "no, don't confirm", "I confirm not"]) {
+		assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text })), false, text);
+	}
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "确认，按这个计划开始" })), true);
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "I confirm the plan" })), true);
+	assert.equal(P.isExplicitConfirmation({ seq: 11, sessionId: "s1", branchId: "b1", state: "applied", kind: "message", text: "不要确认" }), false);
+	assert.equal(P.isExplicitConfirmation({ seq: 11, sessionId: "s1", branchId: "b1", state: "applied", kind: "message", text: "确认，按这个计划开始" }), true);
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ inputEventId: "other" })), false, "confirmation must bind the owner event input id");
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation({ inputEventId: "" }), ownerEvent()), false);
+});
+
 // ---------------------------------------------------------------------------
 // Control / input classification (acceptance 7)
 // ---------------------------------------------------------------------------

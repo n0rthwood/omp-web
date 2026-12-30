@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, unlinkSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -124,13 +124,16 @@ test("branch/goal: history filters to one branch and goal, never mixes goals", (
 	appendStoreEvent("s-branch", "input", { text: "other branch" }, b, { branchId: "feature", goalId: "g1", eventId: "e3" });
 	appendStoreEvent("s-branch", "input", { text: "no identity" }, b);
 	const g1 = readStoreForBranch("s-branch", { branchId: "main", goalId: "g1" }, b);
-	assert.deepEqual(g1.events.map((e) => e.data.text), ["goal A"]);
+	// Events carrying branch/goal are enforced; the legacy unscoped record
+	// stays readable in the scoped view (it predates branch/goal scoping).
+	assert.deepEqual(g1.events.map((e) => e.data.text), ["goal A", "no identity"]);
 	assert.equal(g1.events[0].eventId, "e1");
-	assert.deepEqual(readStoreForBranch("s-branch", { goalId: "g2" }, b).events.map((e) => e.data.text), ["goal B"]);
+	assert.deepEqual(readStoreForBranch("s-branch", { goalId: "g2" }, b).events.map((e) => e.data.text), ["goal B", "no identity"]);
 	assert.equal(scopedId("g1", "t1"), "g1:t1");
 	assert.notEqual(scopedId("g1", "t1"), scopedId("g2", "t1"), "goal change does not reuse local ids");
 	const all = readStore("s-branch", b).events;
-	assert.deepEqual(filterStoreEvents(all, { goalId: "g1" }).map((e) => e.data.text), ["goal A", "other branch"]);
+	assert.deepEqual(filterStoreEvents(all, { goalId: "g1" }).map((e) => e.data.text), ["goal A", "other branch", "no identity"]);
+	assert.deepEqual(filterStoreEvents(all, { branchId: "feature", goalId: "g1" }).map((e) => e.data.text), ["other branch", "no identity"]);
 });
 
 test("degraded: disk write failure sets the flag, warns once, recovers", () => {
@@ -209,6 +212,61 @@ test("readStoreEvents: bounded streaming read honours limit and fromSeq", () => 
 	assert.equal(page.truncated, true);
 	assert.equal(page.nextSeq, 4);
 	assert.equal(readStoreEvents("s-stream", {}, b).events.length, 5);
+});
+
+test("readStoreEvents: multibyte character split across a 64KiB chunk boundary decodes intact", () => {
+	const b = base();
+	// The JSON prefix before `data.text` is ~84 bytes, so 65451 ASCII bytes
+	// place the first byte of the 3-byte Chinese character at file offset
+	// 65535: its bytes straddle the first 64 KiB chunk boundary.
+	const text = `${"a".repeat(65451)}中文报告${"b".repeat(200)}`;
+	appendStoreEvent("s-utf8", "progress", { text }, b);
+	const page = readStoreEvents("s-utf8", {}, b);
+	assert.equal(page.events.length, 1);
+	assert.equal(page.events[0].data.text, text, "streaming decoder reassembles the split character");
+	assert.doesNotMatch(page.events[0].data.text, /�/, "no U+FFFD replacement characters");
+});
+
+test("torn tail: append after a crash-torn trailing line isolates it and keeps the new event", () => {
+	const b = base();
+	appendStoreEvent("s-torn", "input", { text: "first" }, b);
+	// Simulate a crash mid-write: partial JSON, no trailing newline.
+	appendFileSync(join(b, "s-torn", "events.jsonl"), '{"seq":2,"type":"input","data":{"text":"torn');
+	const next = appendStoreEvent("s-torn", "input", { text: "second" }, b);
+	assert.ok(next, "append succeeds after a torn tail");
+	assert.equal(next.seq, 2);
+	const stored = readStore("s-torn", b);
+	assert.deepEqual(stored.events.map((e) => e.data.text), ["first", "second"], "new event survives reread, torn tail skipped");
+	assert.deepEqual(readStoreEvents("s-torn", {}, b).events.map((e) => e.data.text), ["first", "second"]);
+});
+
+test("checkpoint: stale checkpoint after a crash replays the committed tail instead of restoring superseded state", () => {
+	const b = base();
+	appendStoreEvent("s-crash", "state", { version: 2, nodes: [{ id: "t0" }], verdicts: [{ id: "v1", kind: "stop", conclusion: "old", reasoning: "r", quotes: [], seq: 1 }], decisions: [], requirements: [] }, b);
+	const stale = writeCheckpoint("s-crash", b);
+	assert.equal(stale.seq, 1);
+	// Committed after the checkpoint was written (crash before the next
+	// snapshot/checkpoint replacement).
+	appendStoreEvent("s-crash", "verdict", { id: "v2", kind: "stop", conclusion: "new", reasoning: "r", quotes: [], seq: 2 }, b);
+	// Restore the pre-crash checkpoint + snapshot on disk.
+	const dir = join(b, "s-crash");
+	writeFileSync(join(dir, "checkpoint.json"), `${JSON.stringify(stale)}\n`);
+	writeFileSync(join(dir, "snapshot.json"), `${JSON.stringify(stale.snapshot)}\n`);
+	const recovered = readStore("s-crash", b);
+	assert.equal(recovered.events.length, 2);
+	assert.deepEqual(recovered.snapshot.verdicts.map((v) => v.id), ["v2", "v1"], "tail event replayed onto the stale checkpoint");
+	assert.equal(recovered.snapshot.verdicts[0].conclusion, "new");
+});
+
+test("report scope: readReport enforces carried branch/goal, legacy records stay readable", () => {
+	const b = base();
+	appendReportRaw("s-scope", { reportId: "r-g1", nodeId: "t1", rawText: "g1 body", branchId: "main", goalId: "g1" }, { base: b });
+	appendReportRaw("s-scope", { reportId: "r-legacy", nodeId: "t1", rawText: "legacy body" }, { base: b });
+	assert.equal(readReport("s-scope", "r-g1", b, { branchId: "main", goalId: "g1" })?.rawText, "g1 body");
+	assert.equal(readReport("s-scope", "r-g1", b, { goalId: "g2" }), undefined, "mismatched goal is filtered out");
+	assert.equal(readReport("s-scope", "r-g1", b, { branchId: "feature" }), undefined, "mismatched branch is filtered out");
+	assert.equal(readReport("s-scope", "r-legacy", b, { goalId: "g1" })?.rawText, "legacy body", "legacy record has no identity to enforce");
+	assert.deepEqual(readReportByNode("s-scope", "t1", b, { goalId: "g2" }).map((r) => r.reportId), ["r-legacy"]);
 });
 
 test("collectReports: stale summary and upgrade do not clobber newer raw state", () => {

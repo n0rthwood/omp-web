@@ -3,15 +3,17 @@ import test from "node:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mutate, syncGoal } from "../src/state.ts";
+import { mutate, mutateInternal, syncGoal } from "../src/state.ts";
 import { appendReportRaw, appendReportSummary, appendReportUpgrade, readReport } from "../src/store.ts";
 import {
 	captureReport, findReportById, latestReportRecordFor, lookupById, markReportUnavailable, readReportText,
-	recordCapturedReport, renderById, renderReportById, renderThreadById, reportIdFor, upgradeReportToFull,
+	recordCapturedReport, renderById, renderReportById, renderThreadById, reportIdFor, reportReplacementBumpsEvidence,
+	upgradeReportToFull,
 } from "../src/report-capture.ts";
 
 const LIMITS = { maxNodes: 96, maxDepth: 5 };
-const agent = (state, params) => mutate(state, params, LIMITS, "agent");
+const INTERNAL_OPS = new Set(["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"]);
+const agent = (state, params) => INTERNAL_OPS.has(params.op) ? mutateInternal(state, params, LIMITS, "judge") : mutate(state, params, LIMITS, "agent");
 
 function tree() {
 	return agent(syncGoal(undefined, { id: "goal-1", objective: "Ship the Jetson port", status: "active" }), {
@@ -115,6 +117,41 @@ test("captureReport marks an incomplete head (missing sections) as preview", () 
 	assert.equal(captured.previewOnly, true);
 	assert.equal(captured.fullAvailable, false);
 	assert.deepEqual(captured.summary.missing.length > 0, true, "missing sections recorded");
+});
+
+test("captureReport: a carrier preview with a complete, closed five-section head is still previewOnly, never full", () => {
+	// The summary block survives in the head, but the carrier delivered
+	// only the head: fullAvailable must stay false until the full text lands.
+	const captured = captureReport({ nodeId: "t1", dispatchId: "child-1", preview: true, output: FULL_REPORT });
+	assert.equal(captured.previewOnly, true);
+	assert.equal(captured.fullAvailable, false);
+	assert.equal(captured.rawText, FULL_REPORT, "head kept verbatim, untruncated");
+	assert.equal(captured.summary.fromPreview, true);
+	assert.equal(readReportText(captured).availability, "preview");
+});
+
+test("recordCapturedReport upgrades a preview to full with a version bump instead of discarding the full", () => {
+	const store = fakeStore();
+	const preview = captureReport({ nodeId: "t1", dispatchId: "child-1", preview: true, output: "## Result\nhead only" });
+	assert.equal(recordCapturedReport({ sessionId: "s1", store }, preview).rawRecorded, true);
+	assert.equal(store.records.get(preview.reportId).fullAvailable, false);
+	const full = captureReport({ nodeId: "t1", dispatchId: "child-1", output: FULL_REPORT });
+	assert.equal(full.reportId, preview.reportId, "same dispatch → same report id across the upgrade");
+	const outcome = recordCapturedReport({ sessionId: "s1", store }, full);
+	assert.equal(outcome.rawRecorded, true, "later full is not discarded by the raw version guard");
+	assert.deepEqual(store.calls.map((c) => c[0]), ["raw", "summary", "upgrade", "summary"], "full lands via a version-bumped upgrade");
+	const record = store.records.get(preview.reportId);
+	assert.equal(record.version, 2);
+	assert.equal(record.fullAvailable, true);
+	assert.equal(record.previewOnly, false);
+	assert.equal(record.rawText, FULL_REPORT);
+});
+
+test("reportReplacementBumpsEvidence signals only a strictly higher version", () => {
+	assert.equal(reportReplacementBumpsEvidence(undefined, { version: 1 }), true);
+	assert.equal(reportReplacementBumpsEvidence({ version: 1 }, { version: 2 }), true);
+	assert.equal(reportReplacementBumpsEvidence({ version: 2 }, { version: 2 }), false, "same version is not a replacement");
+	assert.equal(reportReplacementBumpsEvidence({ version: 2 }, { version: 1 }), false, "stale version never bumps evidence");
 });
 
 test("captureReport with no output is explicitly unavailable, never faked", () => {
