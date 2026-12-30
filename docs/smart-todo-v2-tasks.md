@@ -147,7 +147,24 @@
 - 进度卡只报主线变化 + 旁线计数。
 - 提示词明确：不要自行把旁线并入主线。
 
-验收：旁线问题不改变主线树和完成判定；主人说改主线后正确切换。
+ 验收：旁线问题不改变主线树和完成判定；主人说改主线后正确切换。
+
+### 2.5 `/smart-todo goal` 后应显式开始
+
+现状：
+
+- `/smart-todo goal <objective>` 在 `runCommand` 里只做：打开开关、激活工具、`update(init)`、`seedLedger()`、显示卡片；
+- 它不调用 `triggerTurn`，也不发送 prompt，所以不会启动模型回合；主模型要等用户再发一条普通消息（例如“开始”）才会拿到 `smart-todo:context` 并开始工作。
+- 这与“goal 写完就激活并开始”的直觉不一致，用户会以为插件坏了。
+
+要做：
+
+- 增加显式 `/smart-todo start`（或在 UI 提供“开始”按钮），用于开始/继续当前主线；
+- 建议 `/smart-todo goal` 默认直接触发一次开始（`triggerTurn`），并保留 `--no-start` 或先审阅地图的模式；
+- 开始前如果还没有任务树，先让 ledger judge 产出要求/任务，再触发主模型；
+- 开始动作写一条用户/系统可审计记录，避免用户不知道是否已开始。
+
+验收：执行 `/smart-todo goal ...` 后无需再发“开始”即可进入第一轮；若选择不自动开始，面板明确显示“已设置目标，等待开始”和开始按钮。
 
 ---
 
@@ -204,7 +221,34 @@
 - 测试 LXC 部署若 agent 有权限应判 gap，不是 owner；
 - 报告 `completed` 不等于 `verified`，验收要看实际命令结果。
 
-验收：scout 验证被拦住/标注；t65 这类测试 LXC 部署不再误问 owner。
+ 验收：scout 验证被拦住/标注；t65 这类测试 LXC 部署不再误问 owner。
+
+### 3.4 主对话必须是 orchestrator，不是执行者
+
+现状描述（已有但不够硬）：
+
+- `RULES` / `CONTEXT_GUIDE` 要求主模型“hold the goal、delegate detail work with task、weigh judge reasoning against the goal instead of re-deriving details”；
+- `DELEGATE_RULE` 也写在 continue context 末尾；
+- 但插件没有专门的“你是 orchestrator”角色段落，没有禁止主模型自己使用 `bash/edit/write`，也没有检测或阻止主模型自己干活；
+- 失败/取消子代理的提示甚至写着“or do it yourself and file smart_todo report”，`report` 操作也接受“your own work”，等于允许主模型兜底自己干；
+- 没有“一次只处理一个任务”的串行约束：`task` 可以一次派多个，`wait` 可以同时等多个。
+
+目标：
+
+- 主对话只做：理解目标、判断、编排、收集报告、接受/拒绝 judge 建议、向主人汇报；
+- 所有具体执行（shell、编辑、构建、测试、部署、调查）都交给子代理；
+- 主线一次只推进一个任务（一个 active dispatch/focus），拿到报告并判断后再下一个，除非主人显式要求并行。
+
+要做：
+
+- 增加明确的 orchestrator 系统提示/规则：主对话禁止直接使用执行类工具；需要执行就 `task` 并绑定 `node:<id>`；
+- 定义主对话允许的工具白名单：`task`、`smart_todo`、`ask`、`wait`、`goal`、`todo`、必要的只读查看（如 `read agent://`）；`bash/edit/write/grep/glob` 等执行工具在 Smart TODO 开启且存在开放节点时拦截或强提示“请派 task”；
+- 删除/收紧“or do it yourself and file report”的兜底文案；子代理失败时要求重新派发、换 agent 或 block/drop，不允许主模型自己干；
+- 检测机制：在 `tool_call` 记录主对话直接调用的执行类工具；出现时发出 nudge 或 block，并在面板/verdict 记录“主对话自己执行了 N 次”；
+- 串行约束：同一时间只允许一个 `running` 的主线 dispatch；第二个派发需要显式 `parallel` 标记或主人同意；
+- 用回放/实机验证：主对话调用 `bash/edit/write` 次数应为 0；所有工作都有 task 子代理和绑定报告。
+
+验收：主对话不再自己跑命令/改文件；任务逐个派发、逐个验收；面板显示当前唯一 focus 和下一步。
 
 ---
 
