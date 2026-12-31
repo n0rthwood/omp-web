@@ -277,6 +277,16 @@ export interface SmartTodoState {
 	completion: SmartTodoCompletion;
 	cycle: AutoAdvanceCycle | null;
 	obligations: JudgementObligation[];
+	/** #219-2: persisted acceptance-dispatch markers. One entry per
+	 *  in-flight acceptance judgement run: the run that is executing (or
+	 *  awaiting settlement of) the acceptance judgement for `nodeId`.
+	 *  The reconcile auto-close scan treats a marked subtree as busy work
+	 *  (like a live obligation), and a rebuild re-dispatches every marker
+	 *  left by a previous process. Optional-tolerant: snapshots written
+	 *  before this field normalize to an empty list. Internal-only: the
+	 *  `acceptance` ops are driven exclusively through `mutateInternal`
+	 *  by the host/judge pipeline, never by the agent tool path. */
+	acceptanceRuns?: { runId: string; nodeId: string }[];
 	inputs: SmartTodoInputEvent[];
 	reports: SmartTodoReportRecord[];
 	goalId?: string;
@@ -400,6 +410,9 @@ const RESOLUTION_TYPES: readonly string[] = ["objective_evidence", "explicit_aut
 const MAX_AUTHORIZATIONS = 32;
 const MAX_OBLIGATIONS = 64;
 const MAX_INPUTS = 256;
+/** Bound on live acceptance-dispatch markers (#219-2): one per in-flight
+ *  acceptance judgement run; a runaway marker list is a bug, not work. */
+const MAX_ACCEPTANCE_RUNS = 64;
 /** Live `inputs` projection byte budget (UTF-8): sized so the count
  *  ceiling (256 short inputs ≈ 25 KiB) dominates for short inputs,
  *  while a few long (e.g. Chinese, up to 12 KiB each) inputs retire
@@ -628,6 +641,7 @@ function emptyState(): SmartTodoState {
 		completion: freshCompletion(),
 		cycle: null,
 		obligations: [],
+		acceptanceRuns: [],
 		inputs: [],
 		reports: [],
 		mainline: { text: "", seq: 0 },
@@ -893,6 +907,11 @@ function applyReconcile(next: SmartTodoState, seq: number): boolean {
 			const subtree = new Set([node.id, ...descendantsOf(next, node.id).map((d) => d.id)]);
 			if (next.decisions.some((d) => decisionOpen(d) && d.nodeId !== undefined && subtree.has(d.nodeId))) continue;
 			if (next.obligations.some((o) => (o.status === "pending" || o.status === "running") && subtree.has(o.subjectId))) continue;
+			// #219-2: a live acceptance-dispatch marker inside the subtree
+			// is in-flight judgement work, exactly like a live obligation:
+			// the auto-close scan must not close the node out from under
+			// the run that is judging it.
+			if ((next.acceptanceRuns ?? []).some((r) => subtree.has(r.nodeId))) continue;
 			if (node.ownerCheck && !ownerCheckSatisfied(next, node)) continue;
 			node.status = "completed";
 			node.completedSeq = seq;
@@ -950,7 +969,7 @@ function sameContent(a: SmartTodoState, b: SmartTodoState): boolean {
 		requirements: s.requirements, verdicts: s.verdicts, decisions: s.decisions, provisionalFindings: s.provisionalFindings ?? [], disabled: s.disabled ?? false,
 		vision: s.vision, verifications: s.verifications, authorizations: s.authorizations,
 		control: s.control, onboarding: s.onboarding, completion: s.completion,
-		cycle: s.cycle, obligations: s.obligations, inputs: s.inputs, reports: s.reports, goalId: s.goalId,
+		cycle: s.cycle, obligations: s.obligations, acceptanceRuns: s.acceptanceRuns, inputs: s.inputs, reports: s.reports, goalId: s.goalId,
 	}, (key, value) => (key === "updatedSeq" ? undefined : value));
 	return pick(a) === pick(b);
 }
@@ -1386,6 +1405,9 @@ function isStateV3(data: unknown): data is SmartTodoState {
 	if (cycle !== null && (!isPlainObject(cycle) || !isNonEmptyString(cycle.cycleId) || !["owner_input", "goal_change", "reopen"].includes(cycle.startedBy as string) || !Array.isArray(cycle.actionsSent)
 		|| ["maxAutoWakes", "maxJudgeRetries", "noProgressLimit", "maxJudgeCalls", "maxRejudge", "maxAutoActions", "noProgress", "wakesSent", "judgeRetries", "judgeCalls", "rejudgeCalls", "autoActions"].some((key) => cycle[key] !== undefined && !counter(cycle[key])))) return false;
 	if (!Array.isArray(data.obligations) || data.obligations.length > MAX_OBLIGATIONS || data.obligations.some((o) => !isPlainObject(o) || !JUDGEMENT_KINDS.includes(o.kind as string) || !isNonEmptyString(o.subjectId) || !isNonEmptyString(o.judgementId) || !isPlainObject(o.dependencies) || !OBLIGATION_STATUSES.includes(o.status as string) || !counter(o.attempts))) return false;
+	// #219-2: optional-tolerant — snapshots written before acceptanceRuns
+	// existed stay valid; a present field must be a bounded marker list.
+	if (data.acceptanceRuns !== undefined && (!Array.isArray(data.acceptanceRuns) || data.acceptanceRuns.length > MAX_ACCEPTANCE_RUNS || data.acceptanceRuns.some((r) => !isPlainObject(r) || !isNonEmptyString(r.runId) || !isNonEmptyString(r.nodeId)))) return false;
 	if (!Array.isArray(data.inputs) || data.inputs.length > MAX_INPUTS || data.inputs.some((e) => !isPlainObject(e) || !isNonEmptyString(e.eventId) || !counter(e.seq) || typeof e.text !== "string" || !["queued", "applied", "withdrawn"].includes(e.state as string) || typeof e.arrivedAt !== "string")) return false;
 	if (!Array.isArray(data.reports) || data.reports.length > MAX_REPORT_RECORDS || data.reports.some((r) => !isPlainObject(r) || !isNonEmptyString(r.reportId) || !isNonEmptyString(r.nodeId) || typeof r.fullAvailable !== "boolean" || typeof r.previewOnly !== "boolean" || !counter(r.version) || typeof r.createdAt !== "string")) return false;
 	if (!Array.isArray(data.decisions) || data.decisions.length > MAX_DECISIONS || !serialIds(data.decisions, /^d[1-9]\d*$/)) return false;
@@ -1489,7 +1511,14 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 /** Accept a v3 snapshot as-is, or validate and migrate a v2 snapshot.
  *  Returns undefined for anything else (including v1). */
 export function normalizeState(data: unknown): SmartTodoState | undefined {
-	if (isStateV3(data)) return data;
+	if (isStateV3(data)) {
+		// #219-2: a pre-marker snapshot loads as-is; consumers read the
+		// optional field with an empty-list default. Normalize a missing
+		// field to [] only when the snapshot is otherwise accepted, so
+		// the in-memory state always carries the marker list.
+		if (data.acceptanceRuns === undefined) return { ...(data as unknown as SmartTodoState), acceptanceRuns: [] };
+		return data;
+	}
 	if (isStateV2(data)) return migrateStateV2toV3(data);
 	return undefined;
 }
@@ -1774,7 +1803,7 @@ const NODE_FIELDS = ["title", "kind", "purpose", "acceptance", "whyHere", "depen
  *  (`mutate(..., "agent")`) must never synthesize host acks, cycles,
  *  authorizations, owner events or onboarding transitions. Use
  *  `mutateInternal` for trusted events. */
-export const INTERNAL_OPS: readonly string[] = ["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation"];
+export const INTERNAL_OPS: readonly string[] = ["init", "completion", "cycle", "verification", "authorization", "resolve", "input", "control", "onboarding", "obligation", "acceptance"];
 
 export function mutate(
 	prev: SmartTodoState | undefined,
@@ -1879,6 +1908,8 @@ function runMutate(
 			return mutateCycle(state, params);
 		case "obligation":
 			return mutateObligation(state, params);
+		case "acceptance":
+			return mutateAcceptance(state, params);
 		case "onboarding":
 			return mutateOnboarding(state, params, limits);
 		case "resolve":
@@ -2830,6 +2861,42 @@ function mutateObligation(prev: SmartTodoState, params: Record<string, unknown>)
 		fail(`unknown obligation action: ${action}`);
 	}
 	return commit(next);
+}
+
+/** #219-2: persisted acceptance-dispatch markers. `acceptance_start`
+ *  records that an acceptance judgement for `nodeId` is running in
+ *  dispatch `runId`; `acceptance_end` removes the marker when the run
+ *  settles (or is cancelled without settling). Internal-only like the
+ *  other state-machine ops: never callable from the agent tool path. */
+function mutateAcceptance(prev: SmartTodoState, params: Record<string, unknown>): SmartTodoState {
+	rejectUnknown(params, ["op", "action", "runId", "nodeId"]);
+	const action = checkString(params.action, "action", 40, true);
+	const next = clone(prev);
+	const runs = next.acceptanceRuns ? [...next.acceptanceRuns] : [];
+	if (action === "start") {
+		const runId = checkString(params.runId, "runId", 200, true);
+		const nodeId = checkString(params.nodeId, "nodeId", MAX_REF_CHARS, true);
+		if (!findNode(prev, nodeId)) fail(`unknown node id: ${nodeId}`);
+		const existing = runs.find((r) => r.runId === runId);
+		// Per-runId accounting: one run id binds at most one node (a
+		// re-start of the same run id rebinds it in place); several run
+		// ids may cover the same node across re-dispatches.
+		if (existing) {
+			existing.nodeId = nodeId;
+		} else {
+			runs.push({ runId, nodeId });
+		}
+		next.acceptanceRuns = runs;
+		return commit(next);
+	}
+	if (action === "end") {
+		const runId = checkString(params.runId, "runId", 200, true);
+		const kept = runs.filter((r) => r.runId !== runId);
+		if (kept.length === runs.length) fail(`unknown acceptance run id: ${runId}`);
+		next.acceptanceRuns = kept;
+		return commit(next);
+	}
+	return fail(`unknown acceptance action: ${action}`);
 }
 
 function parseGoalDraft(raw: unknown): SmartTodoGoalDraft {

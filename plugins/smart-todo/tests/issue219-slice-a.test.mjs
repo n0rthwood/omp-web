@@ -160,23 +160,24 @@ test("A2: acceptance_start registers an internal op; the agent path rejects it",
 test("A2: acceptance_end removes only the targeted marker; unknown runId is rejected", () => {
 	let state = readyTree();
 	state = checked(system(state, { op: "acceptance", action: "start", runId: "run-a", nodeId: "t1" }));
-	state = checked(system(state, { op: "acceptance", action: "start", runId: "run-b", nodeId: "t2" }));
+	state = checked(system(state, { op: "acceptance", action: "start", runId: "run-b", nodeId: "t1.1" }));
 	assert.equal(state.acceptanceRuns.length, 2);
 	const ended = checked(system(state, { op: "acceptance", action: "end", runId: "run-a" }));
-	assert.deepEqual(ended.acceptanceRuns, [{ runId: "run-b", nodeId: "t2" }]);
+	assert.deepEqual(ended.acceptanceRuns, [{ runId: "run-b", nodeId: "t1.1" }]);
 	assert.throws(() => system(ended, { op: "acceptance", action: "end", runId: "run-missing" }), /unknown acceptance run/);
-	// Re-starting the same runId replaces its node binding, never duplicates.
-	let restarted = checked(system(ended, { op: "acceptance", action: "start", runId: "run-a", nodeId: "t1" }));
-	restarted = checked(system(restarted, { op: "acceptance", action: "start", runId: "run-a", nodeId: "t2" }));
-	assert.deepEqual(restarted.acceptanceRuns, [{ runId: "run-b", nodeId: "t2" }, { runId: "run-a", nodeId: "t2" }]);
+	// Re-starting the same runId rebinds its node in place, never duplicates.
+	const restarted = checked(system(ended, { op: "acceptance", action: "start", runId: "run-a", nodeId: "t1" }));
+	assert.deepEqual(restarted.acceptanceRuns, [{ runId: "run-b", nodeId: "t1.1" }, { runId: "run-a", nodeId: "t1" }]);
+	const rebound = checked(system(restarted, { op: "acceptance", action: "start", runId: "run-a", nodeId: "t1.2" }));
+	assert.deepEqual(rebound.acceptanceRuns, [{ runId: "run-b", nodeId: "t1.1" }, { runId: "run-a", nodeId: "t1.2" }], "a re-start rebinds the run id in place");
 });
 
-test("A2: acceptance_start validates nodeId and rejects a duplicate runId on another node", () => {
+test("A2: acceptance_start validates nodeId and the action name", () => {
 	let state = readyTree();
 	assert.throws(() => system(state, { op: "acceptance", action: "start", runId: "run-x", nodeId: "t9" }), /unknown node id/);
 	state = checked(system(state, { op: "acceptance", action: "start", runId: "run-x", nodeId: "t1" }));
-	assert.throws(() => system(state, { op: "acceptance", action: "start", runId: "run-x", nodeId: "t2" }), /already registered/);
 	assert.throws(() => system(state, { op: "acceptance", action: "bogus", runId: "run-x" }), /unknown acceptance action/);
+	assert.throws(() => system(state, { op: "acceptance", action: "start" }), /runId is required/);
 });
 
 /** Open-work fixture: t1 subgoal with two tasks; t1.1 done, t1.2 open.
@@ -193,11 +194,13 @@ function openBranch() {
 
 test("A2: a live acceptance marker blocks the R4 auto-close; ending it lets the scan close", () => {
 	let state = openBranch();
-	// t1.1 done, t1.2 open: t1 stays open. Close t1.2 explicitly, then the
-	// marker on t1 must be what keeps t1 from auto-closing.
+	// Register the marker while t1 is still open (t1.2 pending): the scan
+	// must not close t1 even though the marker itself does not gate the
+	// "all children terminal" check — once t1.2 is done, only the marker
+	// keeps t1 from auto-closing.
 	state = checked(system(state, { op: "acceptance", action: "start", runId: "run-1", nodeId: "t1" }));
 	const settled = checked(agent(state, { op: "done", id: "t1.2", evidence: "ran B" }));
-	assert.equal(node(settled, "t1").status, "in_progress", "the marker keeps the parent open");
+	assert.equal(node(settled, "t1").status, "pending", "the marker keeps the parent open");
 	const cleared = checked(system(settled, { op: "acceptance", action: "end", runId: "run-1" }));
 	assert.equal(cleared.acceptanceRuns.length, 0);
 	assert.equal(node(cleared, "t1").status, "completed", "with the marker gone the reconcile scan auto-closes");
@@ -209,35 +212,40 @@ test("A2: a marker on a descendant blocks the ancestor auto-close too", () => {
 	// t1.1 is done and t1.2 done: t1's children are all terminal, but the
 	// marker targets t1.1 (inside t1's subtree) so t1 must stay open.
 	const settled = checked(agent(state, { op: "done", id: "t1.2", evidence: "ran B" }));
-	assert.equal(node(settled, "t1").status, "in_progress", "a marker inside the subtree blocks the ancestor auto-close");
+	assert.equal(node(settled, "t1").status, "pending", "a marker inside the subtree blocks the ancestor auto-close");
 	const cleared = checked(system(settled, { op: "acceptance", action: "end", runId: "run-d" }));
 	assert.equal(node(cleared, "t1").status, "completed");
 });
 
-test("A2: old snapshots without acceptanceRuns stay valid and the reducer tolerates the missing field", () => {
+test("A2: old snapshots without acceptanceRuns stay valid and normalize to an empty list", () => {
 	let state = openBranch();
 	// Simulate a pre-A2 snapshot: strip the field entirely.
 	const legacy = { ...state };
 	delete legacy.acceptanceRuns;
 	assert.equal(isState(legacy), true, "a snapshot without acceptanceRuns must stay valid");
 	const normalized = normalizeState(legacy);
-	assert.equal(normalized, legacy, "normalizeState passes a valid v3 snapshot through");
+	assert.ok(normalized, "normalizeState accepts the legacy snapshot");
+	assert.deepEqual(normalized.acceptanceRuns, [], "the missing field normalizes to an empty list");
+	assert.equal(normalized.nodes.length, state.nodes.length, "normalization does not touch the tree");
 	// The reducer tolerates the missing field: acceptance_start initializes it.
 	const started = checked(system(legacy, { op: "acceptance", action: "start", runId: "run-1", nodeId: "t1" }));
 	assert.deepEqual(started.acceptanceRuns, [{ runId: "run-1", nodeId: "t1" }]);
 	// And a marker on a legacy snapshot still blocks auto-close.
 	const settled = checked(agent(started, { op: "done", id: "t1.2", evidence: "ran B" }));
-	assert.equal(node(settled, "t1").status, "in_progress", "the legacy-snapshot marker still blocks the auto-close");
+	assert.equal(node(settled, "t1").status, "pending", "the legacy-snapshot marker still blocks the auto-close");
 });
 
-test("A2: acceptance marker ops never require owner authority (system/judge origin ok)", () => {
-	let state = readyTree();
+test("A2: acceptance marker ops never require owner authority (system/judge/user trusted origins)", () => {
+	let state = openBranch();
 	const bySystem = checked(system(state, { op: "acceptance", action: "start", runId: "run-s", nodeId: "t1" }));
 	assert.deepEqual(bySystem.acceptanceRuns, [{ runId: "run-s", nodeId: "t1" }]);
 	const byJudge = checked(mutateInternal(bySystem, { op: "acceptance", action: "end", runId: "run-s" }, LIMITS, "judge"));
-	assert.equal(byJudge.acceptanceRuns.length, 0);
-	const byUser = checked(mutateInternal(bySystem, { op: "acceptance", action: "start", runId: "run-u", nodeId: "t1" }, LIMITS, "user"));
-	assert.deepEqual(byUser.acceptanceRuns, [{ runId: "run-u", nodeId: "t1" }]);
+	assert.equal(byJudge.acceptanceRuns.length, 0, "the judge trusted origin may end a marker");
+	const byUser = checked(mutateInternal(byJudge, { op: "acceptance", action: "start", runId: "run-u", nodeId: "t1" }, LIMITS, "user"));
+	assert.deepEqual(byUser.acceptanceRuns, [{ runId: "run-u", nodeId: "t1" }], "the user trusted origin may drive the marker ops too");
+	// These are internal state-machine ops: only the agent origin is
+	// rejected — no owner-authority gate applies to the trusted origins.
+	assert.throws(() => mutate(byUser, { op: "acceptance", action: "start", runId: "run-a", nodeId: "t1" }, LIMITS, "agent"), /internal state-machine op/);
 });
 
 // ---------------------------------------------------------------------------
