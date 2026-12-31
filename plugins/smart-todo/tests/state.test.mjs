@@ -1487,6 +1487,74 @@ test("Review6 #15: a surrogate-heavy answer does not wedge ensureFits (UTF-16 vs
 	checked(last);
 });
 
+test("Review6 #16: a duplicate-only harvest on a closed source neither reopens nor invalidates", () => {
+	let state = tree();
+	state = agent(state, { op: "drop", id: "t1.1", rationale: "superseded" });
+	assert.equal(node(state, "t1.1").status, "dropped");
+	const evidenceBefore = state.versions.evidenceVersion;
+	// The caveat duplicates t1.1's own title: zero new candidates may come of it.
+	const out = applyReport(state, "t1.1", { result: "r", caveats: ["Run Jetson benchmark"], discoveries: [] }, LIMITS);
+	assert.deepEqual(out.candidates, [], "the duplicate caveat raises no candidate");
+	assert.equal(node(out.state, "t1.1").status, "dropped", "the closed source stays closed");
+	assert.equal(node(out.state, "t1").status, "pending", "the open parent is untouched");
+	assert.equal(out.state.versions.evidenceVersion, evidenceBefore + 1, "only the report's own evidence bump — no reopen invalidation");
+	assert.equal(node(out.state, "t1.1").report.caveats.length, 1, "the report itself is still stored");
+	checked(out.state);
+	// Positive control: a genuinely new caveat on the same closed source still reopens it.
+	const real = applyReport(state, "t1.1", { result: "r", caveats: ["A brand new finding"] }, LIMITS);
+	assert.equal(real.candidates.length, 1, "the new caveat raises a candidate");
+	assert.equal(node(real.state, "t1.1").status, "pending", "the closed source reopens for real work");
+	checked(real.state);
+});
+
+test("Review6 #16: a capacity-full harvest on a closed source does not reopen it", () => {
+	let state = tree();
+	state = agent(state, { op: "drop", id: "t1.1", rationale: "superseded" });
+	// Open nodes: t0, t1, t1.2, t2 = 4. Reopening t1.1 would make 5 = the cap,
+	// leaving no room for the harvested candidate, so nothing may be created.
+	const out = applyReport(state, "t1.1", { result: "r", caveats: ["A brand new finding"] }, { maxNodes: 5, maxDepth: 5 });
+	assert.deepEqual(out.candidates, [], "no candidate fits under the cap");
+	assert.equal(out.skipped, 1, "the unfittable caveat is counted as skipped");
+	assert.equal(node(out.state, "t1.1").status, "dropped", "the closed source stays closed when no work lands");
+	checked(out.state);
+});
+
+test("Review6 #16: a duplicate acceptance gap leaves a closed subject closed", () => {
+	let state = tree();
+	state = agent(state, { op: "done", id: "t2", evidence: "parity checked" });
+	assert.equal(node(state, "t2").status, "completed");
+	// The gap duplicates the open t1.1: it is rejected, and the eager reopen of
+	// the closed subject t2 must be rolled back with it.
+	const out = verdict(state, "acceptance", {
+		achieved: false, reasoning: "r",
+		gaps: [{ title: "Run Jetson benchmark", purpose: "duplicate of the open t1.1" }],
+	}, { subject: "t2" });
+	assert.equal(node(out.state, "t2").status, "completed", "the rejected gap did not reopen the subject");
+	assert.match(out.dropped.join("\n"), /duplicate of open node t1\.1/);
+	assert.equal(out.state.nodes.filter((n) => n.status === "proposed").length, 0, "no gap node was proposed");
+	checked(out.state);
+	// Positive control: a genuinely new gap still reopens the closed subject.
+	const real = verdict(state, "acceptance", { achieved: false, reasoning: "r", gaps: [{ title: "A brand new follow-up", purpose: "p" }] }, { subject: "t2" });
+	assert.equal(node(real.state, "t2").status, "pending", "a real gap reopens the closed subject");
+	assert.equal(real.state.nodes.filter((n) => n.parentId === "t2" && n.status === "proposed").length, 1, "the gap became a proposed child");
+	checked(real.state);
+});
+
+test("Review6 #16: a rejected gap naming a closed parent leaves it closed", () => {
+	let state = tree();
+	state = agent(state, { op: "done", id: "t1.1", evidence: "ran" });
+	assert.equal(node(state, "t1.1").status, "completed");
+	// The judge names the closed t1.1 as the gap's parent, but the gap duplicates
+	// t1.1's own title and is rejected — the probe must not leave t1.1 reopened.
+	const out = verdict(state, "acceptance", {
+		achieved: false, reasoning: "r",
+		gaps: [{ title: "Run Jetson benchmark", purpose: "p", parentId: "t1.1" }],
+	}, { subject: "t2" });
+	assert.equal(node(out.state, "t1.1").status, "completed", "the judge-named closed parent was not reopened by a rejected gap");
+	assert.match(out.dropped.join("\n"), /duplicate of open node/);
+	checked(out.state);
+});
+
 test("Review6 #17: adding under a closed parent still enforces maxDepth after the reopen", () => {
 	let state = tree();
 	state = agent(state, { op: "drop", id: "t1.1", rationale: "n/a" });
