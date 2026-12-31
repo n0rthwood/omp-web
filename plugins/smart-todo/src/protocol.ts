@@ -107,6 +107,10 @@ export interface RequirementWaiver {
 	action: string;
 	scope: string[];
 	version: number;
+	/** Per-requirement subject revision the waiver was granted against.
+	 *  A waiver is valid only while the requirement's subject revision
+	 *  is unchanged; any restatement of the requirement clears it. */
+	subjectRevision?: number;
 }
 
 export interface RequirementVerification {
@@ -135,6 +139,7 @@ export interface RequirementForVerification {
 	requirementId: string;
 	kind: RequirementKind;
 	requirementVersion: number;
+	subjectRevision?: number;
 	waiver?: RequirementWaiver;
 }
 
@@ -183,8 +188,15 @@ export interface GoalVerificationResult {
 
 export const MAX_REQUIREMENT_CHECKS_PER_PAGE = 24;
 
-function isValidWaiver(waiver: RequirementWaiver | undefined, requirementVersion: number): waiver is RequirementWaiver {
-	return !!waiver && waiver.sourceOwnerMessageId.trim() !== "" && waiver.action.trim() !== "" && waiver.scope.length > 0 && waiver.version === requirementVersion;
+function isValidWaiver(waiver: RequirementWaiver | undefined, subjectRevision?: number): waiver is RequirementWaiver {
+	if (!waiver || waiver.sourceOwnerMessageId.trim() === "" || waiver.action.trim() === "" || waiver.scope.length === 0) return false;
+	if (!Number.isInteger(waiver.version) || waiver.version < 1) return false;
+	// Bind to the per-requirement subject revision, never to the waiver's
+	// own version (self-validating) or the global requirementVersion.
+	if (waiver.subjectRevision !== undefined) {
+		return subjectRevision !== undefined && waiver.subjectRevision === subjectRevision;
+	}
+	return true;
 }
 
 function isCurrent(verification: RequirementVerification, req: RequirementForVerification, goalVersion: number, evidenceVersion: number): boolean {
@@ -240,7 +252,7 @@ export function goalVerification(input: GoalVerificationInput): GoalVerification
 	const due: RequirementForVerification[] = [];
 	let notApplicable = 0;
 	for (const req of input.requirements) {
-		if (isValidWaiver(req.waiver, req.requirementVersion)) {
+		if (isValidWaiver(req.waiver, req.subjectRevision)) {
 			notApplicable++;
 			continue;
 		}
@@ -297,7 +309,7 @@ export function goalVerification(input: GoalVerificationInput): GoalVerification
 			case "waived":
 				// Waiver arrived via verification only; a judge verdict
 				// (or a waiver without owner source) cannot waive.
-				if (current.verifiedBy !== "owner" || !isValidWaiver(current.waiver, req.requirementVersion)) {
+				if (current.verifiedBy !== "owner" || !isValidWaiver(current.waiver, req.subjectRevision)) {
 					missing.push(req.requirementId);
 				} else {
 					notApplicable++;
@@ -462,15 +474,32 @@ export interface OwnerEvent {
  *  recorded event about something else never authorizes a goal start or
  *  a cancellation, however fresh it is. */
 const GOAL_START_INTENT_RE = /(作为\s*goal|goal\s*启动|启动\s*smart|启动|换个目标|换.*目标|新目标|start.*smart|smart.*goal|把.*(文档|总结|这段|这个).*(作为|当).*(goal|目标))/i;
-export function isGoalStartIntent(text: string, goalText?: string): boolean {
+// Negated start instructions ("不要启动", "别启动", "先不启动", "not start",
+// "don't start") are refusals, never start authority. The veto looks at the
+// window immediately before the first start marker, so an affirmative
+// sentence about a different action cannot launder a negation.
+const GOAL_START_NEGATION_RE = /(?:不要|别|先不|暂缓|取消|不|没|未|never|do\s*not|don['’]?t|not)\s*[^，。,;；]{0,4}$/i;
+export function isGoalStartIntent(text: string): boolean {
+	// Caller-chosen goal text contained in the message is NOT intent:
+	// the agent picks goalText, so containment proves nothing about the
+	// owner's request (BLOCKER 15). Only an affirmative start marker in
+	// the owner's own text counts; authenticated slash/UI events are
+	// handled by the caller (kind === "ui"), not here.
 	const trimmed = (text ?? "").trim();
-	if (!trimmed) return false;
-	if (goalText && goalText.trim() && trimmed.includes(goalText.trim())) return true;
-	return GOAL_START_INTENT_RE.test(trimmed);
+	if (!trimmed || /[?？]\s*$/.test(trimmed)) return false;
+	const match = GOAL_START_INTENT_RE.exec(trimmed);
+	if (!match) return false;
+	if (GOAL_START_NEGATION_RE.test(trimmed.slice(0, match.index))) return false;
+	if (/(?:不了|不要|不|no|not|never)/i.test(trimmed.slice(match.index + match[0].length, match.index + match[0].length + 4))) return false;
+	return true;
 }
 const CANCEL_INTENT_RE = /(取消|cancel|算了|放弃|不要(这个|继续)|drop\s+(?:the\s+)?(?:draft|plan|goal))/i;
 export function isCancelIntent(text: string): boolean {
-	return CANCEL_INTENT_RE.test((text ?? "").trim());
+	const trimmed = (text ?? "").trim();
+	if (!trimmed) return false;
+	// "不要取消" / "别 cancel" negates the cancellation itself.
+	if (/(?:不要|别|先不|不|没|never|do\s*not|don['’]?t)\s*(?:再\s*)?(?:取消|cancel)/i.test(trimmed)) return false;
+	return CANCEL_INTENT_RE.test(trimmed);
 }
 
 const EXPLICIT_CONFIRM_RE = /(确认|同意.*(计划|方案)|按(这个|此)计划|初始化|confirm(?:ed)?|approve[ds]?\s+(?:the\s+)?plan)/i;

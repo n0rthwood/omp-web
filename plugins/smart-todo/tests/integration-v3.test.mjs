@@ -225,6 +225,22 @@ test("dedicated thread judge: structured verdicts applied, unbacked resolve degr
 	assert.match(gd.thread.at(-1).text, /without valid backing/);
 });
 
+test("slash owner answer registers a durable applied state.inputs record (BLOCKER 21)", async () => {
+	const f = await started({}, "Ship the Jetson port", [{ title: "Camera" }]);
+	await tick();
+	await f.tool({ op: "owner", question: "What is a SERP?", why: "Owner asked", options: [] });
+	await f.slash("answer d1 What do you mean by SERP? --input-event-id=evt-reg --expected-thread-seq=0 --owner-message-id=m-reg");
+	const recorded = f.state().inputs.find((e) => e.eventId === "evt-reg");
+	assert.ok(recorded, "answer input is registered durably, not only in memory");
+	assert.equal(recorded.state, "applied");
+	assert.match(recorded.text, /SERP/);
+	// Hydration survives a rebuild: the persisted record still resolves
+	// the owner event after the in-memory registry is gone.
+	await f.emit("session_switch");
+	const after = f.state().inputs.find((e) => e.eventId === "evt-reg");
+	assert.ok(after && after.state === "applied", "applied input record survives rebuild");
+});
+
 test("native goal completion: payload recorded exactly once, only after ack", async () => {
 	const f = fixture({ judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) });
 	await f.emit("session_start");
@@ -596,4 +612,36 @@ test("native onboarding: replacement native goal with the same objective superse
 	await f.emit("goal_updated", { goal: { id: "g-second", objective: "Ship the thing", status: "active" } });
 	assert.equal(draftOf(f)?.baseGoalId, "g-second", "same objective, different native id must not be ignored");
 	assert.equal(f.state(), undefined, "still onboarding, no committed state");
+});
+
+test("first native onboarding: goal complete is blocked before any committed state exists", async () => {
+	const f = fixture();
+	await f.emit("session_start");
+	await f.emit("goal_updated", { goal: { id: "g-first-native", objective: "Ship the native thing", status: "active" } });
+	assert.equal(f.state(), undefined, "draft only, no committed state");
+	assert.ok(draftOf(f), "native draft created");
+	const out = await f.emit("tool_call", { toolName: "goal", toolCallId: "gc1", input: { op: "complete" } });
+	assert.equal(out?.block, true, "native completion must be blocked by the active draft, not by missing state");
+	assert.match(out.reason, /onboarding draft/);
+});
+
+test("stop consumes a persisted pending stop retry instead of allocating a new obligation", async () => {
+	const f = await started({ judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	const base = f.state();
+	const deps = {
+		kind: "committed", sessionId: base.sessionId ?? "s1", branchId: base.branchId ?? "b1",
+		goalId: base.goalId, goalVersion: base.versions.goalVersion, controlVersion: base.versions.controlVersion,
+		inputWatermark: base.versions.inputWatermark, requirementVersion: base.versions.requirementVersion,
+		evidenceVersion: base.versions.evidenceVersion, threadVersion: base.versions.threadVersion,
+		completionVersion: base.versions.completionVersion,
+	};
+	const seeded = mutateInternal(base, { op: "obligation", action: "enqueue", kind: "stop", subjectId: "stop", judgementId: "j-retry", dependencies: deps }, LIMITS, "judge");
+	const retryId = seeded.obligations.at(-1).id;
+	f.pi.appendEntry("smart-todo-state", { ...seeded, revision: base.revision + 1 });
+	await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "Stopping." } });
+	const stops = f.state().obligations.filter((o) => o.kind === "stop");
+	assert.equal(stops.length, 1, "the pending retry is consumed, not duplicated");
+	assert.equal(stops[0].id, retryId, "the same obligation record is settled");
+	assert.equal(stops[0].status, "done");
 });

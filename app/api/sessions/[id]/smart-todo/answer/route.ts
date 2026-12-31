@@ -175,10 +175,12 @@ async function answerResponse(result: unknown, parsed: SmartTodoAnswerBody, file
 	}
 	if (host.committed === false) {
 		const message = typeof host.error === "string" && host.error ? host.error : `Smart TODO did not commit an answer for ${parsed.decisionId}`;
-		const status = hostFailureStatus(message);
-		// Structured reducer conflict (BLOCKER 19): callers can tell a
-		// stale-scope / stale-seq conflict apart from a generic failure.
+		// Structured conflict code from the host (BLOCKER 19): a host
+		// conflict is a 409 by code, never by matching its wording —
+		// a resolved concurrent answer must not degrade to a 400/422.
 		const hostConflict = typeof host.conflict === "object" && host.conflict !== null && !Array.isArray(host.conflict) ? host.conflict as Record<string, unknown> : undefined;
+		const conflictCode = typeof hostConflict?.code === "string" && hostConflict.code ? hostConflict.code : undefined;
+		const status = conflictCode && conflictCode !== "uncommitted" ? 409 : hostFailureStatus(message);
 		const conflict = status === 409 ? { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, ...(parsed.branchId ? { branchId: parsed.branchId } : {}), ...(parsed.goalId ? { goalId: parsed.goalId } : {}), ...(parsed.expectedThreadSeq !== undefined ? { expectedThreadSeq: parsed.expectedThreadSeq } : {}), reason: message, ...(hostConflict ? hostConflict : {}) } : undefined;
 		return NextResponse.json({ error: message, ...(conflict ? { conflict } : {}) }, { status });
 	}

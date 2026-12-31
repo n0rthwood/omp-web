@@ -108,15 +108,16 @@ function isRecordValue(value: unknown): value is Record<string, unknown> {
 export function requireAnswerScope(parsed: SmartTodoAnswerBody, state: unknown): void {
 	const isV3 = isRecordValue(state) && state.version === 3;
 	if (!isV3) return;
-	// Migrated v2 states carry the canonical migration identity, not a
-	// real branch/goal scope: accept answers without requiring the
-	// client to name a migration placeholder (BLOCKER 19). When both
-	// sides name a real goal identity, a mismatch is still a conflict.
+	// Migrated v2 states carry a canonical (derived) goalId/branchId,
+	// not a placeholder: a supplied scope must match it exactly, but
+	// a MISSING scope is still tolerated for legacy clients that
+	// never knew the identity (BLOCKER 19). Host commit proof applies
+	// the same rule, so ingress and commit never disagree.
 	if (isRecordValue(state) && state.migratedFromV2 === true) {
 		if (parsed.expectedThreadSeq === undefined) throw new SmartTodoAnswerValidationError("expectedThreadSeq is required for v3 answers", 400);
 		const scope = stateScope(state);
 		if (parsed.goalId && scope.goalId && parsed.goalId !== scope.goalId) throw new SmartTodoAnswerValidationError(`goalId mismatch for v3 answer: state is ${scope.goalId}`, 409);
-		if (parsed.branchId && scope.branchId && scope.branchId !== "v2-migration" && parsed.branchId !== scope.branchId) throw new SmartTodoAnswerValidationError(`branchId mismatch for v3 answer: state is ${scope.branchId}`, 409);
+		if (parsed.branchId && scope.branchId && parsed.branchId !== scope.branchId) throw new SmartTodoAnswerValidationError(`branchId mismatch for v3 answer: state is ${scope.branchId}`, 409);
 		return;
 	}
 	if (!parsed.branchId) throw new SmartTodoAnswerValidationError("branchId is required for v3 answers", 400);

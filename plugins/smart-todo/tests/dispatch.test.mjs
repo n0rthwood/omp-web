@@ -8,7 +8,7 @@ import { createSmartTodo, settingsFor } from "./fixture.mjs";
 test("registered tool schema: add kind accepts task/subgoal, view uses lookupKind (SHOULD-FIX 23)", async () => {
   let registered;
   const pi = {
-    on() {}, registerTool(t) { registered = t; }, registerCommand() {},
+    on() {}, registerTool(t) { if (t.name === "smart_todo") registered = t; }, registerCommand() {},
     getActiveTools: () => [], setActiveTools: async () => {},
     appendEntry() {}, sendMessage() {}, events: { on: () => () => {} },
   };

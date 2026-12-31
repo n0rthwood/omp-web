@@ -151,6 +151,37 @@ test("migrated v3 carries canonical scope and accepts answers without real branc
 	assert.throws(() => mutate(native, { op: "answer", id: "d1", answer: "yes", goalId: "ng-other", inputEventId: "e-mig-2" }, LIMITS, "user"), /does not match current goal/);
 });
 
+test("migration derives stable canonical goalId/branchId (no placeholder, deterministic)", () => {
+	const state = agent(seed(), { op: "owner", question: "Open?", why: "w" });
+	const first = migrateStateV2toV3(toV2(state));
+	const second = migrateStateV2toV3(toV2(state));
+	assert.equal(first.goalId, second.goalId, "same legacy snapshot migrates to the same goalId");
+	assert.equal(first.branchId, second.branchId, "same legacy snapshot migrates to the same branchId");
+	assert.equal(first.goalId, "goal-1", "a native goal id is preserved as the canonical identity");
+	assert.notEqual(first.branchId, "v2-migration");
+	const noNative = toV2(state);
+	noNative.goal.source = "plugin";
+	delete noNative.goal.nativeGoalId;
+	const derived = migrateStateV2toV3(noNative);
+	assert.match(derived.goalId, /^migrated-goal-/);
+	assert.equal(derived.goalId, migrateStateV2toV3(noNative).goalId, "derived goalId is deterministic");
+	// The canonical scope round-trips: an answer naming it commits,
+	// and a mismatched branch conflicts (not a wildcard).
+	const answered = mutate(first, { op: "answer", id: "d1", answer: "yes", branchId: first.branchId, goalId: first.goalId, inputEventId: "e-canon" }, LIMITS, "user");
+	assert.equal(answered.decisions[0].status, "resolved");
+	assert.throws(() => mutate(first, { op: "answer", id: "d1", answer: "yes", branchId: "other-branch", inputEventId: "e-canon-2" }, LIMITS, "user"), /does not match current branch/);
+});
+
+test("long Chinese inputs retire by encoded bytes before the count ceiling", () => {
+	let state = seed();
+	const longText = "同意这项安排，请按计划继续执行后续工作。".repeat(160); // ~3500 chars, ~10.5 KiB UTF-8
+	for (let i = 0; i < 4; i++) state = recordInput(state, `cn-${i}`, longText);
+	assert.ok(state.inputs.length < 4, `byte budget retires oldest projections (${state.inputs.length} live)`);
+	assert.ok(state.inputs.length <= 3, "three long inputs already exceed the byte budget");
+	assert.equal(state.inputs.at(-1).eventId, "cn-3", "newest input is never retired");
+	assert.ok(Buffer.byteLength(JSON.stringify(state), "utf8") <= 49152, "state stays within the 48 KiB cap");
+});
+
 test("input ceiling retires oldest projections instead of rejecting new input (BLOCKER 21)", () => {
 	let state = seed();
 	for (let i = 0; i < 256; i++) state = recordInput(state, `in-${i}`, `input ${i}`);

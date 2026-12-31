@@ -63,7 +63,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   const entries = [], events = {}, sent = [], widgets = [], statuses = [], notices = [], timers = new Map(), calls = [], questions = [];
   const answer = raw ? judge : legacyJudge(judge, { onJudgement: call => calls.push(call), onQuestion: q => questions.push(q) });
   const clock = { t: 1_000_000 };
-  let tool, command, id = 0, active = ["todo"], idle = true, registrations = 0;
+  const toolsByName = new Map(); let tool, command, id = 0, active = ["todo"], idle = true, registrations = 0;
   const session = sessionId ?? `fixture-${++serial}`;
   let sessionName;
   const ctx = {
@@ -85,13 +85,13 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   };
   const pi = reuse ?? {
     on(name, fn) { registrations++; events[name] = fn; },
-    registerTool(t) { registrations++; tool = t; }, registerCommand(_, c) { registrations++; command = c; },
+    registerTool(t) { registrations++; toolsByName.set(t.name, t); tool = t; if (!t.defaultInactive && !active.includes(t.name)) active.push(t.name); }, registerCommand(_, c) { registrations++; command = c; },
     getActiveTools: () => active, setActiveTools: async names => { active = names; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
     // Host acceptance simulation: a goal-proposal send is journalled as
     // a custom_message once the host accepts it (BLOCKER 16), so the
     // plugin's delivery acknowledgment can observe it.
-    sendMessage: (payload, options) => { sent.push({ payload, options }); if (payload?.customType === "smart-todo:goal-proposal") entries.push({ type: "custom_message", customType: payload.customType, content: payload.content, display: true }); },
+    sendMessage: (payload, options) => { sent.push({ payload, options }); if (payload?.customType === "smart-todo:goal-proposal") entries.push({ type: "custom_message", customType: payload.customType, content: payload.content, display: true, ...(payload.details !== undefined ? { details: payload.details } : {}) }); },
     events: { on: () => () => {} },
   };
   const complete = async (model, context, options) => {
@@ -124,7 +124,10 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
     spend: () => entries.filter(e => e.customType === "smart-todo-spend" || e.customType === "smart-todo-state").map(e => (e.customType === "smart-todo-spend" ? e.data : e.data.spend)).at(-1),
     emit: (type, event = {}) => events[type]?.({ type, ...event }, ctx),
     has: type => typeof events[type] === "function",
-    tool: input => tool.execute("id", input, undefined, undefined, ctx),
+    tool: input => toolsByName.get("smart_todo").execute("id", input, undefined, undefined, ctx),
+    onboardingTool: input => toolsByName.get("smart_todo_onboarding").execute("id", input, undefined, undefined, ctx),
+    toolBy: (name, input) => toolsByName.get(name).execute("id", input, undefined, undefined, ctx),
+    toolNames: () => [...toolsByName.keys()],
     slash: args => command.handler(args, ctx),
     /** Fire (and remove) the timers matching `pick`; returns how many fired. */
     fire(pick = () => true) {

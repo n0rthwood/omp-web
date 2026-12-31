@@ -110,8 +110,12 @@ const bare = await start({}, SessionManager.inMemory(cwd), false);
 const bareTools = bare.getActiveToolNames();
 await bare.dispose();
 const off = await start();
-assert.deepEqual(off.getActiveToolNames(), bareTools);
+// Dormant built-in: main tool inactive, but the restricted onboarding
+// surface is the one real difference from a bare session (BLOCKER 14).
+assert.deepEqual(off.getActiveToolNames().filter((n) => n !== "smart_todo_onboarding"), bareTools);
 assert.equal(off.getActiveToolNames().includes("smart_todo"), false);
+assert.equal(off.getActiveToolNames().includes("smart_todo_onboarding"), true);
+assert.deepEqual(off.getToolByName("smart_todo_onboarding").parameters.properties.op.enum.includes("done"), false, "dormant surface is restricted to onboarding ops");
 await offline(off);
 await off.prompt("Hello there.");
 await off.waitForIdle();
@@ -119,6 +123,9 @@ assert.equal(calls.length, 1);
 // Dormant (disabled) built-in still journals owner inputs only (BLOCKER 14).
 assert.deepEqual(smartEntries(off).filter(e => e.customType !== "smart-todo-owner-input"), []);
 assert.equal(judged.length, 0);
+// The dormant owner prompt is citable through the onboarding tool.
+const dormantInputs = await off.getToolByName("smart_todo_onboarding").execute("probe", { op: "owner_inputs" });
+assert.match(JSON.stringify(dormantInputs.content), /Hello there\./);
 await off.dispose();
 calls.length = 0;
 

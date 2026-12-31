@@ -14,7 +14,7 @@ import * as I from "../src/input.ts";
 import * as T from "../src/threads.ts";
 import * as RC from "../src/report-capture.ts";
 import { mutate, mutateInternal } from "../src/state.ts";
-import { fixture, ownerInput, started } from "./fixture.mjs";
+import { fixture, ownerInput, started, tick } from "./fixture.mjs";
 import { smartTodoVerdictStats, parseSmartTodoModel } from "../../../lib/smart-todo-model.ts";
 
 // ---------------------------------------------------------------------------
@@ -122,7 +122,8 @@ test("case 0: dormant normal-conversation path — goal_start without owner evid
 test("case 0: builtin (production) dormant flow — owner prompt recorded while dormant, goal_start creates a draft", async () => {
 	const f = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
 	await f.emit("session_start");
-	assert.deepEqual(f.active(), ["todo"], "builtin default is dormant (tool inactive)");
+	assert.equal(f.active().includes("smart_todo"), false, "builtin default is dormant (main tool inactive)");
+	assert.equal(f.active().includes("smart_todo_onboarding"), true, "restricted dormant onboarding tool is active");
 	const inputEventId = await ownerInput(f, "把这个文档作为 goal 启动 smart todo");
 	const ok = await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: inputEventId, inputEventId });
 	assert.equal(ok.isError, undefined, ok.content[0].text);
@@ -775,4 +776,84 @@ test("lab replay-state: v3 state (control/onboarding/cycle/obligations/inputs/re
 		assert.ok(Array.isArray(checkpoint.state.obligations) && Array.isArray(checkpoint.state.inputs) && Array.isArray(checkpoint.state.reports));
 		assert.ok(checkpoint.state.completion && typeof checkpoint.state.completion === "object");
 	}
+});
+
+// ===========================================================================
+// Fourth-review E3: dormant surface, intent-before-pause, proposal ordering
+// ===========================================================================
+
+test("E3 dormant: onboarding tool starts a draft from a recorded owner prompt, restricted to onboarding ops", async () => {
+	const f = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
+	await f.emit("session_start");
+	assert.equal(f.active().includes("smart_todo"), false);
+	const forbidden = await f.onboardingTool({ op: "done", id: "t1" });
+	assert.equal(forbidden.isError, true, "dormant surface exposes no execution ops");
+	const id = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	const listed = await f.onboardingTool({ op: "owner_inputs" });
+	assert.match(listed.content[0].text, new RegExp(id));
+	const out = await f.onboardingTool({ op: "goal_start", goalText: "Ship the Jetson port", inputEventId: id, ownerMessageId: id });
+	assert.equal(out.isError, undefined, out.content[0].text);
+	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+	assert.equal(draft.status, "draft_grounding");
+	// Auto-citation: a fresh affirmative owner prompt needs no explicit id.
+	const f2 = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
+	await f2.emit("session_start");
+	await ownerInput(f2, "把这个作为 goal 启动 smart todo");
+	const auto = await f2.onboardingTool({ op: "goal_start", goalText: "Auto cited goal" });
+	assert.equal(auto.isError, undefined, auto.content[0].text);
+	// A negated owner prompt must not be auto-cited.
+	const f3 = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
+	await f3.emit("session_start");
+	await ownerInput(f3, "不要启动 smart todo");
+	const neg = await f3.onboardingTool({ op: "goal_start", goalText: "Negated goal" });
+	assert.equal(neg.isError, true, neg.content[0].text);
+});
+
+test("E3 intent: negated goal_start citation does not pause the active goal", async () => {
+	const f = await started();
+	const negId = await ownerInput(f, "不要启动新目标");
+	const out = await f.tool({ op: "goal_start", goalText: "Second goal", inputEventId: negId, ownerMessageId: negId });
+	assert.equal(out.isError, true, out.content[0].text);
+	assert.equal(f.state().control.mode, "active", "invalid intent must not pause the current goal");
+});
+
+test("E3 proposal: delivery identity rides in details with a send-time seq below the later owner reply", async () => {
+	const f = fixture();
+	await f.emit("session_start");
+	const startId = await ownerInput(f, "把这个作为 goal 启动 smart todo");
+	await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: startId, inputEventId: startId });
+	await f.tool({ op: "goal_ground", facts: [{ claim: "g", source: "document", locator: "fixture" }] });
+	await f.tool({ op: "goal_plan", vision: { original: "Ship the Jetson port", successCriteria: ["runs"], constraints: [] }, phases: [{ title: "Port", purpose: "p", acceptance: "runs" }], requirements: [{ text: "runs" }] });
+	await f.tool({ op: "goal_review", verdict: "accept", reasoning: "sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" });
+	await f.tool({ op: "goal_propose" });
+	const msg = f.entries.find((e) => e.type === "custom_message" && e.customType === "smart-todo:goal-proposal");
+	assert.ok(msg, "proposal custom_message journalled");
+	assert.equal(msg.data, undefined, "SDK metadata is in details, not data");
+	assert.equal(typeof msg.details.proposalId, "string");
+	assert.equal(typeof msg.details.deliveredSeq, "number");
+	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+	assert.equal(draft.proposal.proposalId, msg.details.proposalId);
+	assert.equal(draft.proposal.deliveredSeq, msg.details.deliveredSeq);
+	// The owner reply recorded after the send must carry a higher seq.
+	const replyId = await ownerInput(f, "确认，按这个计划开始");
+	const reply = f.entries.filter((e) => e.customType === "smart-todo-owner-input").at(-1)?.data.event;
+	assert.ok(reply.seq > msg.details.deliveredSeq, `owner seq ${reply.seq} > deliveredSeq ${msg.details.deliveredSeq}`);
+	await f.slash("confirm 确认，按这个计划开始");
+	assert.match(f.notices.at(-1)[0], /confirmed and initialized/);
+});
+
+test("E3 judge accounting: one landed ledger verdict charges judgeCalls once and moves noProgress from live progress", async () => {
+	const ledgerJudge = (kind, user) => kind === "ledger" && user.includes("keep x86 working")
+		? { reasoning: "owner demand", add: [{ text: "x86 must keep working", quote: "keep x86 working" }], modify: [], waive: [], answers: [] } : undefined;
+	const f = await started({ judge: ledgerJudge }, "Ship the Jetson port", [{ title: "Port" }]);
+	const before = f.state().cycle?.judgeCalls ?? 0;
+	await f.prompt("Also keep x86 working.");
+	await tick(12);
+	const after = f.state();
+	assert.ok(after, "state persisted");
+	assert.ok(after.requirements.some((r) => r.text === "x86 must keep working"), "ledger verdict applied");
+	// Exactly one judge landing for the one ledger call: admission charge
+	// flushed once at land, no recordCycleWake("judge") double count.
+	assert.equal(after.cycle.judgeCalls, before + 1, `judgeCalls ${before} -> ${after.cycle.judgeCalls}`);
+	assert.equal(after.cycle.noProgress, 0, "applied verdict is live progress");
 });

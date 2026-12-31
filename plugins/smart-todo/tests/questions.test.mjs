@@ -415,3 +415,10 @@ test("focused answers: JSON a small model broke is read field by field (run 3, Q
 	assert.equal(parseJudgeOutput("requirement", '{"checks":[{"id":"R39","reasoning":"no status"]}}', question("Requirement R39: x")).ok, false);
 	assert.equal(parseJudgeOutput("audit", "The delivery looks complete to me.", question("q")).ok, false);
 });
+
+test("acceptanceOutput normalizes method_ok and methodOk (review4 #7)", () => {
+	const j = judged(1, [check("R1", "satisfied"), ...allNone(["M1", "M2", "M3", "M4", "M5", "M6"])]);
+	const acc = Q.acceptanceOutput(j);
+	assert.equal(acc.method_ok, acc.methodOk);
+	assert.equal(Q.stopOutput(j).methodOk, acc.methodOk);
+});

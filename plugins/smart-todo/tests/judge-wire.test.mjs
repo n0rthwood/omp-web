@@ -17,6 +17,7 @@ const FIXTURE_KEY = "judge-wire-fixture-key";
 const VERDICT = {
 	achieved: false,
 	method_ok: true,
+	methodOk: true,
 	reasoning: "吞吐只有 3.1 tok/s，目标未达成",
 	quotes: ["吞吐只有 3.1 tok/s"],
 	gaps: [{ title: "定位瓶颈", kind: "task", purpose: "吞吐只有 3.1 tok/s", acceptance: "给出瓶颈报告" }],

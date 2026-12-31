@@ -119,6 +119,9 @@ export interface SmartTodoRequirement {
 	ownerCheck?: boolean;
 	kind?: RequirementKind;
 	waiver?: RequirementWaiver;
+	/** Subject revision: bumped whenever the requirement's text or
+	 *  quote is restated. Waivers bind to it and are cleared on change. */
+	subjectRevision?: number;
 }
 
 export interface SmartTodoVerdict {
@@ -149,6 +152,18 @@ export interface SmartTodoVerdict {
 	lagMs?: number;
 	/** Language the free text of this verdict follows. */
 	language?: string;
+}
+
+export interface ProvisionalFinding {
+	judgementId: string;
+	kind: "acceptance" | "stop";
+	subject?: string;
+	type: "gap" | "decision";
+	/** Identity within the judgement: gap `from` or normalized title;
+	 *  decision question + binding. */
+	key: string;
+	raw: Record<string, unknown>;
+	verdictId: string;
 }
 
 export interface SmartTodoFinding {
@@ -296,6 +311,10 @@ export interface SmartTodoState {
 	requirements: SmartTodoRequirement[];
 	verdicts: SmartTodoVerdict[]; // newest MAX_VERDICTS
 	decisions: SmartTodoOwnerDecision[];
+	/** Provisional (incomplete) judgement findings, kept separate from
+	 *  authoritative nodes/decisions. Keyed by judgement identity so a
+	 *  final result can reconcile additions/replacements/revocations. */
+	provisionalFindings?: ProvisionalFinding[];
 	seq: number;
 	revision: number;
 	pendingContext: boolean;
@@ -379,6 +398,12 @@ const RESOLUTION_TYPES: readonly string[] = ["objective_evidence", "explicit_aut
 const MAX_AUTHORIZATIONS = 32;
 const MAX_OBLIGATIONS = 64;
 const MAX_INPUTS = 256;
+/** Live `inputs` projection byte budget (UTF-8): sized so the count
+ *  ceiling (256 short inputs ≈ 25 KiB) dominates for short inputs,
+ *  while a few long (e.g. Chinese, up to 12 KiB each) inputs retire
+ *  by bytes long before they can exhaust the 48 KiB state. Full texts
+ *  stay in the durable store/journal archive. */
+export const MAX_INPUT_PROJECTION_BYTES = 28672;
 const MAX_REPORT_RECORDS = 128;
 const MAX_VERIFICATIONS = 48;
 
@@ -569,6 +594,21 @@ export function authorizationTargetMatches(authTarget: string, binding: { requir
 export function nextWaiverVersion(previous: RequirementWaiver | undefined): number {
 	return (previous?.version ?? 0) + 1;
 }
+/** Stamp a waiver with the requirement's current subject revision. */
+export function waiverFor(requirement: SmartTodoRequirement, sourceOwnerMessageId: string, action: string, scope: string[]): RequirementWaiver {
+	return { sourceOwnerMessageId, action, scope, version: nextWaiverVersion(requirement.waiver), subjectRevision: requirement.subjectRevision ?? 1 };
+}
+/** Restating a requirement invalidates any waiver granted for the old
+ *  subject: bump the subject revision, drop the waiver, reopen the
+ *  requirement and remove its waived verification record. */
+export function clearWaiverOnSubjectChange(next: SmartTodoState, requirement: SmartTodoRequirement): void {
+	requirement.subjectRevision = (requirement.subjectRevision ?? 1) + 1;
+	if (requirement.waiver !== undefined || requirement.status === "waived") {
+		delete requirement.waiver;
+		if (requirement.status === "waived") requirement.status = "open";
+		next.verifications = next.verifications.filter((v) => !(v.requirementId === requirement.id && v.status === "waived"));
+	}
+}
 function freshCompletion(): SmartTodoCompletion {
 	return { summaryState: "none", completionVersion: 0, attempts: 0, acknowledged: false, summaryFailed: false };
 }
@@ -598,6 +638,7 @@ function emptyState(): SmartTodoState {
 		requirements: [],
 		verdicts: [],
 		decisions: [],
+		provisionalFindings: [],
 		seq: 0,
 		revision: 0,
 		pendingContext: false,
@@ -672,7 +713,23 @@ function archiveClosed(state: SmartTodoState, maxTotal: number): void {
 
 /** Archive closed leaves first; verdicts are the next expendable content:
  *  trim the oldest, keep the newest (it anchors the id sequence), then give up. */
+/** Retire oldest non-queued input projections until the live projection
+ *  fits both the count and the encoded-byte budget. Queued inputs are
+ *  never retired (they still fence automatic work); a single oversized
+ *  projection is kept — its 4000-char clip already bounds it. */
+function retireInputProjections(state: SmartTodoState, atCeiling = false): void {
+	while ((atCeiling ? state.inputs.length >= MAX_INPUTS : state.inputs.length > MAX_INPUTS) || (state.inputs.length > 1 && byteLen(JSON.stringify(state.inputs)) > MAX_INPUT_PROJECTION_BYTES)) {
+		const retireIndex = state.inputs.findIndex((e) => e.state !== "queued");
+		if (retireIndex < 0) {
+			if (state.inputs.length >= MAX_INPUTS) fail(`too many inputs (max ${MAX_INPUTS})`);
+			break;
+		}
+		state.inputs.splice(retireIndex, 1);
+	}
+}
+
 function ensureFits(state: SmartTodoState, limits?: Limits): void {
+	retireInputProjections(state);
 	if (state.verdicts.length > MAX_VERDICTS) state.verdicts = state.verdicts.slice(-MAX_VERDICTS);
 	// Per-question findings are for the newest judgements only: older verdicts keep their conclusion and reasoning.
 	let detailed = 0;
@@ -738,7 +795,7 @@ function sameContent(a: SmartTodoState, b: SmartTodoState): boolean {
 	const pick = (s: SmartTodoState) => JSON.stringify({
 		mainline: s.mainline, btw: s.btw, audit: s.audit,
 		goal: s.goal, goalHistory: s.goalHistory, nodes: s.nodes, focus: s.focus,
-		requirements: s.requirements, verdicts: s.verdicts, decisions: s.decisions, disabled: s.disabled ?? false,
+		requirements: s.requirements, verdicts: s.verdicts, decisions: s.decisions, provisionalFindings: s.provisionalFindings ?? [], disabled: s.disabled ?? false,
 		vision: s.vision, verifications: s.verifications, authorizations: s.authorizations,
 		control: s.control, onboarding: s.onboarding, completion: s.completion,
 		cycle: s.cycle, obligations: s.obligations, inputs: s.inputs, reports: s.reports, goalId: s.goalId,
@@ -1093,7 +1150,7 @@ function isVersions(value: unknown): value is SmartTodoVersions {
 }
 function isWaiverShape(value: unknown): boolean {
 	if (!isPlainObject(value)) return false;
-	return isNonEmptyString(value.sourceOwnerMessageId) && isNonEmptyString(value.action) && Array.isArray(value.scope) && value.scope.length > 0 && value.scope.every((s) => typeof s === "string") && counter(value.version);
+	return isNonEmptyString(value.sourceOwnerMessageId) && isNonEmptyString(value.action) && Array.isArray(value.scope) && value.scope.length > 0 && value.scope.every((s) => typeof s === "string") && counter(value.version) && (value.subjectRevision === undefined || counter(value.subjectRevision));
 }
 function isVerification(value: unknown): boolean {
 	if (!isPlainObject(value)) return false;
@@ -1155,6 +1212,7 @@ function isStateV3(data: unknown): data is SmartTodoState {
 	if (!Array.isArray(data.reports) || data.reports.length > MAX_REPORT_RECORDS || data.reports.some((r) => !isPlainObject(r) || !isNonEmptyString(r.reportId) || !isNonEmptyString(r.nodeId) || typeof r.fullAvailable !== "boolean" || typeof r.previewOnly !== "boolean" || !counter(r.version) || typeof r.createdAt !== "string")) return false;
 	if (!Array.isArray(data.decisions) || data.decisions.length > MAX_DECISIONS || !serialIds(data.decisions, /^d[1-9]\d*$/)) return false;
 	if (data.decisions.some((d) => !isV3Decision(d))) return false;
+	if (data.provisionalFindings !== undefined && (!Array.isArray(data.provisionalFindings) || data.provisionalFindings.length > 64 || data.provisionalFindings.some((f) => !isPlainObject(f) || !isNonEmptyString(f.judgementId) || (f.kind !== "acceptance" && f.kind !== "stop") || (f.type !== "gap" && f.type !== "decision") || !isNonEmptyString(f.key) || !isPlainObject(f.raw) || !isNonEmptyString(f.verdictId)))) return false;
 	if (data.goalId !== undefined && !isNonEmptyString(data.goalId)) return false;
 	if (data.sessionId !== undefined && typeof data.sessionId !== "string") return false;
 	if (data.branchId !== undefined && typeof data.branchId !== "string") return false;
@@ -1202,7 +1260,7 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 			note: "migrated from a v2 met claim: unverified",
 		}];
 		if (r.status === "waived") {
-			const waiver: RequirementWaiver = { sourceOwnerMessageId: "v2-migration", action: "waive", scope: [r.id as string], version: 1 };
+			const waiver: RequirementWaiver = { sourceOwnerMessageId: "v2-migration", action: "waive", scope: [r.id as string], version: 1, subjectRevision: 1 };
 			return [{
 				requirementId: r.id as string, requirementVersion: 1, kind: "deliverable" as RequirementKind,
 				status: "waived" as const, evidenceRefs: [], counterEvidenceRefs: [], verifiedBy: "owner" as const, verifiedAt: "", waiver,
@@ -1225,21 +1283,28 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 		}
 		return { ...base, status: "waiting_owner" as const, thread: [] };
 	});
+	// Canonical migrated scope: v2 carried no branch/goal identity, so
+	// derive stable, deterministic ones (never a placeholder): the
+	// branch from the legacy session id, the goal from the native id
+	// when one exists, else from the session/goal text. Migration is a
+	// pure function of the legacy snapshot, so the same snapshot always
+	// yields the same scope and scoped answers round-trip.
+	const sessionKey = typeof legacy.sessionId === "string" && legacy.sessionId ? legacy.sessionId : undefined;
+	const goalSeed = `${sessionKey ?? ""}\0${typeof legacy.goal.text === "string" ? legacy.goal.text : ""}\0${legacy.seq}`;
+	let seedHash = 0x811c9dc5;
+	for (let i = 0; i < goalSeed.length; i++) { seedHash ^= goalSeed.charCodeAt(i); seedHash = Math.imul(seedHash, 0x01000193) >>> 0; }
+	const seedSuffix = seedHash.toString(36);
 	const migrated = {
 		...legacy, version: 3 as const, migratedFromV2: true as const, versions, verifications, authorizations: [],
-		// Canonical migrated scope: v2 had no branch identity; derive a
-		// stable one from the legacy session id when present so scoped
-		// reads never fall back to the bare session id, and keep the
-		// native goal id as the goal identity when one exists.
-		branchId: typeof legacy.sessionId === "string" && legacy.sessionId ? legacy.sessionId : "v2-migration",
+		branchId: sessionKey ?? `migrated-branch-${seedSuffix}`,
 		vision: typeof legacy.goal.text === "string" && legacy.goal.text ? { original: legacy.goal.text, successCriteria: legacy.requirements.map((r) => r.text as string), constraints: [] as string[], ownerMessages: [] as never[], updatedSeq: legacy.seq } : undefined,
 		control: freshControl(legacy.seq, "migrated from v2"), onboarding: null,
 		completion: freshCompletion(), cycle: null, obligations: [], inputs: [], reports: [],
-		goalId: (legacy.goal as Record<string, unknown>).nativeGoalId as string | undefined,
+		goalId: typeof (legacy.goal as Record<string, unknown>).nativeGoalId === "string" && (legacy.goal as Record<string, unknown>).nativeGoalId
+			? (legacy.goal as Record<string, unknown>).nativeGoalId as string
+			: `migrated-goal-${sessionKey ?? seedSuffix}`,
 		decisions,
 	};
-	delete (migrated as Record<string, unknown>).goalId;
-	if ((legacy.goal as Record<string, unknown>).nativeGoalId) migrated.goalId = (legacy.goal as Record<string, unknown>).nativeGoalId as string;
 	return migrated as unknown as SmartTodoState;
 }
 
@@ -1385,7 +1450,7 @@ export function goalVerificationForState(state: SmartTodoState, opts: {
 			&& v.requirementVersion === state.versions.requirementVersion),
 	).length;
 	return protocolGoalVerification({
-		requirements: state.requirements.map((r) => ({ requirementId: r.id, kind: r.kind ?? "deliverable", requirementVersion: r.waiver ? r.waiver.version : state.versions.requirementVersion, ...(r.waiver ? { waiver: r.waiver } : {}) })),
+		requirements: state.requirements.map((r) => ({ requirementId: r.id, kind: r.kind ?? "deliverable", requirementVersion: state.versions.requirementVersion, subjectRevision: r.subjectRevision ?? 1, ...(r.waiver ? { waiver: r.waiver } : {}) })),
 		verifications: state.verifications,
 		goalVersion: state.versions.goalVersion,
 		evidenceVersion: state.versions.evidenceVersion,
@@ -1668,7 +1733,10 @@ function runMutate(
 			if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId) fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
 			if (params.goalId !== undefined && state.goalId !== undefined && params.goalId !== state.goalId) fail(`answer goalId ${String(params.goalId)} does not match current goal ${state.goalId}`);
 		} else {
-			if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId && state.branchId !== "v2-migration") fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
+			// Migrated states now carry a canonical goalId/branchId, so a
+			// supplied scope must match them exactly; only a MISSING
+			// scope is tolerated (legacy clients that never knew it).
+			if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId) fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
 			if (params.goalId !== undefined && state.goalId !== undefined && params.goalId !== state.goalId) fail(`answer goalId ${String(params.goalId)} does not match current goal ${state.goalId}`);
 		}
 			const answer = checkString(params.answer, "answer", MAX_OWNER_ANSWER_CHARS, true);
@@ -2058,7 +2126,7 @@ function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>
 			if (prev.requirements.length >= MAX_REQUIREMENTS) fail(`too many requirements (max ${MAX_REQUIREMENTS})`);
 			next.requirements.push({
 				id: nextSerialId("R", next.requirements), text, quote, source: { ...source, seq },
-				origin: origin === "user" ? "owner" : "agent", status: "open",
+				origin: origin === "user" ? "owner" : "agent", status: "open", subjectRevision: 1,
 				...(params.ownerCheck === true && { ownerCheck: true }),
 			});
 			next.versions = bumpVersion(next.versions, "requirementVersion");
@@ -2117,7 +2185,7 @@ function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>
 			// Per-requirement waiver version; waiving never bumps the
 			// global requirementVersion, so other requirements' records
 			// and earlier waivers stay current.
-			const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [requirement.id], version: nextWaiverVersion(requirement.waiver) };
+			const waiver = waiverFor(requirement, sourceOwnerMessageId, "waive", [requirement.id]);
 			requirement.status = "waived";
 			requirement.waiver = waiver;
 			if (why !== undefined) requirement.evidence = why;
@@ -2135,6 +2203,9 @@ function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>
 			const text = checkString(params.text, "text", MAX_REQUIREMENT_TEXT_CHARS, false);
 			const quote = checkString(params.quote, "quote", MAX_REQUIREMENT_QUOTE_CHARS, false);
 			if (text === undefined && quote === undefined) fail("req_edit needs text and/or quote");
+			if ((text !== undefined && text !== requirement.text) || (quote !== undefined && quote !== requirement.quote)) {
+				clearWaiverOnSubjectChange(next, requirement);
+			}
 			if (text !== undefined) requirement.text = text;
 			if (quote !== undefined) requirement.quote = quote;
 			// The statement changed: earlier "met" evidence no longer proves it.
@@ -2178,10 +2249,12 @@ function parseWaiver(raw: unknown, requirement: SmartTodoRequirement): Requireme
 		action: checkString(raw.action, "waiver.action", 400, true),
 		scope: stringArrayParam(raw as Record<string, unknown>, "scope"),
 		version: counter(raw.version) ? raw.version as number : fail("waiver.version must be a non-negative integer"),
+		subjectRevision: raw.subjectRevision === undefined ? (requirement.subjectRevision ?? 1) : counter(raw.subjectRevision) ? raw.subjectRevision as number : fail("waiver.subjectRevision must be a non-negative integer"),
 	} as RequirementWaiver;
 	if (waiver.scope.length === 0) fail("waiver.scope must be non-empty");
 	if (!waiver.scope.includes(requirement.id)) fail("waiver.scope must include the requirement id");
 	if (waiver.version !== nextWaiverVersion(requirement.waiver)) fail("waiver.version must be the requirement's next waiver version");
+	if (waiver.subjectRevision !== (requirement.subjectRevision ?? 1)) fail("waiver.subjectRevision does not match the requirement's current subject");
 	return waiver;
 }
 
@@ -2234,7 +2307,7 @@ function mutateWaive(prev: SmartTodoState, params: Record<string, unknown>): Sma
 	if (scope.length === 0) fail("waive requires a non-empty scope");
 	if (!scope.includes(requirement.id)) fail("waive scope must include the requirement id");
 	const next = clone(prev);
-	const waiver: RequirementWaiver = { sourceOwnerMessageId, action, scope, version: nextWaiverVersion(requirement.waiver) };
+	const waiver = waiverFor(requirement, sourceOwnerMessageId, action, scope);
 	const target = next.requirements.find((r) => r.id === requirement.id) as SmartTodoRequirement;
 	target.status = "waived";
 	target.waiver = waiver;
@@ -2341,14 +2414,12 @@ function mutateInput(prev: SmartTodoState, params: Record<string, unknown>): Sma
 		return commit(next);
 	}
 	if (next.inputs.some((e) => e.eventId === eventId)) fail(`duplicate input event id: ${eventId}`);
-		// Retire oldest non-queued projections at the ceiling instead of
-		// rejecting new input: full texts stay in the durable journal /
-		// store, only the bounded live projection ages out (BLOCKER 21).
-		while (next.inputs.length >= MAX_INPUTS) {
-			const retireIndex = next.inputs.findIndex((e) => e.state !== "queued");
-			if (retireIndex < 0) fail(`too many inputs (max ${MAX_INPUTS})`);
-			next.inputs.splice(retireIndex, 1);
-		}
+	// Retire oldest non-queued projections at the count OR byte ceiling
+	// instead of rejecting new input: full texts stay in the durable
+	// journal / store, only the bounded live projection ages out
+	// (BLOCKER 21). Byte-bounding matters: a handful of long Chinese
+	// inputs can exhaust the 48 KiB state well before MAX_INPUTS.
+	retireInputProjections(next, true);
 	const state = ["queued", "applied", "withdrawn"].includes(params.state as string) ? params.state as SmartTodoInputEvent["state"] : fail("state must be queued, applied or withdrawn");
 	const seq = next.versions.inputSeq + 1;
 	next.versions = { ...next.versions, inputSeq: seq, inputWatermark: state === "applied" ? seq : next.versions.inputWatermark };
@@ -2648,7 +2719,7 @@ function mutateOnboarding(prev: SmartTodoState, params: Record<string, unknown>,
 		next.requirements = draft.plan.requirements.map((r, i) => ({
 			id: `R${i + 1}`, text: checkString(r.text, "plan requirement text", MAX_REQUIREMENT_TEXT_CHARS, true),
 			quote: checkString(r.quote ?? goalText, "plan requirement quote", MAX_REQUIREMENT_QUOTE_CHARS, true),
-			source: { kind: "goal" as const, seq }, origin: "owner" as const, status: "open" as const,
+			source: { kind: "goal" as const, seq }, origin: "owner" as const, status: "open" as const, subjectRevision: 1,
 			...(REQUIREMENT_KINDS.includes(r.kind ?? "") && { kind: r.kind as RequirementKind }),
 		}));
 		next.verdicts = [];
@@ -2662,6 +2733,10 @@ function mutateOnboarding(prev: SmartTodoState, params: Record<string, unknown>,
 		next.control = freshControl(seq, "goal confirmed");
 		next.vision = { original: draft.vision.original, successCriteria: [...draft.vision.successCriteria], constraints: [...draft.vision.constraints], ownerMessages: [], updatedSeq: seq };
 		next.onboarding = { ...draft, status: "draft_confirmed", confirmation };
+		// Replacement init clears every migration exception: the new
+		// goal carries real branch/goal identities and strict scope
+		// rules apply from here on.
+		delete next.migratedFromV2;
 		next.legacyConfirmed = true;
 		next.goalChangePending = false;
 		next.versions = { ...next.versions, goalVersion: next.versions.goalVersion + 1, requirementVersion: next.versions.requirementVersion + 1, goalDraftVersion: draft.draftVersion };
@@ -2911,6 +2986,7 @@ interface VerdictContext {
 	next: SmartTodoState;
 	seq: number;
 	verdictId: string;
+	judgementId: string;
 	limits: Limits;
 	allowCreate: boolean;
 	applied: string[];
@@ -2918,6 +2994,33 @@ interface VerdictContext {
 	quotes: string[];
 	refs: Map<string, string>;
 	skippedRefs: Set<string>;
+}
+
+/** Provisional findings never create authoritative nodes/decisions.
+ *  They are stored separately, keyed by judgement identity, so a final
+ *  result of the same judgement replaces them wholesale. */
+function storeProvisional(ctx: VerdictContext, kind: "acceptance" | "stop", subject: string | undefined, type: "gap" | "decision", key: string, raw: unknown): void {
+	if (!isPlainObject(raw)) return;
+	const list = (ctx.next.provisionalFindings ??= []);
+	const entry: ProvisionalFinding = { judgementId: ctx.judgementId, kind, ...(subject !== undefined ? { subject } : {}), type, key, raw: clone(raw), verdictId: ctx.verdictId };
+	const idx = list.findIndex((f) => f.judgementId === ctx.judgementId && f.kind === kind && f.type === type && f.key === key);
+	if (idx >= 0) list[idx] = entry;
+	else if (list.length < 64) list.push(entry);
+	else ctx.dropped.push(`provisional ${type} dropped: provisional store full`);
+}
+function gapKey(raw: Record<string, unknown>, index: number): string {
+	if (isNonEmptyString(raw.from)) return `from:${raw.from}`;
+	if (isNonEmptyString(raw.title)) return `title:${normalizeKey(raw.title)}`;
+	return `index:${index}`;
+}
+function decisionKey(raw: Record<string, unknown>): string {
+	const from = isNonEmptyString(raw.from) ? raw.from : isNonEmptyString(raw.requirementId) ? raw.requirementId : isNonEmptyString(raw.nodeId) ? raw.nodeId : "";
+	return `q:${normalizeKey(isNonEmptyString(raw.question) ? raw.question : "")}|${from}`;
+}
+/** A final (complete) result supersedes every provisional finding of
+ *  the same judgement: findings it retracts simply never land. */
+function clearProvisionalForJudgement(ctx: VerdictContext): void {
+	if (ctx.next.provisionalFindings) ctx.next.provisionalFindings = ctx.next.provisionalFindings.filter((f) => f.judgementId !== ctx.judgementId);
 }
 
 function overallReasoning(output: Record<string, unknown>): string {
@@ -3146,9 +3249,10 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 	// if it claims achieved: only an explicitly complete judgement
 	// may close (BLOCKER 8).
 	const provisional = output.complete === false || output.provisional === true;
+	if (!provisional) clearProvisionalForJudgement(ctx);
 	const gaps = Array.isArray(output.gaps) ? output.gaps : [];
 	const owner = isPlainObject(output.owner) ? output.owner : undefined;
-	const method = output.method_ok === false ? "; the method does not measure what the purpose asks" : "";
+	const method = (output.method_ok === false || output.methodOk === false) ? "; the method does not measure what the purpose asks" : "";
 	if (!provisional && output.achieved && gaps.length === 0 && !owner) {
 		const openDescendants = descendantsOf(next, node.id).filter((d) => isOpen(d.status));
 		const refusal =
@@ -3172,14 +3276,22 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 	}
 	if (!provisional && output.achieved) ctx.dropped.push(`${label}: achieved=true contradicts its own gaps/owner question — node kept open`);
 	if (provisional && output.achieved) ctx.dropped.push(`${label}: provisional judgement cannot close the node`);
+	if (provisional) {
+		// Keep findings provisional only: no nodes, no decisions.
+		gaps.forEach((gap, index) => storeProvisional(ctx, "acceptance", node.id, "gap", gapKey(isPlainObject(gap) ? gap : {}, index), gap));
+		const ownerItems = [...(Array.isArray(output.owners) ? output.owners : []), ...((Array.isArray(output.owners) ? [] : owner ? [owner] : []))];
+		ownerItems.forEach((item) => storeProvisional(ctx, "acceptance", node.id, "decision", decisionKey(isPlainObject(item) ? item : {}), item));
+		return `provisional: ${gaps.length} gap${gaps.length === 1 ? "" : "s"} held${method}`;
+	}
 	const parentId = followUpParent(next, node.id, ctx.limits);
 	let created = 0;
 	gaps.forEach((gap, index) => {
 		if (applyGap(ctx, gap, `${label} gap ${index + 1}`, parentId)) created += 1;
 	});
-	// File every owner obligation (owners[] plus the legacy single owner),
-	// preserving source identity instead of only the first (6.3).
-	const ownerItems = [...(Array.isArray(output.owners) ? output.owners : []), ...(owner ? [owner] : [])];
+	// File every owner obligation: structured owners[] when present;
+	// the legacy single `owner` only when owners[] is absent (one
+	// question must never become two decisions).
+	const ownerItems = Array.isArray(output.owners) ? output.owners : owner ? [owner] : [];
 	let filedOwners = 0;
 	ownerItems.forEach((item) => {
 		if (fileDecision(ctx, item, `${label} owner`, node.id) !== undefined) filedOwners += 1;
@@ -3195,6 +3307,13 @@ function applyStop(ctx: VerdictContext, output: Record<string, unknown>): string
 	}
 	const gaps = Array.isArray(output.gaps) ? output.gaps : [];
 	const decisions = Array.isArray(output.decisions) ? output.decisions : [];
+	const provisional = output.complete === false || output.provisional === true;
+	if (!provisional) clearProvisionalForJudgement(ctx);
+	if (provisional) {
+		gaps.forEach((gap, index) => storeProvisional(ctx, "stop", undefined, "gap", gapKey(isPlainObject(gap) ? gap : {}, index), gap));
+		decisions.forEach((decision) => storeProvisional(ctx, "stop", undefined, "decision", decisionKey(isPlainObject(decision) ? decision : {}), decision));
+		return `provisional ${verdict}: findings held`;
+	}
 	let created = 0;
 	let filed = 0;
 	if (verdict === "done") {
@@ -3217,6 +3336,20 @@ function applyStop(ctx: VerdictContext, output: Record<string, unknown>): string
 	if (verdict === "done") return `done${filed ? `, ${filed} decision${filed === 1 ? "" : "s"} filed` : ""}${step}`;
 	if (verdict === "continue") return `continue: ${created} gap${created === 1 ? "" : "s"} proposed${filed ? `, ${filed} decision${filed === 1 ? "" : "s"} filed` : ""}${step}`;
 	return `owner: ${filed} decision${filed === 1 ? "" : "s"} filed${created ? `, ${created} gap${created === 1 ? "" : "s"} proposed` : ""}${step}`;
+}
+
+/** Does this recorded owner input waive `requirementId`? Requires a
+ *  waiver/withdrawal intent expression and no explicit naming of a
+ *  different requirement id. Negated intent ("不要豁免", "do not waive")
+ *  is a refusal, never a waiver. */
+export function ownerWaiverIntent(text: string, requirementId: string): boolean {
+	const t = (text ?? "").trim();
+	if (!t) return false;
+	if (/(?:不要|别|不|没|未|先别|先不|暂缓|never|do\s*not|don't|not)\s*(?:豁免|放弃|waive|skip|drop|免除)/i.test(t)) return false;
+	if (!/(?:放弃|豁免|免除|撤回|放松|忽略|不需要|不用|暂不|可以不|不再|no longer|waive|waived|skip|drop(?:ping)?|forget about|not required|exempt|relax|ignore)/i.test(t)) return false;
+	const named = [...t.matchAll(/\b(R\d+)\b/g)].map((m) => m[1]);
+	if (named.length > 0 && !named.includes(requirementId)) return false;
+	return true;
 }
 
 function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, source: { kind: SmartTodoRequirement["source"]["kind"]; ref?: string }): string {
@@ -3261,7 +3394,7 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 		if (raw.source !== undefined && raw.source !== null) itemSource = parseSource(raw.source);
 		const id = nextSerialId("R", next.requirements);
 		next.requirements.push({
-			id, text, quote, source: { ...itemSource, seq }, origin: "judge", status: "open",
+			id, text, quote, source: { ...itemSource, seq }, origin: "judge", status: "open", subjectRevision: 1,
 			...(raw.ownerCheck === true && { ownerCheck: true }),
 		});
 		next.versions = bumpVersion(next.versions, "requirementVersion");
@@ -3269,7 +3402,9 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 	}, (_raw, index) => `#${index + 1}`);
 	each("modify", (raw, quote) => {
 		const target = requirement(raw);
-		target.text = lenientString(raw.text, "text", MAX_REQUIREMENT_TEXT_CHARS, true);
+		const newText = lenientString(raw.text, "text", MAX_REQUIREMENT_TEXT_CHARS, true);
+		if (newText !== target.text || quote !== target.quote) clearWaiverOnSubjectChange(next, target);
+		target.text = newText;
 		target.quote = quote;
 		target.status = "open";
 		next.versions = bumpVersion(next.versions, "requirementVersion");
@@ -3284,8 +3419,14 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 		const cited = isNonEmptyString(raw.inputEventId) ? raw.inputEventId as string : isNonEmptyString(raw.ownerMessageId) ? raw.ownerMessageId as string : undefined;
 		const recorded = cited === undefined ? undefined : next.inputs.find((e) => e.eventId === cited || e.messageId === cited);
 		if (!recorded || recorded.state !== "applied") fail("ledger waive needs a recorded applied owner input event");
+		// The cited applied input is the immutable source: the judge's
+		// quote must be verbatim inside it, and the input itself must
+		// carry waiver intent for this requirement. A judge paraphrase
+		// or a message that waives a different requirement never counts.
+		if (!recorded.text.includes(quote)) fail("ledger waive quote is not verbatim in the cited owner input");
+		if (!ownerWaiverIntent(recorded.text, target.id)) fail("cited owner input does not waive this requirement");
 		const sourceOwnerMessageId = recorded.eventId;
-		const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [target.id], version: nextWaiverVersion(target.waiver) };
+		const waiver = waiverFor(target, sourceOwnerMessageId, "waive", [target.id]);
 		target.status = "waived";
 		target.waiver = waiver;
 		target.evidence = clip(`waived by the owner: ${quote}`, MAX_EVIDENCE_CHARS);
@@ -3307,7 +3448,9 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 		const cited = isNonEmptyString(raw.inputEventId) ? raw.inputEventId as string : isNonEmptyString(raw.ownerMessageId) ? raw.ownerMessageId as string : undefined;
 		const recorded = cited === undefined ? undefined : next.inputs.find((e) => e.eventId === cited || e.messageId === cited);
 		if (!recorded || recorded.state !== "applied") fail("ledger answer needs a recorded applied owner input event");
-		const answer = lenientString(raw.answer, "answer", MAX_OWNER_ANSWER_CHARS, true);
+		// Owner text is the recorded applied input verbatim, never the
+		// judge's paraphrase (raw.answer).
+		const answer = lenientString(recorded.text, "answer", MAX_OWNER_ANSWER_CHARS, true);
 		decision.thread = [...decision.thread, { seq, role: "owner" as const, text: answer, inputEventId: recorded.eventId, evidence: recorded.eventId, ...(recorded.messageId ? { ownerMessageId: recorded.messageId, sourceOwnerMessageId: recorded.messageId } : {}), createdAt: "" }];
 		decision.answer = answer;
 		decision.status = "waiting_agent";
@@ -3335,7 +3478,7 @@ export function applyVerdict(
 	prev: SmartTodoState,
 	kind: SmartTodoVerdictKind,
 	output: unknown,
-	meta: { model?: string; subject?: string; source?: { kind: "goal" | "owner_message" | "document"; ref?: string }; timing?: { wallMs?: number; calls?: number; parallel?: number; partial?: boolean; lagMs?: number; language?: string } },
+	meta: { model?: string; subject?: string; judgementId?: string; source?: { kind: "goal" | "owner_message" | "document"; ref?: string }; timing?: { wallMs?: number; calls?: number; parallel?: number; partial?: boolean; lagMs?: number; language?: string } },
 	limits: Limits,
 ): { state: SmartTodoState; applied: string[]; dropped: string[] } {
 	if (prev === undefined) fail("cannot apply a verdict without state");
@@ -3345,22 +3488,23 @@ export function applyVerdict(
 	const info = isPlainObject(meta) ? meta : {};
 	const subject = isNonEmptyString(info.subject) ? clip(info.subject, MAX_REF_CHARS) : undefined;
 	const model = isNonEmptyString(info.model) ? clip(info.model, MAX_REF_CHARS) : undefined;
+	const judgementId = isNonEmptyString(info.judgementId) ? clip(info.judgementId, MAX_REF_CHARS) : undefined;
 	let source: { kind: SmartTodoRequirement["source"]["kind"]; ref?: string } = { kind: "owner_message" };
 	if (info.source !== undefined) source = parseSource(info.source);
 
 	const findings = parseFindings(output.findings);
 	const run = (allowCreate: boolean) => {
 		const next = clone(prev);
+		const verdictId = nextSerialId("v", next.verdicts);
 		const ctx: VerdictContext = {
-			next, seq: next.seq + 1, verdictId: nextSerialId("v", next.verdicts), limits, allowCreate,
+			next, seq: next.seq + 1, verdictId, judgementId: judgementId ?? verdictId, limits, allowCreate,
 			applied: [], dropped: [], quotes: [], refs: new Map(), skippedRefs: new Set(),
 		};
-		// Provisional (incomplete) judgements may file gaps/decisions as
-		// a projection, but never close a node: acceptance sets
-		// achieved=false when incomplete, and the index gates all
-		// authoritative verification/completion on the explicit
-		// `complete` flag. The final (complete) judgement of the same
-		// judgementId refines the projection with duplicate guards.
+		// Provisional (incomplete) judgements store findings separately
+		// and never close a node or create authoritative gaps/decisions;
+		// the index gates authoritative verification/completion on the
+		// explicit `complete` flag. A final result with the same
+		// judgementId clears the provisional bucket before applying.
 		const conclusion =
 			kind === "ledger" ? applyLedger(ctx, output, source) :
 			kind === "triage" ? applyTriage(ctx, output) :

@@ -80,7 +80,7 @@ const ledgerJudge = (kind, user) => {
 test("disabled (the built-in default) is a complete no-op: no tool, no entry, no card, no status, no model call", async () => {
   const f = fixture({ builtin: true, judge: ledgerJudge });
   await f.emit("session_start");
-  assert.deepEqual(f.active(), ["todo"]);
+  assert.deepEqual(f.active(), ["todo", "smart_todo_onboarding"]);
   await f.emit("goal_updated", { goal: { id: "g", objective: "native goal", status: "active" } });
   assert.equal(await f.prompt(HUMAN), undefined);
   await f.emit("turn_start");
@@ -108,7 +108,7 @@ test("disabled (the built-in default) is a complete no-op: no tool, no entry, no
   assert.deepEqual(f.statuses, []);
   assert.equal(f.calls.length, 0);
   assert.equal(f.timers.size, 0);
-  assert.deepEqual(f.active(), ["todo"]);
+  assert.deepEqual(f.active(), ["todo", "smart_todo_onboarding"]);
   await f.emit("session_shutdown");
 });
 
@@ -116,7 +116,7 @@ test("/smart-todo on switches one session on, the switch survives a reload, off 
   const f = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
   await f.emit("session_start");
   await f.slash("on");
-  assert.deepEqual(f.active(), ["todo", "smart_todo"]);
+  assert.deepEqual(f.active(), ["todo", "smart_todo_onboarding", "smart_todo"]);
   assert.deepEqual(f.entries.filter(e => e.customType === "smart-todo-switch").map(e => e.data), [{ on: true }]);
   await f.emit("goal_updated", { goal: { id: "g", objective: "native goal", status: "active" } });
   // A new native goal goes through onboarding first.
@@ -127,10 +127,10 @@ test("/smart-todo on switches one session on, the switch survives a reload, off 
   f.setActiveTools(["todo"]);
   await f.emit("session_shutdown");
   await f.emit("session_start");
-  assert.deepEqual(f.active(), ["todo", "smart_todo"]);
+  assert.deepEqual(f.active(), ["todo", "smart_todo_onboarding", "smart_todo"]);
   assert.equal((await f.tool({ op: "view" })).details.goal.text, "native goal");
   await f.slash("off");
-  assert.deepEqual(f.active(), ["todo"]);
+  assert.deepEqual(f.active(), ["todo", "smart_todo_onboarding"]);
   const writes = f.entries.length;
   await f.emit("goal_updated", { goal: { id: "g2", objective: "another", status: "active" } });
   assert.equal(await f.emit("before_agent_start", { reason: "prompt", prompt: "x", systemPrompt: [] }), undefined);
@@ -138,12 +138,12 @@ test("/smart-todo on switches one session on, the switch survives a reload, off 
   assert.equal(f.statuses.at(-1)[1], undefined);
   f.setActiveTools(["todo"]);
   await f.emit("session_start");
-  assert.deepEqual(f.active(), ["todo"], "off is remembered too");
+  assert.deepEqual(f.active(), ["todo", "smart_todo_onboarding"], "off is remembered too");
   // `goal <objective>` switches on as well, but only opens a draft.
   const g = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
   await g.emit("session_start");
   await g.slash("goal Independent map");
-  assert.deepEqual(g.active(), ["todo", "smart_todo"]);
+  assert.deepEqual(g.active(), ["todo", "smart_todo_onboarding", "smart_todo"]);
   assert.equal(g.state(), undefined, "plain goal creates a draft only, no state");
   assert.equal(g.sent.some(s => s.payload.customType === "smart-todo:start"), false, "no mainline turn before confirm");
   await confirmDraft(g, "Independent map");
@@ -174,7 +174,7 @@ test("double registration: the same API twice registers once; built-in and plugi
   // New native goal: onboarding draft on the live instance only.
   assert.equal(builtin.entries.filter(e => e.customType === "smart-todo-onboarding").length, 1);
   assert.deepEqual(plugin.entries, []);
-  assert.deepEqual(plugin.active(), ["todo"]);
+  assert.deepEqual(plugin.active(), ["todo", "smart_todo_onboarding"]);
   assert.equal(await plugin.emit("session_stop", { messages: [] }), undefined);
   // The inert copy's tool reaches the live instance, not a second map.
   await confirmDraft(builtin, "native goal");

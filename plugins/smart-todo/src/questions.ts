@@ -702,6 +702,7 @@ export function acceptanceOutput(judgement: Judgement): Record<string, unknown> 
 		complete,
 		provisional: !complete,
 		method_ok: judgement.methodOk,
+		methodOk: judgement.methodOk,
 		reasoning: complete || judgement.verdict !== "done" ? judgement.reasoning : `${judgement.reasoning} Not closed: some questions got no answer.`,
 		quotes: [],
 		gaps: judgement.gaps,

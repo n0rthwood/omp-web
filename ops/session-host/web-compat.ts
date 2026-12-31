@@ -602,7 +602,7 @@ export interface SmartTodoAttemptStatusDetail {
   finalMessageId?: string;
 }
 
-function summaryReceipt(entries: readonly unknown[], attemptId: string, kind: "accepted" | "completed"): { hostRunId?: string; finalMessageId?: string; dispatchId?: string } | undefined {
+function summaryReceipt(entries: readonly unknown[], attemptId: string, kind: "accepted" | "completed" | "failed"): { hostRunId?: string; finalMessageId?: string; dispatchId?: string } | undefined {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "custom" || !("customType" in entry) || entry.customType !== SMART_TODO_SUMMARY_RECEIPT_ENTRY || !("data" in entry) || !entry.data || typeof entry.data !== "object") continue;
@@ -648,11 +648,14 @@ export function smartTodoAttemptStatusDetail(entries: readonly unknown[], attemp
   const base = smartTodoAttemptStatusFromState(state, attemptId);
   if (base === "completed" || base === "failed" || base === "not_found" || base === "unknown") return { status: base };
   const terminal = summaryReceipt(entries, attemptId, "completed");
-  if (terminal) return { status: "completed", ...(terminal.hostRunId ? { hostRunId: terminal.hostRunId } : {}), ...(terminal.finalMessageId ? { finalMessageId: terminal.finalMessageId } : {}) };
+  if (terminal && (!runId || !terminal.hostRunId || terminal.hostRunId === runId)) return { status: "completed", ...(terminal.hostRunId ? { hostRunId: terminal.hostRunId } : {}), ...(terminal.finalMessageId ? { finalMessageId: terminal.finalMessageId } : {}) };
+  const failedReceipt = summaryReceipt(entries, attemptId, "failed");
+  if (failedReceipt && (!runId || !failedReceipt.hostRunId || failedReceipt.hostRunId === runId)) return { status: "failed", ...(failedReceipt.hostRunId ? { hostRunId: failedReceipt.hostRunId } : {}) };
   const accepted = summaryReceipt(entries, attemptId, "accepted");
   const dispatchIndex = summaryDispatchIndex(entries, attemptId, stateIndex);
   if (dispatchIndex === -1 && !accepted) return { status: "not_found" };
-  if (accepted) return { status: "running", ...(accepted.hostRunId ? { hostRunId: accepted.hostRunId } : {}) };
+  if (accepted && (!runId || !accepted.hostRunId || accepted.hostRunId === runId)) return { status: "running", ...(accepted.hostRunId ? { hostRunId: accepted.hostRunId } : {}) };
+  if (accepted) return { status: "running" };
   const boundRunId = typeof state === "object" && state !== null && "completion" in state && typeof state.completion === "object" && state.completion !== null && "runId" in state.completion && typeof state.completion.runId === "string" && state.completion.runId.trim() ? state.completion.runId : undefined;
   if (boundRunId && dispatchIndex !== -1) {
     for (let i = dispatchIndex + 1; i < entries.length; i++) {
@@ -732,10 +735,19 @@ export function createSmartTodoProposalDeliveryQuery(sessionManager: { getEntrie
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
       if (!entry || typeof entry !== "object") continue;
-      const record = entry as { type?: unknown; customType?: unknown; data?: unknown; timestamp?: unknown };
+      const record = entry as { type?: unknown; customType?: unknown; data?: unknown; details?: unknown; timestamp?: unknown };
       if (record.type !== "custom_message" || record.customType !== "smart-todo:goal-proposal") continue;
-      if (record.data && typeof record.data === "object" && (record.data as { proposalId?: unknown }).proposalId === proposalId) {
-        return { deliveredSeq: i + 1, ...(typeof record.timestamp === "string" ? { deliveredAt: record.timestamp } : {}) };
+      // SDK custom_message entries carry metadata in `details`, not
+      // `data` (session-entries.ts); `data` is only a legacy fallback.
+      const meta = record.details && typeof record.details === "object" ? record.details as { proposalId?: unknown; deliveredSeq?: unknown; deliveredAt?: unknown } : record.data && typeof record.data === "object" ? record.data as { proposalId?: unknown; deliveredSeq?: unknown; deliveredAt?: unknown } : undefined;
+      if (meta?.proposalId === proposalId) {
+        return {
+          // The send-time reserved seq (in details) preserves delivery
+          // ordering against later owner events; journal position is
+          // only a fallback for entries minted without one.
+          deliveredSeq: typeof meta.deliveredSeq === "number" && Number.isFinite(meta.deliveredSeq) ? meta.deliveredSeq : i + 1,
+          ...(typeof meta.deliveredAt === "string" ? { deliveredAt: meta.deliveredAt } : typeof record.timestamp === "string" ? { deliveredAt: record.timestamp } : {}),
+        };
       }
     }
     return undefined;
@@ -909,9 +921,9 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   const NATIVE_GOAL_COMPLETED_ENTRY = "smart-todo-native-goal-completed";
   // Summary receipts: accepted attempts awaiting their terminal final
   // message (attemptId -> host-issued run identity).
-  const acceptedSummaryReceipts = new Map<string, { hostRunId: string; dispatchId?: string }>();
+  const acceptedSummaryReceipts = new Map<string, { hostRunId: string; dispatchId?: string; generation: number }>();
   const writtenSummaryReceipts = new Set<string>();
-  function writeSummaryReceipt(data: { kind: "accepted" | "completed"; attemptId: string; hostRunId: string; dispatchId?: string; finalMessageId?: string }): void {
+  function writeSummaryReceipt(data: { kind: "accepted" | "completed" | "failed"; attemptId: string; hostRunId: string; dispatchId?: string; finalMessageId?: string }): void {
     const key = `${data.kind}:${data.attemptId}:${data.dispatchId ?? ""}`;
     if (writtenSummaryReceipts.has(key)) return;
     const manager = sessionManager as unknown as { appendCustomEntry?: (customType: string, data: unknown) => unknown; flushSync?: () => unknown };
@@ -925,16 +937,26 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
 
   /** Durable marker scan: a completionId already closed in a previous host
    *  process, recorded in the session journal after completeGoalFromTool(). */
-  function hasDurableNativeGoalCompletion(completionId: string): boolean {
+  function hasDurableNativeGoalCompletion(goalId: string, completionId: string): boolean {
     try {
       const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
       for (const entry of entries) {
-        if (entry?.type === "custom" && entry.customType === NATIVE_GOAL_COMPLETED_ENTRY && entry.data && typeof entry.data === "object" && (entry.data as { completionId?: unknown }).completionId === completionId) return true;
+        if (entry?.type === "custom" && entry.customType === NATIVE_GOAL_COMPLETED_ENTRY && entry.data && typeof entry.data === "object" && (entry.data as { completionId?: unknown }).completionId === completionId && (entry.data as { goalId?: unknown }).goalId === goalId) return true;
       }
     } catch { /* fall through to the in-memory set only */ }
     return false;
   }
 
+  /** Terminate every accepted receipt left open at a run boundary: a
+   *  cancellation, abort, empty or error ending never produces a
+   *  qualifying final, so the receipt must be failed against its own
+   *  dispatch generation instead of staying "running" forever. */
+  function terminateOpenSummaryReceipts(): void {
+    for (const [attemptId, receipt] of [...acceptedSummaryReceipts]) {
+      acceptedSummaryReceipts.delete(attemptId);
+      writeSummaryReceipt({ kind: "failed", attemptId, hostRunId: receipt.hostRunId, ...(receipt.dispatchId ? { dispatchId: receipt.dispatchId } : {}) });
+    }
+  }
   /** Drain the latest unconsumed `smart-todo-completion` journal payload
    *  (or an explicit payload) exactly once, only while its goal is the
    *  active native goal. Returns null when there is nothing to drain or
@@ -1004,8 +1026,48 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     return run;
   }
   async function drainSmartTodoCompletion(payload: NativeGoalCompletionPayload): Promise<{ completed: boolean; goalId: string; completionId: string; deduped?: boolean } | null> {
-    if (completedNativeGoalCompletions.has(payload.completionId) || hasDurableNativeGoalCompletion(payload.completionId)) {
+    const dedupKey = `${payload.goalId}:${payload.completionId}`;
+    if (completedNativeGoalCompletions.has(dedupKey) || hasDurableNativeGoalCompletion(payload.goalId, payload.completionId)) {
       return { completed: true, deduped: true, goalId: payload.goalId, completionId: payload.completionId };
+    }
+    // Revalidate the CURRENT authoritative state inside the serialized
+    // drain: a historical smart-todo-completion entry must not authorize
+    // completion once the newest state no longer acknowledges this exact
+    // branch/goal/completionVersion/attempt. When no state entry exists
+    // the committed entry alone stands (legacy sessions).
+    {
+      let newestState: Record<string, unknown> | undefined;
+      for (const entry of branchEntries()) {
+        if (entry.type === "custom" && entry.customType === "smart-todo-state" && entry.data && typeof entry.data === "object") newestState = entry.data as Record<string, unknown>;
+      }
+      if (newestState) {
+        const completion = newestState.completion;
+        const stateGoalId = typeof newestState.goalId === "string" ? newestState.goalId : undefined;
+        const completionMatches = completion !== null && typeof completion === "object" && "summaryState" in completion && "acknowledged" in completion && "completionId" in completion
+          && completion.summaryState === "acked" && completion.acknowledged === true && completion.completionId === payload.completionId
+          && (!("completionVersion" in completion) || typeof completion.completionVersion !== "number" || payload.completionVersion === undefined || completion.completionVersion === payload.completionVersion)
+          && (!("attemptId" in completion) || typeof completion.attemptId !== "string" || payload.attemptId === undefined || completion.attemptId === payload.attemptId)
+          && (stateGoalId === undefined || stateGoalId === payload.goalId);
+        if (!completionMatches) {
+          throw new Error("smart_todo_complete_goal: newest Smart TODO state no longer acknowledges this completion");
+        }
+      }
+    }
+    // Active onboarding draft refuses the host completion path too
+    // (first onboarding has no committed state to revalidate above).
+    {
+      let draftActive = false;
+      for (const entry of branchEntries()) {
+        if (entry.type === "custom" && entry.customType === "smart-todo-onboarding" && entry.data && typeof entry.data === "object") {
+          const draft = "draft" in entry.data ? entry.data.draft : undefined;
+          if (draft && typeof draft === "object" && "status" in draft && typeof draft.status === "string" && SMART_TODO_ACTIVE_DRAFT_STATUSES[draft.status]) draftActive = true;
+        }
+        if (entry.type === "custom" && entry.customType === "smart-todo-state" && entry.data && typeof entry.data === "object" && "onboarding" in entry.data) {
+          const onboarding = entry.data.onboarding;
+          draftActive = onboarding !== null && typeof onboarding === "object" && "status" in onboarding && typeof onboarding.status === "string" && SMART_TODO_ACTIVE_DRAFT_STATUSES[onboarding.status];
+        }
+      }
+      if (draftActive) throw new Error("smart_todo_complete_goal: an onboarding draft is active");
     }
     const active = session.getGoalModeState();
     if (!active || !active.enabled || active.goal.id !== payload.goalId || active.goal.status !== "active") {
@@ -1031,7 +1093,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     manager.appendCustomEntry(NATIVE_GOAL_COMPLETED_ENTRY, { completionId: payload.completionId, goalId: payload.goalId });
     if (typeof manager.flush === "function") await manager.flush();
     else if (typeof manager.flushSync === "function") manager.flushSync();
-    completedNativeGoalCompletions.add(payload.completionId);
+    completedNativeGoalCompletions.add(`${payload.goalId}:${payload.completionId}`);
   }
 
   /** Queue one async state-changed per subject; the next settled run
@@ -1946,39 +2008,47 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           }
           case "steer":
           case "follow_up": {
+            const queueId = `host-queue-${++queueSerial}`;
             if (typeof id === "string") {
               queuedAdmissions.set(id, {
                 kind: type,
-                queueId: `host-queue-${++queueSerial}`,
+                queueId,
                 message: String(command.message ?? ""),
                 ...(typeof command.clientId === "string" && command.clientId ? { clientId: command.clientId } : {}),
                 ...(typeof command.promptId === "string" && command.promptId ? { promptId: command.promptId } : {}),
                 admittedAt: Date.now(),
               });
             }
-            transport.forwardToSdk(frame);
+            // Carry the stable queueId on the forwarded frame so the
+            // admission, the SDK queue and any removal name one identity
+            // (BLOCKER 17). The admission is retained after the SDK
+            // response (below) until removal/application settles it.
+            transport.forwardToSdk(typeof frame === "object" && frame !== null ? { ...frame, queueId } : frame);
             return;
           }
           case "remove_queued_message": {
-            // Host queue removal (BLOCKER 17): drop exactly the named
-            // queued message from the SDK queue and report the stable
-            // queueId of the matching admission, so removal names the
-            // same admission that admission named.
+            // Host queue removal (BLOCKER 17): name the admission by its
+            // stable queueId when supplied (exact identity, even for
+            // duplicate texts), else by FIFO text+kind. Removal goes
+            // through the SDK's promptResults.withdraw path — forward
+            // the command so the SDK takes the queued message back and
+            // reports its prompt `aborted`, returning restorable
+            // content — instead of deleting from the session queue
+            // directly, which bypassed withdrawal reporting.
             const text = String(command.message ?? command.text ?? "");
             const queue = command.queue === "steering" ? "steering" : "followUp";
+            const suppliedQueueId = typeof command.queueId === "string" && command.queueId ? command.queueId : undefined;
             let queueId: string | undefined;
+            let admissionKey: string | undefined;
             for (const [key, admission] of queuedAdmissions) {
-              if (admission.message === text && ((queue === "steering" && admission.kind === "steer") || (queue === "followUp" && admission.kind === "follow_up"))) {
-                queueId = admission.queueId;
-                queuedAdmissions.delete(key);
-                break;
-              }
+              if (suppliedQueueId && admission.queueId === suppliedQueueId) { queueId = admission.queueId; admissionKey = key; break; }
+              if (!suppliedQueueId && admission.message === text && ((queue === "steering" && admission.kind === "steer") || (queue === "followUp" && admission.kind === "follow_up"))) { queueId = admission.queueId; admissionKey = key; break; }
             }
-            const removed = typeof (session as { removeQueuedMessage?: unknown }).removeQueuedMessage === "function"
-              ? (session as { removeQueuedMessage(text: string, queue: "steering" | "followUp"): boolean }).removeQueuedMessage(text, queue)
-              : false;
-            transport.emitHostFrame({ type: "queued_message_status", kind: queue === "steering" ? "steer" : "follow_up", status: removed ? "removed" : "not_found", message: text, ...(queueId ? { queueId } : {}) });
-            respondSuccess(id, type, { removed, ...(queueId ? { queueId } : {}) });
+            if (admissionKey !== undefined) queuedAdmissions.delete(admissionKey);
+            const forwarded = typeof frame === "object" && frame !== null ? { ...frame, ...(queueId ? { queueId } : {}) } : frame;
+            transport.forwardToSdk(forwarded);
+            transport.emitHostFrame({ type: "queued_message_status", kind: queue === "steering" ? "steer" : "follow_up", status: queueId ? "removed" : "not_found", message: text, ...(queueId ? { queueId } : {}), ...(queueId ? { restorable: { queueId, message: text, queue } } : {}) });
+            respondSuccess(id, type, { removed: queueId !== undefined, ...(queueId ? { queueId } : {}), ...(queueId ? { restorable: { queueId, message: text, queue } } : {}) });
             return;
           }
           case "promote_queued_message": {
@@ -2030,12 +2100,17 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
                 for (let i = entries.length - 1; i >= 0; i--) {
                   const entry = entries[i];
                   if (entry?.type !== "custom" || entry.customType !== "smart-todo-state" || typeof entry.data !== "object" || entry.data === null) continue;
-                  const state = entry.data as { decisions?: unknown; versions?: { threadVersion?: unknown }; branchId?: unknown; goalId?: unknown };
-                  // Branch/goal scope, fail closed: a state carrying
-                  // scope that the request does not name (or names
-                  // differently) cannot prove this commit.
-                  if (typeof state.branchId === "string" && state.branchId && meta.branchId !== state.branchId) return null;
-                  if (typeof state.goalId === "string" && state.goalId && meta.goalId !== state.goalId) return null;
+                  const state = entry.data as { decisions?: unknown; versions?: { threadVersion?: unknown }; branchId?: unknown; goalId?: unknown; migratedFromV2?: unknown };
+                  // Branch/goal scope, fail closed — except migrated
+                  // states, whose canonical identity legacy clients
+                  // never name: a MISSING scope is tolerated there
+                  // (ingress applies the same rule), a mismatched one
+                  // is not.
+                  const migrated = state.migratedFromV2 === true;
+                  if (typeof state.branchId === "string" && state.branchId && meta.branchId !== undefined && meta.branchId !== state.branchId) return null;
+                  if (typeof state.goalId === "string" && state.goalId && meta.goalId !== undefined && meta.goalId !== state.goalId) return null;
+                  if (!migrated && typeof state.branchId === "string" && state.branchId && meta.branchId === undefined) return null;
+                  if (!migrated && typeof state.goalId === "string" && state.goalId && meta.goalId === undefined) return null;
                   const decision = Array.isArray(state.decisions) ? state.decisions.find((d): d is { id?: unknown; thread?: unknown } => typeof d === "object" && d !== null && (d as { id?: unknown }).id === decisionId) : undefined;
                   if (decision && Array.isArray(decision.thread)) {
                     for (const message of decision.thread) {
@@ -2071,6 +2146,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
                 // returning a generic uncommitted error.
                 const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
                 let reason = `Smart TODO did not commit an answer for ${decisionId}`;
+                let code: "branch_mismatch" | "goal_mismatch" | "missing_branch" | "missing_goal" | "stale_thread_seq" | "not_waiting_owner" | "uncommitted" = "uncommitted";
                 let currentThreadSeq: number | undefined;
                 let stateBranchId: string | undefined;
                 let stateGoalId: string | undefined;
@@ -2083,14 +2159,21 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
                   const decision = Array.isArray(st.decisions) ? st.decisions.find((d): d is { id?: unknown; status?: unknown; thread?: unknown } => typeof d === "object" && d !== null && (d as { id?: unknown }).id === decisionId) : undefined;
                   if (decision && Array.isArray(decision.thread)) {
                     currentThreadSeq = decision.thread.reduce((max, m) => (typeof (m as { seq?: unknown }).seq === "number" ? Math.max(max, (m as { seq: number }).seq) : max), 0);
-                    if (st.migratedFromV2 !== true && meta.branchId && stateBranchId && meta.branchId !== stateBranchId) reason = `branchId mismatch for ${decisionId}: state is ${stateBranchId}`;
-                    else if (st.migratedFromV2 !== true && meta.goalId && stateGoalId && meta.goalId !== stateGoalId) reason = `goalId mismatch for ${decisionId}: state is ${stateGoalId}`;
-                    else if (decision.status !== "waiting_owner") reason = `owner decision ${decisionId} is ${typeof decision.status === "string" ? decision.status : "not waiting on the owner"}`;
-                    else if (meta.expectedThreadSeq !== undefined && currentThreadSeq !== meta.expectedThreadSeq) reason = `stale expectedThreadSeq for ${decisionId}: expected ${currentThreadSeq}`;
+                    // Structured conflict code, never wording parsing
+                    // (BLOCKER 19): scope is checked when supplied;
+                    // migrated states tolerate a missing scope, real
+                    // states do not. A resolved/waiting_agent decision
+                    // is a conflict too, with its own code.
+                    if (meta.branchId && stateBranchId && meta.branchId !== stateBranchId) { code = "branch_mismatch"; reason = `branchId mismatch for ${decisionId}: state is ${stateBranchId}`; }
+                    else if (meta.goalId && stateGoalId && meta.goalId !== stateGoalId) { code = "goal_mismatch"; reason = `goalId mismatch for ${decisionId}: state is ${stateGoalId}`; }
+                    else if (st.migratedFromV2 !== true && stateBranchId && meta.branchId === undefined) { code = "missing_branch"; reason = `branchId is required for ${decisionId}: state is branch-scoped`; }
+                    else if (st.migratedFromV2 !== true && stateGoalId && meta.goalId === undefined) { code = "missing_goal"; reason = `goalId is required for ${decisionId}: state is goal-scoped`; }
+                    else if (decision.status !== "waiting_owner") { code = "not_waiting_owner"; reason = `owner decision ${decisionId} is ${typeof decision.status === "string" ? decision.status : "not waiting on the owner"}`; }
+                    else if (meta.expectedThreadSeq !== undefined && currentThreadSeq !== meta.expectedThreadSeq) { code = "stale_thread_seq"; reason = `stale expectedThreadSeq for ${decisionId}: expected ${currentThreadSeq}`; }
                   }
                   break;
                 }
-                return { ...base, handled: true, committed: false, error: reason, conflict: { decisionId, ...(meta.inputEventId ? { inputEventId: meta.inputEventId } : {}), ...(meta.branchId ? { branchId: meta.branchId } : {}), ...(meta.goalId ? { goalId: meta.goalId } : {}), ...(meta.expectedThreadSeq !== undefined ? { expectedThreadSeq: meta.expectedThreadSeq } : {}), reason, ...(currentThreadSeq !== undefined ? { currentThreadSeq } : {}), ...(stateBranchId ? { stateBranchId } : {}), ...(stateGoalId ? { stateGoalId } : {}) } };
+                return { ...base, handled: true, committed: false, error: reason, conflict: { code, decisionId, ...(meta.inputEventId ? { inputEventId: meta.inputEventId } : {}), ...(meta.branchId ? { branchId: meta.branchId } : {}), ...(meta.goalId ? { goalId: meta.goalId } : {}), ...(meta.expectedThreadSeq !== undefined ? { expectedThreadSeq: meta.expectedThreadSeq } : {}), reason, ...(currentThreadSeq !== undefined ? { currentThreadSeq } : {}), ...(stateBranchId ? { stateBranchId } : {}), ...(stateGoalId ? { stateGoalId } : {}) } };
               }
               transport.emitHostFrame({
                 type: "smart-todo:state-changed",
@@ -2406,6 +2489,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       // the SDK continuation gate only reads the native goal, so pause it
       // when Smart TODO state blocks execution; the SDK then suppresses
       // its own continuation. Resume stays an explicit owner action.
+      terminateOpenSummaryReceipts();
       try {
         const goalState = session.getGoalModeState();
         const runtime = session.goalRuntime as { pauseGoal?: () => Promise<unknown> } | undefined;
@@ -2418,6 +2502,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       // tool_execution_end is stale; drop it so get_state never restores
       // a wait from a dead run.
       waitToolStarts.clear();
+      terminateOpenSummaryReceipts();
     } else if (type === "auto_compaction_start") {
       recap.cancel();
     }
@@ -2454,13 +2539,15 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           };
           transport.emitHostFrame(waitingFrame);
         } else {
-          // Generation-bound end (SHOULD-FIX 25): an end only consumes a
-          // start from the CURRENT run generation. A delayed end from a
-          // previous run (its stack was cleared at settle) must not eat
-          // the new generation's start; stale entries are dropped first.
-          const live = (waitToolStarts.get(toolCallId) ?? []).filter((entry) => entry.runId === waitRunSeq);
-          const entry = live.shift();
-          if (live.length > 0) waitToolStarts.set(toolCallId, live);
+          // FIFO oldest-first (SHOULD-FIX 25): the SDK end frame carries
+          // no generation, so an end consumes the OLDEST pending start.
+          // The emitted frame preserves that start's originating runId,
+          // so a stale end from a previous run clears its own wait and
+          // never the new generation's start (the client matches on
+          // the frame's runId, not on the current generation).
+          const stack = waitToolStarts.get(toolCallId) ?? [];
+          const entry = stack.shift();
+          if (stack.length > 0) waitToolStarts.set(toolCallId, stack);
           else waitToolStarts.delete(toolCallId);
           const endedFrame: HostWaitToolFrame = {
             type: "host_wait_tool",
@@ -2495,8 +2582,12 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       if (type === "message_start" && typeof message === "object" && message !== null && "role" in message && message.role === "custom" && "customType" in message && message.customType === "smart-todo:complete" && "details" in message && message.details && typeof message.details === "object" && "smartTodoSummary" in message.details && message.details.smartTodoSummary && typeof message.details.smartTodoSummary === "object") {
         const marker = message.details.smartTodoSummary;
         if ("attemptId" in marker && typeof marker.attemptId === "string" && marker.attemptId) {
-          const hostRunId = `host-run-${waitRunSeq}-${acceptedSummaryReceipts.size}`;
-          acceptedSummaryReceipts.set(marker.attemptId, { hostRunId, ...("dispatchId" in marker && typeof marker.dispatchId === "string" ? { dispatchId: marker.dispatchId } : {}) });
+          // Shared dispatch identity: adopt the plugin-persisted runId
+          // from the marker when present so host, plugin and journal
+          // agree; only mint a host id when the marker carries none.
+          const markerRunId = "runId" in marker && typeof marker.runId === "string" && marker.runId.trim() ? marker.runId : undefined;
+          const hostRunId = markerRunId ?? `host-run-${waitRunSeq}-${acceptedSummaryReceipts.size}`;
+          acceptedSummaryReceipts.set(marker.attemptId, { hostRunId, generation: waitRunSeq, ...("dispatchId" in marker && typeof marker.dispatchId === "string" ? { dispatchId: marker.dispatchId } : {}) });
           writeSummaryReceipt({ kind: "accepted", attemptId: marker.attemptId, hostRunId, ...("dispatchId" in marker && typeof marker.dispatchId === "string" ? { dispatchId: marker.dispatchId } : {}) });
         }
       }
@@ -2512,13 +2603,52 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
     if (type === "message_end") {
       activePartial = undefined;
-      // Summary terminal receipt: the terminal final assistant message
-      // of an accepted summary run (stop, no tool calls, text).
+      // Summary terminal receipt: only receipts from THIS dispatch
+      // generation may terminate, and only a qualifying final (stop,
+      // no tool calls, non-empty text) completes them. Any other
+      // assistant ending (abort/error/empty/toolUse) fails them
+      // against their own generation instead of leaving them running.
       const message = "message" in frame ? frame.message : undefined;
-      if (acceptedSummaryReceipts.size > 0 && typeof message === "object" && message !== null && "role" in message && message.role === "assistant" && "stopReason" in message && message.stopReason === "stop" && "content" in message && Array.isArray(message.content) && !message.content.some((b) => typeof b === "object" && b !== null && "type" in b && b.type === "toolCall") && message.content.some((b) => typeof b === "object" && b !== null && "type" in b && b.type === "text" && "text" in b && typeof b.text === "string" && b.text.trim().length > 0)) {
+      const isAssistant = typeof message === "object" && message !== null && "role" in message && message.role === "assistant";
+      const messageText = isAssistant && "content" in message && Array.isArray(message.content)
+        ? message.content.filter((b): b is { type: string; text?: unknown } => typeof b === "object" && b !== null && "type" in b && b.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("").trim()
+        : "";
+      const qualifying = isAssistant && "stopReason" in message && message.stopReason === "stop" && messageText.length > 0
+        && "content" in message && Array.isArray(message.content) && !message.content.some((b) => typeof b === "object" && b !== null && "type" in b && b.type === "toolCall");
+      if (acceptedSummaryReceipts.size > 0 && isAssistant) {
+        const stopReason = "stopReason" in message && typeof message.stopReason === "string" ? message.stopReason : undefined;
+        const hasToolCall = "content" in message && Array.isArray(message.content) && message.content.some((b) => typeof b === "object" && b !== null && "type" in b && b.type === "toolCall");
+        // A tool-carrying / toolUse message is mid-run, not a terminal
+        // ending: the receipt stays open for the final text. Only
+        // abort/error/cancelled/length endings and empty stop finals
+        // terminate the receipt.
+        const terminalFailure = stopReason === "abort" || stopReason === "error" || stopReason === "cancelled" || stopReason === "length"
+          || (stopReason === "stop" && !hasToolCall && messageText.length === 0);
         for (const [attemptId, receipt] of [...acceptedSummaryReceipts]) {
+          if (receipt.generation !== waitRunSeq) continue;
+          if (!qualifying && !terminalFailure) continue;
           acceptedSummaryReceipts.delete(attemptId);
-          writeSummaryReceipt({ kind: "completed", attemptId, hostRunId: receipt.hostRunId, ...("messageId" in frame && typeof frame.messageId === "string" ? { finalMessageId: frame.messageId } : {}) });
+          if (!qualifying) {
+            writeSummaryReceipt({ kind: "failed", attemptId, hostRunId: receipt.hostRunId, ...(receipt.dispatchId ? { dispatchId: receipt.dispatchId } : {}) });
+            continue;
+          }
+          // Record the actual durable journal entry id: the RPC
+          // frame.messageId is an ephemeral `msg-N` stamp, never the
+          // journal id recovery searches by. Match the newest journalled
+          // assistant entry with this exact text; fall back to the frame
+          // id only when the journal has not yet exposed the entry.
+          let finalMessageId: string | undefined;
+          try {
+            const entries = sessionManager.getEntries() as Array<{ type?: unknown; id?: unknown; message?: unknown }>;
+            for (let i = entries.length - 1; i >= 0; i--) {
+              const entry = entries[i];
+              if (entry?.type !== "message" || !entry.message || typeof entry.message !== "object" || !("role" in entry.message) || entry.message.role !== "assistant" || typeof entry.id !== "string") continue;
+              const entryContent = "content" in entry.message ? entry.message.content : undefined;
+              const entryText = typeof entryContent === "string" ? entryContent.trim() : Array.isArray(entryContent) ? entryContent.filter((b): b is { type: string; text?: unknown } => typeof b === "object" && b !== null && "type" in b && b.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("").trim() : "";
+              if (entryText === messageText && messageText.length > 0) { finalMessageId = entry.id; break; }
+            }
+          } catch { /* journal lookup unavailable: fall through */ }
+          writeSummaryReceipt({ kind: "completed", attemptId, hostRunId: receipt.hostRunId, ...(receipt.dispatchId ? { dispatchId: receipt.dispatchId } : {}), ...(finalMessageId ? { finalMessageId } : "messageId" in frame && typeof frame.messageId === "string" ? { finalMessageId: frame.messageId } : {}) });
         }
       }
       // Smart TODO v2: a settled assistant message may be the async
@@ -2577,7 +2707,10 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
         && typeof response.id === "string") {
         const admission = queuedAdmissions.get(response.id);
         if (admission) {
-          queuedAdmissions.delete(response.id);
+          // Retain the admission after the SDK response (BLOCKER 17):
+          // removal by queueId must still find it. It is dropped on
+          // removal, or when a failed admission never entered the queue.
+          if (response.success !== true) queuedAdmissions.delete(response.id);
           transport.emitHostFrame({
             type: "queued_message_status",
             kind: admission.kind,

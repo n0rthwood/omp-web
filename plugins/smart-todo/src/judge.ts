@@ -1173,6 +1173,7 @@ export function parseJudgeOutput(kind: JudgeKind, text: string, materials: Judge
 			}
 			output.achieved = parsed.achieved;
 			output.method_ok = parsed.method_ok;
+			output.methodOk = parsed.method_ok;
 		}
 		if (kind === "stop") {
 			if (typeof parsed.verdict !== "string" || !["done", "continue", "owner"].includes(parsed.verdict)) {

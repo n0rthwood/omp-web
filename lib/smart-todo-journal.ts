@@ -14,9 +14,11 @@
 // separately, so a draft-only session (no committed state / t0 yet)
 // still renders.
 
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { open, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { readStoreForBranch } from "../plugins/smart-todo/src/store";
+import { readStoreForBranch, smartTodoDir } from "../plugins/smart-todo/src/store";
 
 const STATE = "smart-todo-state";
 const SWITCH = "smart-todo-switch";
@@ -85,15 +87,35 @@ function readStoreSnapshot(sessionId: string, branchId?: string): { verdicts?: u
       archived.completed += node.archived?.completed ?? 0;
       archived.dropped += node.archived?.dropped ?? 0;
     }
+    // Without a real branch identity the store read is unscoped: never
+    // adopt its materialized state (it may belong to another branch).
+    // History aggregates are best-effort panel data; the state is not.
+    const state = branchId && stored.snapshot.state ? stored.snapshot.state : undefined;
     return {
       verdicts: stored.snapshot.verdicts as unknown[],
       totals: { nodes: stored.snapshot.totals.nodes, verdicts: stored.snapshot.totals.verdicts, decisions: stored.snapshot.totals.decisions, requirements: stored.snapshot.totals.requirements },
       archived,
-      ...(stored.snapshot.state ? { state: stored.snapshot.state } : {}),
+      ...(state ? { state } : {}),
     };
   } catch {
     return undefined;
   }
+}
+
+/** Fingerprint of the durable store for a journal file: the cache must
+ *  invalidate when the authoritative store changes even if the journal
+ *  file itself is untouched. */
+function storeFingerprint(filePath: string): string {
+  const sessionId = /_([0-9a-f-]{36})\.jsonl$/i.exec(basename(filePath))?.[1] ?? basename(filePath).replace(/\.jsonl$/i, "");
+  const dir = smartTodoDir(sessionId, process.env.SMART_TODO_STORE_DIR?.trim() || undefined);
+  const parts: string[] = [];
+  for (const name of ["events.jsonl", "snapshot.json", "checkpoint.json"]) {
+    try {
+      const info = statSync(join(dir, name));
+      parts.push(`${name}:${info.mtimeMs}:${info.size}`);
+    } catch { /* absent store file contributes nothing */ }
+  }
+  return parts.join("|");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -157,8 +179,11 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   const seenNodes = new Set<string>();
   let totalDecisions = 0;
   let totalRequirements = 0;
+  let hitReset = false;
   for await (const line of linesBackward(filePath, size)) {
-    if (!found && line.subarray(0, RESET_PREFIX.length).equals(RESET_PREFIX)) break;
+    // A reset boundary clears the map: nothing older than it belongs
+    // to the current state, whether or not a post-reset state exists.
+    if (line.subarray(0, RESET_PREFIX.length).equals(RESET_PREFIX)) { hitReset = true; break; }
     if (!line.subarray(0, CUSTOM_PREFIX.length).equals(CUSTOM_PREFIX)) continue;
     // `customType` is the second key the SDK writes: decide on the head alone.
     const head = line.subarray(0, 96).toString("utf8");
@@ -248,6 +273,11 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   }
   if (switched === false) return { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() };
   if (!found) snapshot.running = [];
+  // Reset-aware recovery (BLOCKER 20): a reset boundary with no
+  // post-reset journal state means the map was cleared. The durable
+  // store holds only pre-reset revisions, so it must never resurrect
+  // the cleared state or its history.
+  if (hitReset && !found) return { ...snapshot, state: null, onboarding: undefined, onboardingUpdatedAt: undefined };
   // Archived counts + totals from the newest state (history verdicts come
   // from every scanned snapshot, newest first).
   const newest = snapshot.state;
@@ -280,7 +310,10 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
     // durable state.
     const journalRevision = isRecord(snapshot.state) && typeof snapshot.state.revision === "number" ? snapshot.state.revision : -1;
     const storeRevision = isRecord(stored.state) && typeof stored.state.revision === "number" ? stored.state.revision : -1;
-    if (stored.state && storeRevision > journalRevision) snapshot.state = stored.state;
+    // Adopt the store state only for the requested branch: a stored
+    // state carrying a different branch identity is another branch's.
+    const storedBranch = isRecord(stored.state) && typeof stored.state.branchId === "string" ? stored.state.branchId : undefined;
+    if (stored.state && storeRevision > journalRevision && (!branchId || !storedBranch || storedBranch === branchId)) snapshot.state = stored.state;
     if (stored.verdicts?.length) {
       const known = new Set(snapshot.history.verdicts.map((v) => (isRecord(v) ? v.id : undefined)));
       snapshot.history.verdicts = [...stored.verdicts.filter((v) => !(isRecord(v) && known.has(v.id))), ...snapshot.history.verdicts];
@@ -292,7 +325,7 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   return snapshot;
 }
 
-const cache = new Map<string, { mtimeMs: number; size: number; snapshot: SmartTodoJournalSnapshot }>();
+const cache = new Map<string, { mtimeMs: number; size: number; storeKey: string; snapshot: SmartTodoJournalSnapshot }>();
 
 /**
  * The newest Smart TODO state of a session journal, memoized on the file's
@@ -308,11 +341,12 @@ export async function readNewestSmartTodo(filePath: string, options?: { branchId
     return null;
   }
   const branchKey = options?.branchId ?? "";
+  const storeKey = storeFingerprint(filePath);
   const hit = cache.get(`${filePath}\0${branchKey}`);
-  if (hit && hit.mtimeMs === info.mtimeMs && hit.size === info.size) return hit.snapshot;
+  if (hit && hit.mtimeMs === info.mtimeMs && hit.size === info.size && hit.storeKey === storeKey) return hit.snapshot;
   const snapshot = await scan(filePath, info.size, options?.branchId);
   cache.delete(`${filePath}\0${branchKey}`);
-  cache.set(`${filePath}\0${branchKey}`, { mtimeMs: info.mtimeMs, size: info.size, snapshot });
+  cache.set(`${filePath}\0${branchKey}`, { mtimeMs: info.mtimeMs, size: info.size, storeKey, snapshot });
   while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value as string);
   return snapshot;
 }

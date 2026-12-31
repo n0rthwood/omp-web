@@ -314,9 +314,10 @@ export function goalStart(prev: SmartTodoGoalDraft | null, params: OnboardingOpP
 		return failOp("goal_start", ctx, prev, "goal_start 需要 owner 的明确启动意图（真实 owner 输入事件）", true);
 	}
 	// Operation-specific intent (BLOCKER 15): the cited event must
-	// actually request a goal start (or contain the goal text, as the
-	// slash path records it); an unrelated applied message is not authority.
-	if (ctx.ownerEvent?.text && !isGoalStartIntent(ctx.ownerEvent.text, params.goalText)) {
+	// actually request a goal start; an unrelated applied message is not
+	// authority. Authenticated slash/UI events (kind "ui") are the owner
+	// typing the command itself, so they need no free-text intent match.
+	if (ctx.ownerEvent?.text && ctx.ownerEvent.kind !== "ui" && !isGoalStartIntent(ctx.ownerEvent.text)) {
 		return failOp("goal_start", ctx, prev, "goal_start 拒绝：引用的 owner 事件不是启动意图（无关消息不能授权开新草案）", true);
 	}
 	if (isDraftActive(prev)) {
@@ -680,7 +681,7 @@ export function goalCancel(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 	if (!hasOwnerEvidence(ctx)) {
 		return failOp("goal_cancel", ctx, prev, "goal_cancel 需要 owner 指令（真实 owner 输入事件）", true);
 	}
-	if (ctx.ownerEvent?.text && !isCancelIntent(ctx.ownerEvent.text)) {
+	if (ctx.ownerEvent?.text && ctx.ownerEvent.kind !== "ui" && !isCancelIntent(ctx.ownerEvent.text)) {
 		return failOp("goal_cancel", ctx, prev, "goal_cancel 拒绝：引用的 owner 事件不是取消意图", true);
 	}
 	if (prev.status === "draft_cancelled") return okOp("goal_cancel", ctx, clone(prev), "already cancelled (idempotent)");

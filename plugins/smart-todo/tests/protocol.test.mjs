@@ -23,6 +23,32 @@ test("emptyVersions starts every counter at zero and bumpVersion increments only
 });
 
 // ---------------------------------------------------------------------------
+// Owner intent (BLOCKER 15)
+// ---------------------------------------------------------------------------
+
+test("isGoalStartIntent: affirmative markers only; negation and containment never authorize", () => {
+	assert.equal(P.isGoalStartIntent("把这个作为 goal 启动 smart todo"), true);
+	assert.equal(P.isGoalStartIntent("启动"), true);
+	assert.equal(P.isGoalStartIntent("请把以下作为 goal 启动: Ship it"), true);
+	assert.equal(P.isGoalStartIntent("不要启动"), false);
+	assert.equal(P.isGoalStartIntent("别启动 smart todo"), false);
+	assert.equal(P.isGoalStartIntent("先不启动这个"), false);
+	assert.equal(P.isGoalStartIntent("do not start smart todo"), false);
+	assert.equal(P.isGoalStartIntent("don't start"), false);
+	// Caller-chosen goal text contained in an unrelated message is not intent.
+	assert.equal(P.isGoalStartIntent("Ship the Jetson port", "Ship the Jetson port"), false);
+	assert.equal(P.isGoalStartIntent("今天天气怎么样", "天气"), false);
+	assert.equal(P.isGoalStartIntent("启动吗？"), false);
+});
+
+test("isCancelIntent: negated cancellation is not a cancellation", () => {
+	assert.equal(P.isCancelIntent("取消这个草案"), true);
+	assert.equal(P.isCancelIntent("不要继续"), true);
+	assert.equal(P.isCancelIntent("不要取消"), false);
+	assert.equal(P.isCancelIntent("别 cancel"), false);
+});
+
+// ---------------------------------------------------------------------------
 // goalVerification (acceptance 1, 2, 4)
 // ---------------------------------------------------------------------------
 
@@ -467,4 +493,12 @@ test("TRANSITION_TABLE covers onboarding, completion, control, blocked and quies
 	assert.ok(has("any", "quiescent"));
 	assert.ok(has("blocked", "waiting_judge"));
 	assert.ok(rows.every((r) => r.from && r.event && r.action && r.to));
+});
+
+test("goalVerification: waiver bound to a stale subject revision does not waive (review4 #13)", () => {
+	const waiver = { sourceOwnerMessageId: "m-1", action: "waive", scope: ["r1"], version: 1, subjectRevision: 1 };
+	const stale = P.goalVerification({ requirements: [{ ...req("r1"), subjectRevision: 2, waiver }], verifications: [], goalVersion: 1, evidenceVersion: 1 });
+	assert.deepEqual(stale.missing, ["r1"], "changed subject makes the old waiver stale");
+	const current = P.goalVerification({ requirements: [{ ...req("r1"), subjectRevision: 1, waiver }], verifications: [], goalVersion: 1, evidenceVersion: 1 });
+	assert.equal(current.coverage.notApplicable, 1);
 });

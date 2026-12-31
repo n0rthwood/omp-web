@@ -634,7 +634,7 @@ test("ledger verdict applies per item: add, modify, waive, answers", () => {
 	]);
 	assert.deepEqual(req(state, "R3"), {
 		id: "R3", text: "Stable for 24 h", quote: "it has to run all day", source: { kind: "owner_message", ref: "m1", seq: state.seq },
-		origin: "judge", status: "open", ownerCheck: true,
+		origin: "judge", status: "open", ownerCheck: true, subjectRevision: 1,
 	});
 	assert.equal(req(state, "R1").quote, "the Orin");
 	assert.equal(req(state, "R2").status, "waived");
@@ -1334,3 +1334,76 @@ test("owner items normalize `from` into requirement bindings, distinct per requi
 	assert.equal(judged.state.decisions[0].nodeId, "t2");
 });
 
+
+test("provisional stop/acceptance findings stay separate and final retracts them (review4 #8)", () => {
+	const state = tree();
+	const provisional = verdict(state, "stop", { verdict: "continue", complete: false, provisional: true, reasoning: "r", gaps: [{ title: "Fix the gap", purpose: "p", from: "R1" }], decisions: [{ question: "Approve?", why: "w", from: "R1" }] }, { judgementId: "j-prov" });
+	assert.equal(provisional.state.nodes.length, state.nodes.length, "provisional creates no authoritative gap node");
+	assert.equal(provisional.state.decisions.length, state.decisions.length, "provisional creates no authoritative decision");
+	assert.equal(provisional.state.provisionalFindings.length, 2, "findings are stored provisionally");
+	// Final retracts the gap and keeps only a different decision.
+	const final = verdict(provisional.state, "stop", { verdict: "owner", complete: true, reasoning: "r", gaps: [], decisions: [{ question: "Other?", why: "w", from: "R2" }] }, { judgementId: "j-prov" });
+	assert.equal(final.state.nodes.length, state.nodes.length, "retracted gap never lands");
+	assert.equal(final.state.decisions.length, 1, "only the final decision lands");
+	assert.equal(final.state.decisions[0].question, "Other?");
+	assert.equal(final.state.provisionalFindings.length, 0, "final supersedes the provisional bucket");
+	// Provisional acceptance likewise.
+	const accProv = verdict(state, "acceptance", { achieved: false, complete: false, provisional: true, reasoning: "r", gaps: [{ title: "Do it", purpose: "p" }], owners: [{ question: "Q?", why: "w" }] }, { subject: "t2", judgementId: "j-acc" });
+	assert.equal(accProv.state.nodes.length, state.nodes.length);
+	assert.equal(accProv.state.decisions.length, state.decisions.length);
+	const accFinal = verdict(accProv.state, "acceptance", { achieved: true, complete: true, reasoning: "done", gaps: [] }, { subject: "t2", judgementId: "j-acc" });
+	assert.equal(accFinal.state.provisionalFindings.length, 0);
+});
+
+test("acceptance with owners[] does not duplicate the legacy owner field (review4 #12)", () => {
+	const state = tree();
+	const judged = verdict(state, "acceptance", { achieved: false, reasoning: "r", gaps: [], owner: { question: "Approve?", why: "w" }, owners: [{ question: "Approve?", why: "w", from: "R1" }] }, { subject: "t2" });
+	assert.equal(judged.state.decisions.length, 1, "one owner question yields one decision");
+	assert.equal(judged.state.decisions[0].requirementId, "R1");
+	// Legacy-only still works.
+	const legacy = verdict(state, "acceptance", { achieved: false, reasoning: "r", gaps: [], owner: { question: "Solo?", why: "w" } }, { subject: "t2" });
+	assert.equal(legacy.state.decisions.length, 1);
+});
+
+test("changing a requirement clears its waiver; waiver binds to subject revision (review4 #13)", () => {
+	let state = tree();
+	state = user(state, { op: "req_waive", id: "R2", ownerMessageId: "om-1" });
+	assert.equal(req(state, "R2").status, "waived");
+	assert.equal(req(state, "R2").waiver.subjectRevision, 1);
+	state = user(state, { op: "req_edit", id: "R2", text: "Results must match within 1%" });
+	assert.equal(req(state, "R2").status, "open", "restated requirement reopens");
+	assert.equal(req(state, "R2").waiver, undefined, "waiver cleared on subject change");
+	assert.equal(req(state, "R2").subjectRevision, 2);
+	assert.equal(state.verifications.some((v) => v.requirementId === "R2" && v.status === "waived"), false, "waived verification removed");
+	// Ledger modify clears too.
+	let s2 = tree();
+	s2 = user(s2, { op: "req_waive", id: "R2", ownerMessageId: "om-1" });
+	const modified = verdict(s2, "ledger", { modify: [{ id: "R2", text: "New parity bar", quote: "new bar" }], reasoning: "r" });
+	assert.equal(req(modified.state, "R2").status, "open");
+	assert.equal(req(modified.state, "R2").waiver, undefined);
+});
+
+test("ledger waive requires waiver intent and verbatim quote in the cited input (review4 #13)", () => {
+	const state = tree();
+	const neutral = mutateInternal(state, { op: "input", eventId: "in-neutral", text: "parity no longer matters is not what I said", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
+	// Quote not verbatim in the cited input -> dropped.
+	const badQuote = verdict(neutral, "ledger", { waive: [{ id: "R2", quote: "forget about parity", inputEventId: "in-neutral" }], reasoning: "r" });
+	assert.equal(req(badQuote.state, "R2").status, "open");
+	// Verbatim quote but names a different requirement -> dropped.
+	const wrongReq = mutateInternal(state, { op: "input", eventId: "in-r1", text: "waive R1 please", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
+	const wrong = verdict(wrongReq, "ledger", { waive: [{ id: "R2", quote: "waive R1 please", inputEventId: "in-r1" }], reasoning: "r" });
+	assert.equal(req(wrong.state, "R2").status, "open", "waiving R1 does not waive R2");
+	// Verbatim + intent -> waived, bound to subject revision.
+	const good = mutateInternal(state, { op: "input", eventId: "in-good", text: "waive R2, parity no longer matters", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
+	const waived = verdict(good, "ledger", { waive: [{ id: "R2", quote: "waive R2, parity no longer matters", inputEventId: "in-good" }], reasoning: "r" });
+	assert.equal(req(waived.state, "R2").status, "waived");
+	assert.equal(req(waived.state, "R2").waiver.subjectRevision, 1);
+});
+
+test("ledger answers record the applied input text, never judge paraphrase (review4 #12)", () => {
+	let state = agent(tree(), { op: "owner", question: "Is FP16 acceptable?", why: "trade-off" });
+	state = mutateInternal(state, { op: "input", eventId: "in-ans", text: "FP16 is fine for now", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
+	const result = verdict(state, "ledger", { answers: [{ decisionId: "d1", answer: "JUDGE PARAPHRASE", quote: "FP16 is fine for now", inputEventId: "in-ans" }], reasoning: "r" });
+	assert.equal(decision(result.state, "d1").thread.at(-1).text, "FP16 is fine for now");
+	assert.equal(decision(result.state, "d1").answer, "FP16 is fine for now");
+});

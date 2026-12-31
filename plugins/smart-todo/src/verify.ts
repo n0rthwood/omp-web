@@ -39,6 +39,7 @@ export function hasValidWaiver(_state: SmartTodoState, requirement: SmartTodoReq
 		&& waiver.action.trim() !== ""
 		&& waiver.scope.includes(requirement.id)
 		&& Number.isInteger(waiver.version) && waiver.version >= 1
+		&& (waiver.subjectRevision === undefined || (requirement.subjectRevision !== undefined && waiver.subjectRevision === requirement.subjectRevision))
 		&& requirement.status === "waived";
 }
 
@@ -163,7 +164,8 @@ export function coverageOf(state: SmartTodoState, opts: {
 		requirements: state.requirements.map((r) => ({
 			requirementId: r.id,
 			kind: r.kind ?? "deliverable",
-			requirementVersion: r.waiver ? r.waiver.version : state.versions.requirementVersion,
+			requirementVersion: state.versions.requirementVersion,
+			subjectRevision: r.subjectRevision ?? 1,
 			...(r.waiver ? { waiver: r.waiver } : {}),
 		})),
 		verifications: state.verifications,

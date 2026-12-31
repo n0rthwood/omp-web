@@ -130,7 +130,9 @@ test("a question that fails removes only itself: the others decide, and the fail
 	assert.match(shown, / {2}M3 failed/);
 	assert.match(shown, /judge \d+ calls · model/);
 	assert.match(shown, /by question type:/);
-	assert.equal(f.state().nodes.some((n) => n.title === "Compare the results on both boards" && n.status === "proposed"), true);
+	// Incomplete (M3 failed): the gap stays provisional, no authoritative node.
+	assert.equal(f.state().nodes.some((n) => n.title === "Compare the results on both boards"), false);
+	assert.equal(f.state().provisionalFindings.some((x) => x.type === "gap" && x.raw.title === "Compare the results on both boards"), true);
 });
 
 test("every question failed: the deterministic check decides", async () => {
@@ -144,7 +146,7 @@ test("budget: answered questions say done at 25 s → the session settles; a lat
 	const held = Promise.withResolvers();
 	const f = await session({ answers: { M7: () => held.promise } });
 	assert.equal(await budgetOut(f), undefined, "decided on what was answered");
-	assert.match(stopVerdicts(f)[0].conclusion, /^done/);
+	assert.match(stopVerdicts(f)[0].conclusion, /^provisional done/);
 	assert.match(f.state().verdicts.at(-1).reasoning, /1 still running \(M7\)/);
 	await settle(f);
 	const before = f.sent.length;
@@ -156,7 +158,7 @@ test("budget: answered questions say done at 25 s → the session settles; a lat
 	assert.match(sent[0].payload.content, /Do not stop yet/);
 	assert.match(sent[0].payload.content, /never checked for parity/);
 	assert.equal(f.state().nodes.some((n) => n.title === "Compare the results on both boards" && n.status === "proposed"), true);
-	assert.deepEqual(stopVerdicts(f).map((v) => v.conclusion.split(/[: ]/)[0]), ["done", "continue"]);
+	assert.deepEqual(stopVerdicts(f).map((v) => v.conclusion.split(/[: ]/)[0]), ["provisional", "continue"]);
 	assert.equal(f.spend().timing.judgement.n, 1, "one judgement, timed as a whole");
 });
 
