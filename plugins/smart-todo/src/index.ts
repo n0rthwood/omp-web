@@ -1233,6 +1233,42 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (id) terminalizeObligation(ctx, id, "acceptance", "node_closed");
 			return true;
 		}
+		/** #218-2 (B1a): rebind a persisted obligation's report identity to
+		 *  the node's NEWEST report. A record bound to a SUPERSEDED report
+		 *  would strand: the re-derived judgement binds to the newest
+		 *  report, so the reportId-keyed lookup never finds the old record
+		 *  and its success settles nothing (the pending record then blocks
+		 *  the completion gate forever). The reducer's obligation op has no
+		 *  update action and state.ts is frozen for this wave, so this is
+		 *  the same direct-save shape rearmObligation already uses for
+		 *  reportId rebinding — status/retryCount/attempts are untouched. */
+		function migrateObligationReport(ctx: ExtensionContext, id: string, reportId: string, reportVersion: number | undefined): void {
+			if (!state) return;
+			const target = state.obligations.find((o) => o.id === id);
+			if (!target || target.reportId === reportId) return;
+			try {
+				save(ctx, { ...state, obligations: state.obligations.map((o) => o.id === id ? { ...o, reportId, ...(reportVersion !== undefined ? { reportVersion } : {}) } : o), revision: state.revision + 1 });
+			} catch { /* the record stays bound; the retry chain re-derives */ }
+		}
+		/** #218-2 (B1a): resolve the live pending obligation for a subject
+		 *  whose judgement is bound to `reportId`, migrating a record still
+		 *  bound to a superseded report identity FIRST. Judgements
+		 *  re-derive their source-report binding from the durable store at
+		 *  dispatch time (durableReportIdentities), while a record persisted
+		 *  during an earlier round carries the identity of the report that
+		 *  was newest THEN — without the migration the lookup misses and the
+		 *  record strands. Mechanism chosen for #218-2: migrate the
+		 *  persisted record to the newest report identity (rather than
+		 *  terminalize-and-resettle-by-subjectKey), so the success path's
+		 *  reportId-keyed finishObligation settles the same record. */
+		function resolveObligationId(ctx: ExtensionContext, kind: Parameters<typeof bindDependencies>[0], subjectId: string, reportId: string | undefined, subjectKey: string | undefined, reportVersion: number | undefined): string | undefined {
+			const found = pendingObligationId(ctx, kind, subjectId, reportId, subjectKey);
+			if (found || !reportId || !state) return found;
+			const superseded = state.obligations.find((o) => o.kind === kind && o.status === "pending" && (o as unknown as ObligationSubject).subjectKey === subjectKey && o.reportId !== undefined && o.reportId !== reportId);
+			if (!superseded) return undefined;
+			migrateObligationReport(ctx, superseded.id, reportId, reportVersion);
+			return pendingObligationId(ctx, kind, subjectId, reportId, subjectKey);
+		}
 		/** Re-arm the subject's one working record for its next retry
 		 *  (Review6 B5/B6): status back to pending with the next
 		 *  retryCount, attempts charged, and dependencies rebound to
@@ -1432,7 +1468,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// id+version bound here and the fresh() newest-report
 					// check below stale exactly the superseded same-node
 					// case the review describes.
-					obligationId ??= pendingObligationId(ctx, "triage", nodeId, sourceReport?.reportId, triageSubject.subjectKey);
+					// #218-2 (B1a): a record persisted for a superseded report
+					// is migrated to the newest report identity instead of
+					// stranding (see resolveObligationId).
+					obligationId ??= resolveObligationId(ctx, "triage", nodeId, sourceReport?.reportId, triageSubject.subjectKey, sourceReport?.version);
 					return state && running() ? triageMaterials(state, nodeId, candidates, full()) : undefined;
 				},
 				fresh: () => {
@@ -1487,7 +1526,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				run: async (signal, info) => {
 					const view = obligationViewOf(ctx);
 					bound = state && view ? bindDependencies("acceptance", view) : undefined;
-					obligationId ??= pendingObligationId(ctx, "acceptance", nodeId, acceptanceSubject.reportId, acceptanceSubject.subjectKey);
+					// #218-2 (B1a) twin: the same supersede migration applies
+					// to acceptance records (a re-committed report supersedes
+					// the identity an earlier round persisted against).
+					obligationId ??= resolveObligationId(ctx, "acceptance", nodeId, acceptanceSubject.reportId, acceptanceSubject.subjectKey, acceptanceSubject.reportVersion);
 					if (!delivery) return { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
 					const run = judge(delivery, signal, info, "acceptance");
 					return judgementResult(run, await run.done, "acceptance");
