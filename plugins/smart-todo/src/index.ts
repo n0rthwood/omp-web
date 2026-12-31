@@ -611,6 +611,19 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		/** `child:fingerprint` of copies the map could not store: said once. */
 		const lostSeen = new Set<string>();
 		const fullReports = new Map<string, string>();
+		/** #218-10 (B1e) / #220-4: dispatch-generation stamps. A jobs
+		 *  binding is stamped with the goalId it was written under; a
+		 *  task tool call is stamped by its toolCallId. A binding or a
+		 *  task result whose stamp no longer matches the current goalId
+		 *  belongs to a replaced generation: the late delivery/result is
+		 *  voided (stale binding deleted, journal note) instead of
+		 *  landing on the new goal's same-named nodes. The binding map
+		 *  is cleared by goal replacement (its bindings die with the
+		 *  jobs map) and re-stamped at rebuild hydration; the toolCallId
+		 *  map survives a replacement — a late result's stamp must
+		 *  outlive the isolation that voids it. */
+		const dispatchGenerations = new Map<string, string>();
+		const taskCallGenerations = new Map<string, string>();
 
 		// v3 onboarding / input / completion (design 2A, 4-7, A.1-A.7).
 		let onboardingDraft: SmartTodoGoalDraft | null = null;
@@ -768,7 +781,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		function persistDispatch(ctx: ExtensionContext) {
 			for (const record of [jobs, captured]) {
 				const ids = Object.keys(record);
-				for (const id of ids.slice(0, Math.max(0, ids.length - MAX_JOBS))) delete record[id];
+				// #218-10 (B1e): a trimmed binding takes its generation
+				// stamp with it — the stamp never outlives the binding.
+				for (const id of ids.slice(0, Math.max(0, ids.length - MAX_JOBS))) { delete record[id]; dispatchGenerations.delete(id); }
 			}
 			// A copy: an in-memory journal keeps the object it is given.
 			pi.appendEntry(DISPATCH, { jobs: { ...jobs }, done: Object.fromEntries(Object.entries(captured).map(([id, row]) => [id, { ...row }])) });
@@ -801,6 +816,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			endAcceptanceRunMarkers(ctx);
 			jobs = {};
 			captured = {};
+			// #218-10 (B1e): the binding stamps die with the bindings.
+			// taskCallGenerations deliberately SURVIVES the replacement:
+			// a late tool result's stamp must outlive the isolation that
+			// voids it (the map is bounded by trimming and every stamp is
+			// deleted at its result).
+			dispatchGenerations.clear();
 			finishedSeen.clear();
 			lostSeen.clear();
 			fullReports.clear();
@@ -1427,6 +1448,38 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  key changed) or the state is gone. The settle guards void the
 		 *  judgement with this instead of re-arming or landing it. */
 		const generationLost = (bornAt: number, bornGoal: string) => state === undefined || bornAt !== epoch || goalKey(state) !== bornGoal;
+		/** #218-10 (B1e) / #220-4: stamp a jobs binding with the goal
+		 *  identity it was written under. A binding written without a
+		 *  goal identity carries no stamp — there is nothing to
+		 *  validate against. */
+		function stampDispatchGeneration(key: string): void {
+			if (state?.goalId !== undefined) dispatchGenerations.set(key, state.goalId);
+		}
+		/** #218-10 (B1e) / #220-4: stamp a task tool call's toolCallId
+		 *  with the goal it was dispatched under, bounded like the
+		 *  dispatch bookkeeping (the oldest stamps go first). */
+		function stampTaskCallGeneration(toolCallId: string): void {
+			if (state?.goalId === undefined) return;
+			taskCallGenerations.set(toolCallId, state.goalId);
+			if (taskCallGenerations.size > MAX_JOBS) {
+				for (const key of [...taskCallGenerations.keys()].slice(0, taskCallGenerations.size - MAX_JOBS)) taskCallGenerations.delete(key);
+			}
+		}
+		/** #218-10 (B1e): true when the resolved dispatch key is stamped
+		 *  with a generation the current state no longer belongs to —
+		 *  the binding survived a replacement it should not have (a
+		 *  journal/branch desync): delete the stale binding, journal
+		 *  the void, and the delivery is ignored instead of landing on
+		 *  the new goal's same-named node. */
+		function voidedDispatchGeneration(id: string): boolean {
+			const stamp = dispatchGenerations.get(id);
+			if (stamp === undefined || state?.goalId === undefined || stamp === state.goalId) return false;
+			const node = jobs[id];
+			delete jobs[id];
+			dispatchGenerations.delete(id);
+			try { pi.appendEntry("smart-todo-voided-dispatch", { key: id, ...(node !== undefined ? { node } : {}), goalId: stamp, currentGoalId: state.goalId, at: nowIso() }); } catch { /* audit is advisory */ }
+			return true;
+		}
 		function ledgerJob(ctx: ExtensionContext, owner: Parameters<typeof ledgerMaterials>[1] & { ownerInputEventId?: string; ownerMessageId?: string }): JudgeJob & { source: { kind: "goal" | "owner_message" }; tag(result: JudgeResult): JudgeResult } {
 			const born = epoch;
 			const key = state ? goalKey(state) : "";
@@ -4303,10 +4356,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 			// A migrated v2 snapshot has the same revision but a different shape:
 			// force the next save to persist the v3 form instead of deduping it away.
-			persistedRevision = restored.migrated ? undefined : state?.revision;
-			jobs = restored.jobs;
-			captured = restored.done;
-			human = restored.human;
+		persistedRevision = restored.migrated ? undefined : state?.revision;
+		jobs = restored.jobs;
+		captured = restored.done;
+		// #218-10 (B1e): the hydrated bindings belong to the restored
+		// state's generation — a late delivery is only honoured while
+		// the goal identity still matches the stamp.
+		dispatchGenerations.clear();
+		const hydratedGoalId = state?.goalId;
+		if (hydratedGoalId !== undefined) for (const key of Object.keys(jobs)) dispatchGenerations.set(key, hydratedGoalId);
+		human = restored.human;
 			planMode = restored.plan;
 			planSeen = planEntry(ctx)?.key;
 			// Accounting is per session, not per branch. Rewinding or clearing the
@@ -4918,6 +4977,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// fed into the authoritative invalidation workflow —
 				// never silently archived.
 				const id = dispatchKeyFor(delivery.ids);
+				// #218-10 (B1e): a binding stamped with a replaced
+				// generation is void counterevidence too.
+				if (id !== undefined && voidedDispatchGeneration(id)) return undefined;
 				const nodeId = id ? (jobs[id] ?? captured[id]?.node) : undefined;
 				const body = delivery.output?.trim() ?? "";
 				if (id && nodeId && body) {
@@ -4933,6 +4995,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 			const id = dispatchKeyFor(delivery.ids);
 			if (id === undefined) return undefined;
+			// #218-10 (B1e): a binding stamped with a replaced generation
+			// is void — the delivery never lands on the new goal's
+			// same-named node.
+			if (voidedDispatchGeneration(id)) return undefined;
 			const prior = captured[id];
 			const nodeId = jobs[id] ?? prior?.node;
 			if (nodeId === undefined) return undefined;
@@ -4967,6 +5033,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				return { note: stored.note, must: true };
 			}
 			delete jobs[id];
+			dispatchGenerations.delete(id);
 			finishedSeen.delete(id);
 			captured[id] = { node: nodeId, state: stored.kind, hash };
 			waitNudges = 0;
@@ -4981,6 +5048,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			for (const [id, node] of Object.entries(jobs)) {
 				if (node !== nodeId || host?.running.has(id)) continue;
 				delete jobs[id];
+				dispatchGenerations.delete(id);
 				finishedSeen.delete(id);
 				captured[id] = { node, state: "stored", hash: "filed" };
 				changed = true;
@@ -5029,7 +5097,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			return bound;
 		}
 
-		function onTaskCall(ctx: ExtensionContext, input: unknown) {
+		function onTaskCall(ctx: ExtensionContext, input: unknown, toolCallId?: string) {
+			// #218-10 (B1e) / #220-4: stamp the call's generation BEFORE
+			// any gate — the tool_result reconstruction path (boundNodes
+			// matches assignment markers against CURRENT nodes and
+			// ignores jobs) must be able to void a result whose dispatch
+			// predates a goal replacement.
+			if (toolCallId !== undefined) stampTaskCallGeneration(toolCallId);
 			// Degraded persistence blocks irreversible dispatch (BLOCKER 20):
 			// a bound child whose report cannot be durably recorded must
 			// not be launched as if it were.
@@ -5069,6 +5143,22 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// gate: each bound output is recorded raw-first below and
 			// retained as counterevidence (BLOCKER 22).
 			if (!state) return undefined;
+			// #218-10 (B1e) / #220-4: a task result whose dispatch predates
+			// a goal replacement is VOID — boundNodes below matches the
+			// OLD assignment's markers against the NEW goal's same-named
+			// nodes (it ignores jobs), so a voided generation's result
+			// would be stored on nodes it was never dispatched for.
+			// Reject, journal the note, and drop the stamp with the
+			// result it guarded.
+			if (event.toolCallId !== undefined) {
+				const stamp = taskCallGenerations.get(event.toolCallId);
+				if (stamp !== undefined && state.goalId !== undefined && stamp !== state.goalId) {
+					taskCallGenerations.delete(event.toolCallId);
+					try { pi.appendEntry("smart-todo-voided-dispatch", { toolCallId: event.toolCallId, goalId: stamp, currentGoalId: state.goalId, at: nowIso() }); } catch { /* audit is advisory */ }
+					return undefined;
+				}
+				taskCallGenerations.delete(event.toolCallId);
+			}
 			const bound = boundNodes(event.input);
 			const notes: string[] = [];
 			// Dispatches the map could not record (it was full at the call).
@@ -5147,11 +5237,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				const key = attemptKey;
 				if (stored.stored && stored.kind) {
 					delete jobs[key];
+					dispatchGenerations.delete(key);
 					captured[key] = { node: nodeId, state: stored.kind, hash: outputHash };
 					recorded = true;
 				} else if (output.agentId) {
 					// Not stored (the map was full, the node is gone): it stays owed.
 					jobs[key] = nodeId;
+					stampDispatchGeneration(key);
 					finishedSeen.set(key, output.failed ?? "completed");
 					recorded = true;
 				}
@@ -5173,11 +5265,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						const key = nextAttemptKey(row.id);
 						if (key !== row.id) finishedSeen.delete(row.id);
 						jobs[key] = nodeId;
+						stampDispatchGeneration(key);
 						added = true;
 					}
 				}
 				if (!added && typeof details.async.jobId === "string" && bound.size === 1) {
-					jobs[nextAttemptKey(details.async.jobId)] = [...bound.values()][0];
+					const asyncKey = nextAttemptKey(details.async.jobId);
+					jobs[asyncKey] = [...bound.values()][0];
+					stampDispatchGeneration(asyncKey);
 					added = true;
 				}
 				if (added) {
@@ -5227,7 +5322,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				}
 			}
 			let result: { input: Record<string, unknown> } | undefined;
-			if (event.toolName === "task") result = onTaskCall(ctx, input);
+			if (event.toolName === "task") result = onTaskCall(ctx, input, event.toolCallId);
 			if (event.toolName === "ask" && running()) {
 				// Never block a question to the owner: just put it on the record.
 				const html = isRecord(input) && typeof input.html === "string" ? input.html : typeof input === "string" ? input : "";

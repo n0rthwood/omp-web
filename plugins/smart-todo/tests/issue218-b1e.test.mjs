@@ -1,6 +1,5 @@
 // Wave B1e regression tests — Smart TODO v2 #218 (goal-instance identity
-// isolation, voided-judgement handling; dispatch generation stamps land
-// with the B1e-iii test in the follow-up commit).
+// isolation, voided-judgement handling, dispatch generation stamps) + #220-4.
 //
 // Designs and harness facts follow the wave-1 handoff (validated by the
 // wave-1 agent against the pre-fix HEAD). Fail-before evidence per item:
@@ -13,6 +12,11 @@
 //           leaked into the new state's requirements: the stale settle ran
 //           preserveStaleJudgement, which re-armed and redispatched the
 //           replaced goal's ledger judgement against the NEW state.
+//   B1e-iii the voided-generation task result WAS stored on the new t1.1:
+//           the event.input reconstruction path (boundNodes) matches the
+//           OLD assignment's markers against the CURRENT nodes and ignores
+//           the jobs map, so it binds a replaced generation's result onto
+//           same-named nodes of the new goal.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { confirmDraft, ownerInput, started, tick } from "./fixture.mjs";
@@ -135,4 +139,36 @@ test("B1e-ii (#218-10): a replaced goal voids the in-flight ledger judgement —
   // does not mention the owner requirement.)
   assert.equal(f.calls.filter(c => c.kind === "ledger" && c.user.includes("deployment docs")).length, 1,
     "the voided judgement is never redispatched into the new goal");
+});
+
+// ---------------------------------------------------------------------------
+// B1e-iii (#220-4 / #218-11): dispatch-generation stamps. The
+// event.input reconstruction path (boundNodes) matches the OLD
+// assignment's markers against CURRENT nodes and ignores the jobs
+// map, so a replaced generation's task result would be stored onto
+// the new goal's same-named nodes — unless the toolCallId generation
+// stamp voids it (and the void is journalled).
+// ---------------------------------------------------------------------------
+
+test("B1e-iii (#220-4): a voided-generation task result is not stored on the new goal's same-named node, and the void is journalled", async () => {
+  const f = await started({ settings: { judgeTokenBudget: 0 } }, "Ship the Jetson port", TREE);
+  const call = await f.emit("tool_call", { toolName: "task", toolCallId: "c-old", input: { agent: "task", task: "node:t1.1 benchmark", solutionSpace: "" } });
+  assert.match(call.input.task, /node:t1\.1/, "precondition: the dispatch is bound to t1.1");
+  // Replace the goal (different text: the text gate isolates here even
+  // pre-fix — the hole is the reconstruction path, which ignores jobs).
+  await replaceGoal(f, "Ship the ARM port", TREE);
+  assert.equal(f.state().nodes.find(n => n.id === "t1.1").report, undefined,
+    "precondition: the new t1.1 has no report");
+  // The old call's result arrives late: boundNodes matches the OLD
+  // assignment's markers (the rewritten brief) against the NEW nodes.
+  const result = await f.emit("tool_result", {
+    toolName: "task", toolCallId: "c-old", input: call.input, isError: false, content: [],
+    details: { results: [{ index: 0, id: "Ada", exitCode: 0, output: EN_REPORT }] },
+  });
+  assert.equal(f.state().nodes.find(n => n.id === "t1.1").report, undefined,
+    `a voided-generation task result must not be stored on the new t1.1 (got ${JSON.stringify(f.state().nodes.find(n => n.id === "t1.1").report?.result ?? null)})`);
+  const voids = f.entries.filter(e => e.customType === "smart-todo-voided-dispatch");
+  assert.ok(voids.some(e => e.data.toolCallId === "c-old"),
+    `the voided dispatch must be journalled (got ${JSON.stringify(voids.map(e => e.data))})`);
+  assert.equal(result, undefined, "the voided result carries no additionalContext");
 });
