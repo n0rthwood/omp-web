@@ -2993,6 +2993,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// closing from the un-bumped ackedState would collide revisions
 			// and the journal dedupe would drop the t0 close.
 			const base = state && state.completion.summaryState === "acked" ? state : ackedState;
+			// #218-7 decision: buildNativeGoalCompletion gets NO liveGuards
+			// here. Both finalize call sites run while the runtime guards
+			// are provably clean: the live path calls this synchronously
+			// right after the (liveGuards-guarded) applySummaryAck — the
+			// queue cannot change between two synchronous calls — and the
+			// recovery path runs after rebuild cancelled the queue (a
+			// fresh, empty one). Any judgement actually in flight at ack
+			// time would also carry a persisted obligation or an
+			// unhandled report: a state-level blocker that
+			// ackStalenessReason already rejects. The post-ack state
+			// re-check is the complete gate here.
 			const payload = buildNativeGoalCompletion(base, { alreadyCompleted: nativeCompletedIds });
 			if (payload) {
 				nativeCompletedIds.push(payload.completionId);
@@ -3018,6 +3029,41 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				control: { mode: "completed", setBy: "system", inputId: acked.control.inputId, seq: acked.seq + 1, reason: "completion acked", allowedActions: [], forbiddenActions: [] },
 			};
 		}
+		/** #218-7 (B2c) / #219-3: the runtime-only completion guards that
+		 *  live OUTSIDE the state snapshot — the in-memory judgement queue
+		 *  and admitted-but-unconsumed owner inputs. Injected into the
+		 *  ack-time re-check (AckStalenessOptions.liveGuards of
+		 *  applySummaryAck / recoverSummaryAttempt) so an ack arriving
+		 *  while new work is in flight or unjudged is invalidated as
+		 *  stale instead of acking over it. */
+		function runtimeCompletionGuards(s: SmartTodoState | undefined): readonly string[] {
+			const guards: string[] = [];
+			if (judging.queue.size() > 0) guards.push("the judgement queue is not empty");
+			if (s?.inputs.some((e) => e.state === "queued")) guards.push("an owner input is queued and unjudged");
+			return guards;
+		}
+		function liveCompletionGuards(): readonly string[] { return runtimeCompletionGuards(state); }
+		/** #218-7 (B2c): the ONE readiness conjunction every summary
+		 *  dispatch entry must pass — requestCompletionIfReady, the
+		 *  manual resend, and the recovery/termination resends. The
+		 *  in-flight summary itself (the summary_state blocker) is never
+		 *  a readiness reason: the resend entries dispatch FROM a
+		 *  requested/failed summary state by design. Returns [] when
+		 *  ready, otherwise the blocking reasons. */
+		function summaryDispatchReady(s: SmartTodoState): string[] {
+			const reasons = [...runtimeCompletionGuards(s)];
+			// The state-level work-clear projection (the same blockers
+			// requestCompletionIfReady always checked; it never emits a
+			// summary_state reason). The summary_state / control /
+			// onboarding / disabled dimensions are enforced by
+			// requestSummary itself on every dispatch entry.
+			for (const reason of completionBlockers(s)) reasons.push(reason);
+			// Time-sensitive verification expiry (protocol): the strict
+			// gate evaluates against the CURRENT time, not a stale
+			// snapshot's verdict.
+			if (goalVerificationForState(s, { now: nowIso() }).state !== "satisfied") reasons.push("goal verification is not satisfied");
+			return reasons;
+		}
 		/** Request the one summary when work is clear and verification is
 		 *  satisfied. Used both at stop entry and after a judge pass that
 		 *  may have just created the missing verification records. */
@@ -3028,12 +3074,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// record for completionBlockers to see, and an admitted-but-
 			// unconsumed input has not been judged at all: an in-flight
 			// judgement or a queued input means requirements may still
-			// land after the summary goes out.
-			if (judging.queue.size() > 0) return false;
-			if (state.inputs.some((e) => e.state === "queued")) return false;
-			if (completionBlockers(state).length > 0) return false;
+			// land after the summary goes out. #218-7: this conjunction
+			// is now the SHARED summaryDispatchReady gate every dispatch
+			// entry passes (behavior identical for this path).
+			if (summaryDispatchReady(state).length > 0) return false;
 			try {
-				if (goalVerificationForState(state, { now: nowIso() }).state !== "satisfied") return false;
 				const attemptId = `attempt-${nextSeq()}`;
 				const runId = `run-${nextSeq()}`;
 				const req = requestSummary(state, { attemptId, runId, via: "smart-todo:complete", now: nowIso() });
@@ -3055,6 +3100,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  slash-command (owner) path calls this. */
 		function dispatchManualResend(ctx: ExtensionContext): boolean {
 			if (!state || durableDegraded() || state.completion.summaryState !== "failed") return false;
+			// #218-7: the manual resend obeys the SAME readiness gates as
+			// the automatic path; it only resets the exhausted attempt
+			// budget (requestSummary manual:true). A queued-but-
+			// unconsumed input or an in-flight judgement blocks the
+			// resend exactly like it blocks the automatic request.
+			if (summaryDispatchReady(state).length > 0) return false;
 			try {
 				const attemptId = `attempt-${nextSeq()}`;
 				const runId = `run-${nextSeq()}`;
@@ -4395,7 +4446,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						}
 					}
 					if (!finalMessage && hostStatus === "completed") finalMessage = finalMessageForAttempt();
-					const recovered = recoverSummaryAttempt(state, { attemptId: pendingCompletion.attemptId, ...(pendingCompletion.runId ? { runId: pendingCompletion.runId } : {}), hostStatus, ...(finalMessage ? { finalMessage } : {}) });
+					// #218-7/#219-3: the recovery ack re-checks the RUNTIME
+					// guards too (queue size / queued inputs live outside
+					// the snapshot). Phase stays the pre_ack default: the
+					// completed control is synced only AFTER this returns.
+					const recovered = recoverSummaryAttempt(state, { attemptId: pendingCompletion.attemptId, ...(pendingCompletion.runId ? { runId: pendingCompletion.runId } : {}), hostStatus, ...(finalMessage ? { finalMessage } : {}), ackOptions: { liveGuards: liveCompletionGuards } });
 					if (recovered.state !== state && (recovered.action === "resend" || recovered.action === "failed" || recovered.action === "ack")) {
 						// Bump past the hostAccepted save above: recovered.state
 						// derives from it, so +1 alone would collide on revision
@@ -4410,7 +4465,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						// actually re-dispatches the summary request. Saving a
 						// state transition alone recovers nothing.
 						if (recovered.action === "ack") finalizeAckedCompletion(ctx, recoveredState);
-						else if (recovered.action === "resend") { currentRunId = undefined; dispatchSummary(ctx, `attempt-${nextSeq()}`); }
+						else if (recovered.action === "resend") {
+							currentRunId = undefined;
+							// #218-7: a recovery resend is a summary dispatch
+							// too — the shared readiness conjunction gates
+							// it. Not ready (e.g. an owner input queued
+							// across the restart): the resend waits;
+							// consuming that input invalidates the pending
+							// completion (ingestOwnerInput) and the next
+							// stop re-requests from `none`.
+							if (summaryDispatchReady(state).length === 0) dispatchSummary(ctx, `attempt-${nextSeq()}`);
+						}
 						else pendingCompletion = undefined;
 					} else if (recovered.action === "failed") pendingCompletion = undefined;
 				} catch { /* indeterminate host status: keep waiting, do not resend */ }
@@ -5950,7 +6015,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 							save(ctx, { ...terminated.state, revision: terminated.state.revision + 1 });
 							state = terminated.state;
 							if (state.completion.summaryState === "failed") pendingCompletion = undefined;
-							else if (state.completion.summaryState === "requested") { currentRunId = undefined; dispatchSummary(ctx, `attempt-${nextSeq()}`); }
+							else if (state.completion.summaryState === "requested") {
+								currentRunId = undefined;
+								// #218-7: the bounded resend is a summary
+								// dispatch too — the shared readiness
+								// conjunction gates it. Not ready (e.g. an
+								// owner input queued mid-run): the resend
+								// waits; consuming that input invalidates
+								// the pending completion (ingestOwnerInput)
+								// and the next stop re-requests from `none`.
+								if (summaryDispatchReady(state).length === 0) dispatchSummary(ctx, `attempt-${nextSeq()}`);
+							}
 						}
 					}
 				} else if (stashed.toolCalls === 0 && stashed.text.trim() && stashed.stopReason === "stop") {
@@ -5968,7 +6043,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 							runId: currentRunId, isFinal: true, stopReason: "stop",
 						};
 						if (isSummaryAckFor(state, candidate)) {
-							const applied = applySummaryAck(state, candidate);
+							// #218-7/#219-3: the live ack re-checks the
+							// runtime guards (queue size / queued inputs)
+							// so an ack arriving over in-flight or
+							// unjudged work is invalidated, not acked.
+							const applied = applySummaryAck(state, candidate, { liveGuards: liveCompletionGuards });
 							if (applied.ok) {
 								// Seventh review 9: sync the completed control
 								// the reducer's ack action would have set.

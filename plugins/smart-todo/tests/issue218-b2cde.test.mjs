@@ -1,0 +1,111 @@
+// Wave B2 regression tests — Smart TODO v2 #218 (B2c: #218-7 manual
+// resend obeys the shared readiness gates + #219-3 liveGuards ack wiring;
+// B2d: #218-9 withdrawal preserves non-input pauses; B2e: #218-12 a
+// draft_planning strand reaches draft_blocked / restart re-entry).
+//
+// Fail-before evidence is captured against the base commit before the
+// matching fix lands. Harness patterns follow integration-v3.test.mjs
+// (seeded persisted completion + restart-over-same-journal) and
+// issue218-b2ab.test.mjs.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { confirmDraft, fixture, started, tick } from "./fixture.mjs";
+import { mutateInternal } from "../src/state.ts";
+
+const LIMITS = { maxNodes: 96, maxDepth: 5 };
+const T0 = "2026-12-30T00:00:00Z";
+
+const draftOf = (f) => f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+const summarySends = (f) => f.sent.filter((s) => s.payload.customType === "smart-todo:complete").length;
+
+// ---------------------------------------------------------------------------
+// B2c (#218-7 + #219-3 wiring): every summary dispatch entry passes the
+// SAME readiness conjunction (empty judgement queue + no queued inputs +
+// completion blockers + verification), and the ack-time re-check sees the
+// runtime-only guards (queue / queued inputs) via liveGuards.
+// ---------------------------------------------------------------------------
+
+test("B2c (#218-7): manual resend refuses over a queued input; works after consumption and resets the attempt budget", async () => {
+	const f = await started({ judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	// Drive the map to a genuinely work-clear ledger.
+	await f.tool({ op: "done", id: "t1", evidence: "port runs" });
+	await f.tool({ op: "req_met", id: "R1", evidence: "it runs", nodes: ["t1"] });
+	// An owner input is admitted but NOT consumed (queued, unjudged).
+	// (Admission saves from module state, so it must run BEFORE any
+	// appendEntry-injected record — the latest journal entry wins.)
+	f.emit("input", { type: "input", text: "please also check the logs later", source: "rpc", queueId: "q-b2c-resend" });
+	assert.equal(f.state().inputs.find((e) => e.eventId === "q-b2c-resend")?.state, "queued");
+	// Inject the verification record (internal op via the trusted reducer).
+	const verified = mutateInternal(f.state(), { op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: T0, validForGoalVersion: f.state().versions.goalVersion, validForEvidenceVersion: f.state().versions.evidenceVersion, requirementVersion: f.state().versions.requirementVersion, evidenceRefs: [{ id: "t1", kind: "artifact", locator: "t1.log" }] }, LIMITS, "judge");
+	f.pi.appendEntry("smart-todo-state", { ...verified, revision: verified.revision + 1 });
+	// Seed an exhausted (failed) summary over that state.
+	const base = f.state();
+	f.pi.appendEntry("smart-todo-state", {
+		...base, revision: base.revision + 1,
+		completion: { ...base.completion, summaryState: "failed", completionId: "completion-b2c", completionVersion: base.completion.completionVersion + 1, attemptId: "att-b2c", runId: "run-b2c", attempts: 2, acknowledged: false, summaryFailed: true, requestedAt: "2026-12-30T10:00:00Z" },
+	});
+	await f.emit("session_start");
+	assert.equal(f.state().completion.summaryState, "failed");
+	const sentBefore = summarySends(f);
+	// The manual resend must obey the same gates as the automatic path:
+	// a queued-but-unjudged input blocks it (state unchanged, no dispatch).
+	await f.slash("resend");
+	assert.equal(f.state().completion.summaryState, "failed", "resend refuses while a queued input is unjudged");
+	assert.equal(summarySends(f), sentBefore, "no summary dispatched over the unjudged input");
+	// Once the input is consumed, the resend works and resets the budget.
+	const applied = mutateInternal(f.state(), { op: "input", action: "apply", eventId: "q-b2c-resend", appliedAt: T0 }, LIMITS, "user");
+	f.pi.appendEntry("smart-todo-state", { ...applied, revision: applied.revision + 1 });
+	await f.emit("session_start");
+	await f.slash("resend");
+	assert.equal(f.state().completion.summaryState, "requested");
+	assert.equal(f.state().completion.attempts, 0, "manual resend resets the exhausted attempt budget");
+	assert.equal(summarySends(f), sentBefore + 1, "the resend actually dispatches");
+});
+
+/** Drive a real summary dispatch to waiting_ack (integration-v3 pattern). */
+async function toWaitingAck() {
+	const f = await started({ judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	await f.tool({ op: "req_add", text: "Must be fast", quote: "make it fast", source: "goal" });
+	await f.tool({ op: "done", id: "t1", evidence: "e" });
+	await f.tool({ op: "req_met", id: "R1", evidence: "port runs", nodes: ["t1"] });
+	await f.tool({ op: "req_met", id: "R2", evidence: "p95 12 ms", nodes: ["t1"] });
+	await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
+	assert.equal(f.state().completion.summaryState, "requested");
+	const dispatch = f.sent.find((s) => s.payload.customType === "smart-todo:complete");
+	const marker = dispatch.payload.details.smartTodoSummary;
+	await f.emit("agent_start");
+	await f.emit("message_start", { type: "message_start", message: { role: "custom", customType: "smart-todo:complete", details: { smartTodoSummary: marker } } });
+	assert.equal(f.state().completion.summaryState, "waiting_ack");
+	return { f, marker };
+}
+
+test("B2c (#218-7/#219-3): a live ack with a queued input pending is invalidated (staleAckInvalidated), not acked", async () => {
+	const { f } = await toWaitingAck();
+	// An owner input queues while the summary is in flight — it is NOT a
+	// state-level blocker, so only the runtime liveGuards can catch it.
+	f.emit("input", { type: "input", text: "one more thing to verify", source: "rpc", queueId: "q-b2c-ack" });
+	assert.equal(f.state().inputs.find((e) => e.eventId === "q-b2c-ack")?.state, "queued");
+	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	f.entries.push({ type: "message", id: "entry-final-b2c", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	await f.emit("agent_end", { messages: [] });
+	assert.equal(f.state().completion.summaryState, "none", "the stale ack invalidates the completion instead of acking it");
+	assert.notEqual(f.state().completion.acknowledged, true);
+	assert.equal(f.state().nodes[0].status, "in_progress", "t0 stays open over the unjudged input");
+});
+
+test("B2c (#218-7): a legitimate completion still finalizes (acked + t0 closed) — finalize needs no liveGuards", async () => {
+	// Pin: buildNativeGoalCompletion keeps its post-ack default with NO
+	// liveGuards. Both finalize call sites run while the runtime guards
+	// are provably clean (live: synchronous right after the guarded ack;
+	// recovery: after rebuild cancelled the queue), so a legitimate
+	// completion must still finalize exactly as before.
+	const { f } = await toWaitingAck();
+	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	f.entries.push({ type: "message", id: "entry-final-legit", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	await f.emit("agent_end", { messages: [] });
+	assert.equal(f.state().completion.summaryState, "acked");
+	assert.equal(f.state().completion.acknowledged, true);
+	assert.equal(f.state().nodes[0].status, "completed", "t0 closes on a legitimate ack");
+});

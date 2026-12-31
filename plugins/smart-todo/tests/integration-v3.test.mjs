@@ -490,6 +490,16 @@ test("rebuild: host completed with a valid final text acks exactly that attempt"
 test("rebuild: crash before host acceptance recovers and re-dispatches the persisted attempt", async () => {
 	const f = await started({ querySummaryAttempt: () => "not_found" }, "Ship the Jetson port", [{ title: "Only task" }]);
 	await tick();
+	// #218-7 (B2c): the recovery resend is a summary dispatch and passes
+	// the shared readiness conjunction — the seeded attempt must sit on
+	// genuinely work-clear state (the same precondition #219-3 already
+	// applies to the recovery ACK in startedWithPendingAttempt); a
+	// `requested` summary over an open-work map is a state the real
+	// requestCompletionIfReady gate never produces.
+	await f.tool({ op: "done", id: "t1", evidence: "port runs" });
+	await f.tool({ op: "req_met", id: "R1", evidence: "it runs", nodes: ["t1"] });
+	const verified = mutateInternal(f.state(), { op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: f.state().versions.goalVersion, validForEvidenceVersion: f.state().versions.evidenceVersion, requirementVersion: f.state().versions.requirementVersion, evidenceRefs: [{ id: "t1", kind: "artifact", locator: "t1.log" }] }, LIMITS, "judge");
+	f.pi.appendEntry("smart-todo-state", { ...verified, revision: verified.revision + 1 });
 	const base = f.state();
 	// The outgoing attempt was persisted by requestSummary BEFORE sending;
 	// the host never accepted it (crash before acceptance).
