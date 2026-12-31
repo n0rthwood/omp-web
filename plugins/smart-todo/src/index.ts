@@ -22,7 +22,7 @@ import { DEFAULT_CYCLE_BUDGETS, isRealProgress, type ObligationStateView, type P
 import { applyInputEvent, classifyInput, defaultActiveControl, deriveControl, ingestInputEvent, releasableInputs, withdrawInputEvent, type InputEvent } from "./input";
 import { applyVerificationResults, dueRequirementsForCheck, hasValidWaiver, reopenExpiredDeliverables, type VerificationResultInput } from "./verify";
 import { GOAL_ONBOARDING_RULES, dormantGate, goalAnswer, goalAskOwner, goalCancel, goalConfirm, goalGround, goalPlan, goalPropose, goalReview, goalRevise, goalStart, goalDelivered, onboardingBrief, goalStatus, isDraftActive, recoverAfterRestart, setProposalDelivery } from "./onboarding";
-import { decisionOpen, decisionWaitingOwner, isGoalStartIntent, type OwnerEvent, type SmartTodoGoalDraft } from "./protocol";
+import { decisionOpen, decisionWaitingOwner, isGoalStartIntent, type OwnerEvent, type SmartTodoGoalDraft, type SmartTodoOwnerDecision } from "./protocol";
 import { captureReport, recordCapturedReport, renderById } from "./report-capture";
 import { appendReportRaw, appendReportSummary, appendReportUnavailable, appendReportUpgrade, readReport } from "./store";
 import { loadSettings, settingsFor, type Settings } from "./settings";
@@ -2845,6 +2845,29 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				try { dispatchObligation(ctx, ob); } catch { /* dispatcher failure leaves the record pending for the next refill */ }
 			}
 		}
+		/** #218-3 (B2b): consumption watermark for thread judgements. The
+		 *  judge's classification is durable in the thread — appendJudge
+		 *  lands a judge message AFTER the owner reply it classified —
+		 *  so when the newest owner reply carries no judge note behind
+		 *  it, re-judging would be a provably redundant spend that
+		 *  duplicates the appendJudge / announce and re-wakes the agent
+		 *  for a classification that already landed. Pure thread state,
+		 *  restart-safe, no schema change. A judgement that died before
+		 *  its append (the crash window) leaves the thread unchanged
+		 *  and is still re-judged. */
+		function threadReplyConsumed(decision: SmartTodoOwnerDecision): boolean {
+			// The thread is append-only in commit order, but seq fields
+			// live in two divergent counters (owner answers number from
+			// state.seq, judge notes from the process seqCounter, which
+			// runs ahead): a reply committed AFTER a judge note can
+			// carry a smaller seq, so seq magnitude alone can lie. The
+			// durable consumption signal is POSITION: a judge message
+			// committed after the newest owner reply means the judge
+			// classified exactly that reply.
+			const lastOwnerIdx = decision.thread.findLastIndex((m) => m.role === "owner" && m.text.trim() !== "");
+			if (lastOwnerIdx < 0) return false;
+			return decision.thread.some((m, i) => m.role === "judge" && i > lastOwnerIdx);
+		}
 		/** After recovery (rebuild), dispatch every fresh pending record
 		 *  the refill did not already enqueue — a persisted replacement
 		 *  from before a restart is live work, not audit history. */
@@ -2872,6 +2895,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				if (!decisionOpen(decision)) continue;
 				if (!decision.thread.some((m) => m.role === "owner" && m.text.trim() !== "")) continue;
 				if (state.obligations.some((o) => o.kind === "thread" && o.subjectId === decision.id && (o.status === "pending" || o.status === "running"))) continue;
+				// #218-3 (B2b): the judge already classified the latest
+				// owner reply (its note is durable in the thread after
+				// the reply) — re-judging on every rebuild/compaction
+				// would duplicate the judge spend, the appendJudge and
+				// the announce, and re-wake the agent needlessly.
+				if (threadReplyConsumed(decision)) continue;
 				try { runThreadJudge(ctx, decision.id); } catch { /* the next rebuild retries */ }
 			}
 		}

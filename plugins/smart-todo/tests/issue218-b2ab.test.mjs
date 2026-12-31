@@ -1,12 +1,12 @@
 // Wave B2 regression tests — Smart TODO v2 #218 (B2a: #218-1 fail-closed
-// authorization target matching).
+// authorization target matching; B2b: #218-3 thread consumption watermark).
 //
 // Fail-before evidence is captured against the base commit before the
-// fix lands. Harness patterns follow review5-authority-ui.test.mjs
-// (fixture.mjs + slash answer + thread-judge classification).
+// matching fix lands. Harness patterns follow review5-authority-ui.test.mjs
+// / issue218-wave2.test.mjs (fixture.mjs + restart-over-same-journal).
 import assert from "node:assert/strict";
 import test from "node:test";
-import { started, tick } from "./fixture.mjs";
+import { fixture, started, tick } from "./fixture.mjs";
 import { ownerReplyAgreesWithQuestion } from "../src/index.ts";
 
 const GOAL = "Ship the Jetson port";
@@ -80,4 +80,74 @@ test("B2a (#218-1): end to end, a cross-server reply materializes no grant; the 
 	await g.slash("answer d1 同意部署到服务器 A --input-event-id=evt-b2a-pos --expected-thread-seq=0 --owner-message-id=m-b2a-pos");
 	await until(() => g.state().authorizations.length === 1, "same-server affirmative to materialize a grant");
 	assert.equal(g.state().authorizations[0].status, "active");
+});
+
+// ---------------------------------------------------------------------------
+// B2b (#218-3): consumption watermark for thread judgements. A rebuild
+// re-judges ONLY owner replies the judge has not consumed; the judge's
+// classification is durable in the thread (appendJudge lands after the
+// reply it classified), so seq order alone proves consumption.
+// ---------------------------------------------------------------------------
+
+const needsOwnerJudge = (kind) => kind === "thread"
+	? { verdict: "needs_owner", text: "Which server should I deploy to?", reasoning: "the reply does not pick a server" }
+	: undefined;
+
+/** Append an owner thread message straight to the latest state entry —
+ *  simulating the crash window where the reply was committed but the
+ *  process died before the judge appended its classification. The seq
+ *  continues the thread's own seq space (max of thread seqs and the
+ *  decision seq), the same space applyThreadJudgeOutput guards. */
+function appendOwnerReplyWithoutJudge(f, text) {
+	const st = structuredClone(f.state());
+	const decision = st.decisions.find((d) => d.id === "d1");
+	assert.ok(decision, "decision d1 exists");
+	const nextSeq = Math.max(decision.seq, ...decision.thread.map((m) => m.seq)) + 1;
+	decision.thread.push({ seq: nextSeq, role: "owner", text, createdAt: "" });
+	decision.seq = nextSeq;
+	st.seq = Math.max(st.seq, nextSeq);
+	const idx = f.entries.findLastIndex((e) => e.customType === "smart-todo-state");
+	assert.ok(idx > -1, "a state entry exists to replace");
+	f.entries[idx] = { type: "custom", customType: "smart-todo-state", data: st };
+}
+
+test("B2b (#218-3): a rebuild re-judges only unconsumed owner replies", async () => {
+	// Phase 1: the owner replies and the judge classifies (needs_owner);
+	// the thread obligation settles done with the classification durable
+	// in the thread.
+	const f = await started({ judge: needsOwnerJudge }, GOAL, [{ title: "Camera" }]);
+	await tick();
+	await f.tool({ op: "owner", question: "批准部署到服务器 A 吗？", why: "release gate", options: [] });
+	await f.slash("answer d1 同意部署到服务器 A --input-event-id=evt-b2b-1 --expected-thread-seq=0 --owner-message-id=m-b2b-1");
+	await tick(12);
+	const d = f.state().decisions.find((x) => x.id === "d1");
+	assert.equal(d.status, "waiting_owner", "the needs_owner verdict keeps the decision on the owner");
+	assert.equal(d.thread.at(-1).role, "judge", "the judge classification is the durable latest message");
+	assert.equal(f.calls.filter((c) => c.kind === "thread").length, 1, "exactly one thread judgement ran");
+	const ob = f.state().obligations.find((o) => o.kind === "thread" && o.subjectId === "d1");
+	assert.ok(ob && ob.status === "done", `the thread obligation settled done (got ${ob?.status})`);
+
+	// Phase 2: restart — a fresh process over the same journal. The
+	// latest owner reply predates the latest judge message: consumed,
+	// never re-judged (no duplicate judge spend, no duplicate follow-up).
+	const b = fixture({ sessionId: f.session, judge: needsOwnerJudge });
+	b.entries.push(...f.entries);
+	await b.emit("session_start");
+	await tick(24);
+	assert.equal(b.calls.filter((c) => c.kind === "thread").length, 0, "a consumed owner reply is not re-judged on rebuild");
+	// The complementary half of Seventh-5 (obligation shape): the
+	// consumed shape re-dispatches no thread judgement either.
+	assert.equal(b.state().obligations.filter((o) => o.kind === "thread" && o.subjectId === "d1" && (o.status === "pending" || o.status === "running")).length, 0, "a consumed owner reply is not re-dispatched on rebuild");
+
+	// Phase 3: a NEW owner reply after the last judge message is
+	// unconsumed (crash window simulated: committed, never classified).
+	// The rebuild re-judges it exactly once.
+	appendOwnerReplyWithoutJudge(b, "换成服务器 B 部署吧");
+	const c = fixture({ sessionId: f.session, judge: needsOwnerJudge });
+	c.entries.push(...b.entries);
+	await c.emit("session_start");
+	await tick(24);
+	assert.equal(c.calls.filter((x) => x.kind === "thread").length, 1, "an unconsumed owner reply is re-judged exactly once");
+	const cd = c.state().decisions.find((x) => x.id === "d1");
+	assert.equal(cd.thread.at(-1).role, "judge", "the re-judgement's classification lands in the thread");
 });

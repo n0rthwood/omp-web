@@ -185,6 +185,15 @@ test("Seventh-5: a restart re-dispatches a waiting thread judgement", async () =
 	await tick(12);
 	const decision = f.state().decisions.find((d) => d.id === "d1");
 	assert.equal(decision.status, "waiting_agent", "the deferred answer leaves the decision waiting for agent action");
+	// Crash window (#218-3): the judge's classification never landed —
+	// strip it from the persisted state so the thread carries the owner
+	// reply with no judge note behind it. #218-3 re-judges ONLY such
+	// unconsumed replies; a reply the judge already classified is never
+	// re-judged (pinned by issue218-b2ab.test.mjs B2b).
+	const st = structuredClone(f.state());
+	const crashed = st.decisions.find((x) => x.id === "d1");
+	crashed.thread = crashed.thread.filter((m) => m.role !== "judge");
+	f.entries[f.entries.findLastIndex((e) => e.customType === "smart-todo-state")] = { type: "custom", customType: "smart-todo-state", data: st };
 	const before = f.state().obligations.filter((o) => o.kind === "thread" && o.subjectId === "d1").length;
 	// Restart: the restored decision carries the owner reply but no live
 	// thread record — the judge must be re-dispatched.
