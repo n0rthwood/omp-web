@@ -365,6 +365,35 @@ const TARGET_CUE = /(?:服务器|机器|主机|节点|实例|环境|(?:server|ho
 const TARGET_RUN = /[A-Za-z0-9][A-Za-z0-9._-]*|[\u4e00-\u9fff]+/g;
 const TARGET_CJK_NOISE = ["环境", "服务器", "机器", "主机", "节点", "实例", "部署", "发布", "上线", "下线", "重启", "回滚", "测试", "开发", "预发", "灰度", "生产", "正式", "线上", "同意", "批准", "确认", "执行", "运行", "操作", "处理", "检查", "验证", "完成", "开始", "结束", "继续", "推进", "然后", "现在", "一下", "看看", "上面", "里面", "情况", "问题", "时候", "如果", "需要", "应该", "必须", "已经", "正在", "进行", "以及", "并且", "或者", "但是", "因为", "所以", "之前", "之后", "中间", "的", "吗", "呢", "吧", "啊", "了", "上", "中", "里", "和", "与", "及", "或", "到", "在", "是", "就", "都", "也", "还", "再", "又", "很", "着", "过", "被", "把", "从", "往", "对"];
 const SCOPE_TOKENS = new Set(SCOPE_CLASSES.flat().map((token) => token.toLowerCase()));
+/** Round-3 P1 (#218): common verbs/filler words and cue-word forms that
+ *  sit adjacent to a target cue in question phrasing but never name a
+ *  target ("deploy TO server A", "the blue SERVER env"). The adjacency
+ *  rule below classifies a multi-letter Latin run next to a cue as an
+ *  identifier unless it is one of these. Scope synonyms ("staging",
+ *  "production", …) are NOT stoplisted: they are classifiable — the
+ *  scope mechanism consumes them and addRun never adds one as a target. */
+const TARGET_ADJACENT_STOPLIST: Record<string, true> = {
+	to: true, the: true, and: true, for: true, from: true, into: true, onto: true, with: true, without: true, then: true, than: true,
+	that: true, this: true, these: true, those: true, there: true, here: true, what: true, which: true, who: true, how: true, why: true,
+	when: true, where: true, will: true, would: true, should: true, could: true, can: true, may: true, might: true, must: true, shall: true,
+	please: true, do: true, does: true, did: true, done: true, being: true, been: true, was: true, were: true, is: true, are: true, am: true,
+	be: true, of: true, in: true, on: true, at: true, by: true, as: true, it: true, its: true, you: true, your: true, we: true, our: true,
+	they: true, their: true, his: true, her: true, not: true, no: true, yes: true, ok: true, okay: true, all: true, any: true, some: true,
+	more: true, most: true, other: true, per: true, via: true, using: true, use: true, uses: true, used: true,
+	deploy: true, deploys: true, deployed: true, deploying: true, deployment: true, deployments: true,
+	approve: true, approves: true, approved: true, approving: true, approval: true, authorize: true, authorizes: true, authorized: true, authorizing: true,
+	agree: true, agrees: true, agreed: true, agreeing: true, consent: true, consents: true, consented: true,
+	confirm: true, confirms: true, confirmed: true, confirming: true, confirmation: true, verify: true, verifies: true, verified: true, verifying: true, verification: true,
+	check: true, checks: true, checked: true, checking: true, execute: true, executes: true, executed: true, executing: true, execution: true,
+	run: true, runs: true, running: true, start: true, starts: true, started: true, starting: true, stop: true, stops: true, stopped: true, stopping: true,
+	restart: true, restarts: true, restarted: true, restarting: true, update: true, updates: true, updated: true, updating: true,
+	release: true, releases: true, released: true, releasing: true, rollback: true, rollbacks: true, rolled: true,
+	tested: true, testing: true, apply: true, applies: true, applied: true, applying: true,
+	ship: true, ships: true, shipped: true, shipping: true, push: true, pushes: true, pushed: true, merge: true, merges: true, merged: true, merging: true,
+	review: true, reviews: true, reviewed: true, reviewing: true, sign: true, signs: true, signed: true,
+	server: true, servers: true, host: true, hosts: true, node: true, nodes: true, instance: true, instances: true, vm: true, vms: true, cluster: true, clusters: true,
+	db: true, dbs: true, database: true, databases: true, env: true, envs: true, environment: true, environments: true,
+};
 /** Delta finding 1 (#218): is a PRE-CUE run an identifier (an enumerated
  *  target) or prose? The review's token classes: a single Latin letter
  *  ("A", "B"), a short token carrying a digit or a -_. separator ("109",
@@ -373,8 +402,16 @@ const SCOPE_TOKENS = new Set(SCOPE_CLASSES.flat().map((token) => token.toLowerCa
  *  "to", "and") are prose; longer CJK runs survive only through noise
  *  stripping (a name like "北京" out of "批准部署到北京"). An enumeration
  *  the classifier cannot resolve fails closed — the equality gate
- *  requires identical target sets either way. */
-function preCueRunIsIdentifier(raw: string): boolean {
+ *  requires identical target sets either way.
+ *  Round-3 P1 (#218): `adjacent` marks the run immediately before the
+ *  cue — the NAME SLOT in both scripts ("blue 环境", "deploy to blue
+ *  env"). A multi-letter pure-Latin run there is an identifier unless it
+ *  is a common verb/filler (stoplisted; "to" is adjacent but prose,
+ *  "deploy" sits two runs out — adjacency excludes it). Without this
+ *  rule every multi-letter Latin environment name ("blue", "green")
+ *  extracted EMPTY on both sides: the comparison agreed vacuously and
+ *  materializeAuthorization granted over a mismatched environment. */
+function preCueRunIsIdentifier(raw: string, adjacent = false): boolean {
 	if (/^[a-z]$/.test(raw)) return true;
 	if (/^[\u4e00-\u9fff]+$/.test(raw)) {
 		let kept = raw;
@@ -383,10 +420,22 @@ function preCueRunIsIdentifier(raw: string): boolean {
 		// its own; longer runs need a two-character surviving remainder.
 		return raw.length <= 2 ? kept.length >= 1 : kept.length >= 2;
 	}
-	return raw.length <= 16 && (/[0-9]/.test(raw) || /[-_.]/.test(raw));
+	if (raw.length <= 16 && (/[0-9]/.test(raw) || /[-_.]/.test(raw))) return true;
+	return adjacent && /^[a-z]+$/.test(raw) && !Object.hasOwn(TARGET_ADJACENT_STOPLIST, raw);
 }
-function targetsOf(text: string): Set<string> {
+/** Round-3 P1 (#218): the tri-state target scan. `targets` is the set of
+ *  resolvable target names; `unresolved` says a target cue was present
+ *  but nothing in its windows was classifiable as an identifier (or a
+ *  scope expression) — the side names a target that cannot be resolved.
+ *  Distinct from a plain side (no cue at all: no target mentioned). */
+interface TargetScan {
+	targets: Set<string>;
+	unresolved: boolean;
+}
+function targetsOf(text: string): TargetScan {
 	const targets = new Set<string>();
+	let cueSeen = false;
+	let classifiable = false;
 	const lower = (text ?? "").toLowerCase();
 	const cueRe = new RegExp(TARGET_CUE.source, "gi");
 	const deNoise = (raw: string): string => {
@@ -408,6 +457,7 @@ function targetsOf(text: string): Set<string> {
 	};
 	let m: RegExpExecArray | null;
 	while ((m = cueRe.exec(lower)) !== null) {
+		cueSeen = true;
 		const cue = m[0];
 		// The window after the cue stops at sentence punctuation; the
 		// short window before it catches "北京服务器"/"A 环境" phrasing.
@@ -437,10 +487,23 @@ function targetsOf(text: string): Set<string> {
 		const cutInsideRun = beforeStart > 0 && segStart === 0 && beforeRuns.length > 0 && beforeRuns[0].index === 0
 			&& ((/[A-Za-z0-9._-]/.test(lower[beforeStart - 1]) && /[A-Za-z0-9._-]/.test(lower[beforeStart]))
 				|| (/[\u4e00-\u9fff]/.test(lower[beforeStart - 1]) && /[\u4e00-\u9fff]/.test(lower[beforeStart])));
-		for (const run of cutInsideRun ? beforeRuns.slice(1) : beforeRuns) if (preCueRunIsIdentifier(run[0])) addRun(run[0], true);
-		for (const run of after.matchAll(TARGET_RUN)) addRun(run[0], false);
+		const considered = cutInsideRun ? beforeRuns.slice(1) : beforeRuns;
+		for (const run of considered) {
+			// Round-3 P1 (#218): the run immediately before the cue is the
+			// name slot; it is classified with the adjacency rule.
+			if (preCueRunIsIdentifier(run[0], run === considered[considered.length - 1])) { classifiable = true; addRun(run[0], true); }
+		}
+		for (const run of after.matchAll(TARGET_RUN)) {
+			// The after window stays the permissive adder: a Latin run is
+			// classifiable (a target, or a scope expression the scope
+			// mechanism consumes); a CJK run only when it survives noise
+			// stripping.
+			if (/^[\u4e00-\u9fff]+$/.test(run[0])) { if (deNoise(run[0]).length >= 2) classifiable = true; }
+			else classifiable = true;
+			addRun(run[0], false);
+		}
 	}
-	return targets;
+	return { targets, unresolved: cueSeen && targets.size === 0 && !classifiable };
 }
 function sameTargetSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 	return a.size === b.size && [...a].every((t) => b.has(t));
@@ -504,17 +567,24 @@ export function ownerReplyAgreesWithQuestion(question: string, reply: string): b
 	const qClasses = scopeClassesOf(action);
 	const rClasses = scopeClassesOf(rest);
 	if (qClasses.length > 0 && rClasses.length > 0 && !qClasses.some((g) => rClasses.includes(g))) return false;
-	// #218-1: proper-name target equivalence, FAIL CLOSED. Agreement
-	// requires PROOF of the same target: both sides naming targets
-	// agree only on an identical set (服务器 A vs 服务器 B, or A vs
-	// A+B, proves nothing); a reply naming a target the question never
-	// mentioned, or a targeted question answered with a verb-only
-	// reply that names no target, authorizes nothing. Only the bare
-	// affirmation above — carrying no target of its own — stands.
-	const qTargets = targetsOf(action);
-	const rTargets = targetsOf(rest);
-	if (rTargets.size > 0 && (qTargets.size === 0 || !sameTargetSet(qTargets, rTargets))) return false;
-	if (qTargets.size > 0 && rTargets.size === 0) return false;
+	// #218-1 / round-3 P1: proper-name target equivalence, FAIL CLOSED
+	// via the tri-state. Each side is RESOLVED (a proof set of target
+	// names), UNRESOLVED (a cue named a target but nothing around it was
+	// classifiable — the side proves nothing about WHICH target), or
+	// PLAIN (no cue: no target mentioned). Agreement requires proof:
+	// whenever a side carries a resolved set, the other side must match
+	// it exactly — an unresolved counterpart refuses exactly like an
+	// empty one (a targeted question answered with a verb-only reply
+	// authorizes nothing). Both sides carrying no proof at all
+	// (unresolved or plain) leave the scope/action comparison to decide,
+	// as before — a same-scope reply (测试环境 vs 测试环境) must keep
+	// agreeing. A bare affirmation never reaches here: rest === ""
+	// returned true above.
+	const qScan = targetsOf(action);
+	const rScan = targetsOf(rest);
+	if (qScan.targets.size > 0 || rScan.targets.size > 0) {
+		if (qScan.unresolved || rScan.unresolved || !sameTargetSet(qScan.targets, rScan.targets)) return false;
+	}
 	return actionMatchesReply(action, rest);
 }
 
@@ -1226,9 +1296,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			};
 		}
 
+		/** Round-3 P2 (#218): obligation ids whose judge job is queued or
+		 *  running in the CURRENT queue generation. The queue has no
+		 *  dedupe: a queue-preserving rebuild (compaction) re-runs
+		 *  dispatchPendingObligations while a reconstructed job is still
+		 *  waiting, and redispatch would enqueue a second judgement for
+		 *  the same record (double spend, double verdict). The set is
+		 *  per generation — makeQueue's cancel wrapper clears it, since
+		 *  every queue cancel is a generation boundary. */
+		const enqueuedObligationIds = new Set<string>();
 		function makeQueue(): { queue: JudgeQueue; alive: { on: boolean } } {
 			const alive = { on: true };
-			const queue = judgeQueue({
+			const rawQueue = judgeQueue({
 				ask: async (kind, materials, signal, tier, info) => {
 					// One scheduler charge per queue judgement.
 					if (state && cx) { pendingJudgeCharges++; if (now() - lastJudgeChargeFlush >= 1000) flushJudgeCharges(cx); }
@@ -1243,6 +1322,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				setTimeout: (callback, ms) => (cx ? cx.setTimeout(callback, ms) : setTimeout(callback, ms)),
 				clearTimer: (timer) => (cx ? cx.clearTimer(timer as Parameters<ExtensionContext["clearTimer"]>[0]) : clearTimeout(timer as Parameters<typeof clearTimeout>[0])),
 			});
+			// Round-3 P2 (#218): the enqueued-obligation set is per queue
+			// generation; wrapping cancel ties its lifetime to the
+			// generation boundary wherever the queue is cancelled.
+			const queue: JudgeQueue = { ...rawQueue, cancel: () => { enqueuedObligationIds.clear(); rawQueue.cancel(); } };
 			return { queue, alive };
 		}
 		let judging = makeQueue();
@@ -2977,6 +3060,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				return;
 			}
 			if (ob.kind === "stop") return;
+			// Round-3 P2 (#218): this record's judge job is dispatched in
+			// the current queue generation — a queue-preserving rebuild
+			// (compaction) must not enqueue it a second time (the queue
+			// has no dedupe). The set dies with the generation.
+			enqueuedObligationIds.add(ob.id);
 			if (ob.kind === "thread") {
 				// Seventh review 5: a restored thread record is live work —
 				// the judgement that would classify the owner's reply was
@@ -3042,6 +3130,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (!judgeOn()) return;
 			for (const ob of [...state.obligations]) {
 				if (ob.status !== "pending") continue;
+				// Round-3 P2 (#218): the record's job is already queued or
+				// running in this generation (an earlier rebuild/refill
+				// dispatched it) — redispatch would double the judgement.
+				if (enqueuedObligationIds.has(ob.id)) continue;
 				try { dispatchObligation(ctx, ob as unknown as SchedulerObligation); } catch { /* stays pending for the next refill */ }
 			}
 			// Seventh review 5: a thread judgement lost to a restart before
@@ -3249,16 +3341,6 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  in rebuild owns: withdrawal re-evaluation must never touch it. */
 		function deferredResendIntent(s: SmartTodoState | undefined): boolean {
 			return !!s && s.completion.summaryState === "requested" && s.completion.attemptId === undefined && s.completion.deferredResend === true;
-		}
-		/** Persist the deferred-resend intent so a gated bounded resend
-		 *  survives a restart. Consumed (dispatch when ready, kept when
-		 *  still blocked) at the withdrawal re-evaluation, the rebuild
-		 *  reconstruction and every blocker-clear point; cleared when the
-		 *  attempt actually goes out (bindOutgoingAttempt) or the
-		 *  completion is invalidated. */
-		function deferSummaryResend(ctx: ExtensionContext): void {
-			if (!state || state.completion.deferredResend !== undefined) return;
-			try { save(ctx, { ...state, completion: { ...state.completion, deferredResend: true }, revision: Math.max(state.revision, persistedRevision ?? 0) + 1 }); } catch { /* the next stop re-derives */ }
 		}
 		/** Request the one summary when work is clear and verification is
 		 *  satisfied. Used both at stop entry and after a judge pass that
@@ -4767,7 +4849,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						// and save() would dedupe the ack out of the journal.
 						// Seventh review 9: the recovery ack gets the same
 						// completed-control sync as the live path.
-						const recoveredState = recovered.action === "ack" ? syncCompletedControl(recovered.state) : recovered.state;
+						// Round-3 P1 (#218): a recovery resend lands its
+						// DURABLE deferred-resend intent in the SAME save as
+						// the recovered state — the two-write pattern (this
+						// save, then a separate intent save) left a crash
+						// window that restored `requested` with neither an
+						// attempt identity nor an intent, which host recovery,
+						// withdrawal and stop all skip. The intent dies with
+						// the outgoing attempt (bindOutgoingAttempt); a
+						// not-ready resend keeps it for the next
+						// blocker-clear point.
+						const recoveredState = recovered.action === "ack"
+							? syncCompletedControl(recovered.state)
+							: recovered.action === "resend"
+								? { ...recovered.state, completion: { ...recovered.state.completion, deferredResend: true } }
+								: recovered.state;
 						save(ctx, { ...recoveredState, revision: Math.max(recoveredState.revision, persistedRevision ?? 0) + 1 });
 						state = recoveredState;
 						// Execute the recovery action through the live paths:
@@ -4782,18 +4878,24 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 							// it (review finding 5: the FULL blocker
 							// projection gates it too — dispatchSummary
 							// bypasses requestSummary's internal
-							// enforcement). Delta findings 2+4: not ready
-							// (e.g. an owner input queued across the
-							// restart) -> persist the DURABLE deferred-resend
-							// intent so the gated resend survives this
-							// process and is re-evaluated at the next
-							// blocker-clear point instead of stranding.
+							// enforcement).
 							if (summaryResendReady(state)) dispatchSummary(ctx, `attempt-${nextSeq()}`);
-							else deferSummaryResend(ctx);
 						}
 						else pendingCompletion = undefined;
 					} else if (recovered.action === "failed") pendingCompletion = undefined;
 				} catch { /* indeterminate host status: keep waiting, do not resend */ }
+			}
+			// Round-3 P1 (#218): crash-residue self-heal. A completion
+			// restored as `requested` with NEITHER an attempt identity NOR
+			// a deferred intent is the intermediate state of the old
+			// two-write termination (the transition save landed; the intent
+			// save did not) — no live path produces it any more, and host
+			// recovery, withdrawal and stop all skip it. Reconstruct it as
+			// a DURABLE deferred intent (the conservative recovery: the
+			// attempt budget stands); the re-evaluation below and the stop
+			// re-request consume it like any other intent.
+			if (state && state.completion.summaryState === "requested" && state.completion.attemptId === undefined && state.completion.deferredResend === undefined) {
+				try { save(ctx, { ...state, completion: { ...state.completion, deferredResend: true }, revision: Math.max(state.revision, persistedRevision ?? 0) + 1 }); } catch { /* the next stop re-derives */ }
 			}
 			// Delta findings 2+4: the reconstruction above is no longer a
 			// guess — a persisted deferred-resend intent (requested WITHOUT
@@ -4910,16 +5012,32 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// terminates the record.
 				const marked = [...new Set((state?.acceptanceRuns ?? []).map((r) => r.nodeId))]
 					.filter((nodeId) => { const n = state?.nodes.find((x) => x.id === nodeId); return n !== undefined && isOpen(n); });
+				// Round-3 P2 (#218): a marker is cleared ONLY when its
+				// replacement obligation persisted (or already exists).
+				// A failed persistence — persistObligation returned
+				// undefined (e.g. all 64 obligation slots hold live
+				// records) — keeps the marker so the next queue-cancelling
+				// rebuild retries; clearing it anyway would strand the node
+				// with neither fence nor record, contradicting the retry
+				// contract.
+				const kept = new Set<string>();
 				for (const nodeId of marked) {
 					const live = state?.obligations.some((o) => o.kind === "acceptance" && (o.status === "pending" || o.status === "running")
 						&& (o as unknown as ObligationSubject).subjectKey === `acceptance:${nodeId}`);
 					if (live) continue;
 					try {
 						const latestReport = durableReportIdentities().byNode.get(nodeId);
-						persistObligation(ctx, "acceptance", nodeId, undefined, undefined, false, { subjectKey: `acceptance:${nodeId}`, ...(latestReport ? { reportId: latestReport.reportId, reportVersion: latestReport.version } : {}) });
-					} catch { /* the next rebuild retries */ }
+						const id = persistObligation(ctx, "acceptance", nodeId, undefined, undefined, false, { subjectKey: `acceptance:${nodeId}`, ...(latestReport ? { reportId: latestReport.reportId, reportVersion: latestReport.version } : {}) });
+						if (id === undefined) kept.add(nodeId);
+					} catch { kept.add(nodeId); }
 				}
-				endAcceptanceRunMarkers(ctx);
+				// End every stale marker except the kept ones: markers of
+				// closed or missing nodes are inert and are cleaned as
+				// before.
+				for (const marker of [...(state?.acceptanceRuns ?? [])]) {
+					if (kept.has(marker.nodeId)) continue;
+					try { save(ctx, mutateInternal(state, { op: "acceptance", action: "end", runId: marker.runId }, limits(), "judge")); } catch { /* already ended */ }
+				}
 			}
 			// Recovery dispatch (BLOCKER 9/10): pending obligations
 			// persisted before a restart are live work — dispatch the
@@ -6394,25 +6512,35 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					if (stashed.toolCalls === 0 && (stashed.stopReason === "abort" || stashed.stopReason === "aborted" || stashed.stopReason === "error" || stashed.stopReason === "cancelled" || stashed.stopReason === "length" || !stashed.text.trim())) {
 						const terminated = attemptTerminated(state);
 						if (terminated.ok && terminated.state !== state) {
-							save(ctx, { ...terminated.state, revision: terminated.state.revision + 1 });
-							state = terminated.state;
-							if (state.completion.summaryState === "failed") pendingCompletion = undefined;
-							else if (state.completion.summaryState === "requested") {
+							// Round-3 P1 (#218): the bounded-resend intent
+							// is persisted IN the termination save. The old
+							// two-write pattern (transition save, then a
+							// separate intent save) left a crash window
+							// that restored a completion with neither an
+							// attempt identity nor an intent — host recovery,
+							// withdrawal and stop all skip that residue
+							// (the rebuild self-heals it).
+							// bindOutgoingAttempt clears the intent when
+							// the resend actually goes out.
+							const bounded = terminated.state.completion.summaryState === "requested";
+							const settled = bounded
+								? { ...terminated.state, completion: { ...terminated.state.completion, deferredResend: true } }
+								: terminated.state;
+							save(ctx, { ...settled, revision: settled.revision + 1 });
+							state = settled;
+							if (!bounded) pendingCompletion = undefined;
+							else {
 								currentRunId = undefined;
 								// #218-7: the bounded resend is a summary
 								// dispatch too — the shared readiness
 								// conjunction gates it (review finding 5:
 								// the FULL blocker projection gates it too
 								// — dispatchSummary bypasses requestSummary's
-								// internal enforcement). Delta findings 2+4:
-								// not ready (e.g. an owner input queued
-								// mid-run) -> persist the DURABLE
-								// deferred-resend intent so the gated
-								// resend survives a restart and is
-								// re-evaluated at the next blocker-clear
-								// point instead of stranding.
+								// internal enforcement). Not ready (e.g. an
+								// owner input queued mid-run) -> the intent
+								// already persisted above stands for the
+								// next blocker-clear point.
 								if (summaryResendReady(state)) dispatchSummary(ctx, `attempt-${nextSeq()}`);
-								else deferSummaryResend(ctx);
 							}
 						}
 					}

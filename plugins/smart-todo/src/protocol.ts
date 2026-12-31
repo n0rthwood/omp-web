@@ -814,9 +814,15 @@ export function advanceSummaryState(current: SmartTodoCompletion, event: Summary
 		case "host_rejected": {
 			if (current.summaryState !== "requested") return current;
 			const attempts = current.attempts + 1;
+			// Round-3 P1 (#218): the rejected dispatch is dead — the
+			// bounded-resend branch drops the attempt identity with it
+			// (mirroring attempt_terminated). Retaining it made the
+			// deferred-resend intent unreachable (deferredResendIntent
+			// requires an absent attemptId) and let a restart re-charge
+			// the same rejected attempt against the budget.
 			return attempts >= MAX_SUMMARY_ATTEMPTS
 				? { ...current, summaryState: "failed", attempts, summaryFailed: true }
-				: { ...current, attempts };
+				: { ...current, attempts, attemptId: undefined, runId: undefined };
 		}
 		case "ack": {
 			if (current.summaryState !== "waiting_ack") return current;
