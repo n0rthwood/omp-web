@@ -105,7 +105,9 @@ test("BLOCKER 2: a skip recorded for draft A never skips the review of draft B",
 	const a = plannedDraft("gd7A");
 	const skipForA = ownerCtx(5, "in-5", "跳过审查，直接开始", { draftId: a.draftId, draftVersion: a.draftVersion });
 	// A is cancelled and replaced by draft B (a fresh draft, no review).
-	const cancelled = P.goalCancel(a, {}, ownerCtx(6, "in-6", "取消这个草案"));
+	// Eighth review BLOCKER 3: a natural-language cancel must carry the
+	// host-recorded binding of the draft it was captured for.
+	const cancelled = P.goalCancel(a, {}, ownerCtx(6, "in-6", "取消这个草案", { draftId: a.draftId, draftVersion: a.draftVersion }));
 	assert.ok(cancelled.ok, cancelled.error);
 	assert.equal(cancelled.draft.status, "draft_cancelled");
 	let b = P.goalStart(cancelled.draft, { goalText: "换一个目标继续", draftId: "gd7B" }, ownerCtx(7, "in-7", "换个目标继续"));

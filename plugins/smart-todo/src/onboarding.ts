@@ -612,7 +612,13 @@ export const SKIP_REVIEW_UI_OP = "goal_skip_review";
 // requests skipping the review; the original goal-start message, answers,
 // confirmations and unrelated applied events never do (Review6 BLOCKER 3:
 // the agent must not reuse the start message to skip review).
-const SKIP_REVIEW_MARKER_RE = /(跳过|略过|绕过).{0,10}(审查|审核|评审|review)|(不用|不需要|无需|不必|免).{0,6}(审查|审核|评审|review)|skip.{0,14}review|without.{0,18}review|\bno\b.{0,10}review|(直接|马上|立即)(开始|发送|发出|发|执行)/i;
+// Eighth review BLOCKER 2: a request to START the work/review ("直接开始",
+// "直接发送", "马上执行") is NOT a request to waive the review — "直接开始
+// 审查" literally asks to begin the review. Only explicit waive/skip
+// wording counts: 跳过/略过/绕过/不用/无需/免 + review word, the English
+// skip/without/no/waive-review forms, 免审, or 开始/进入实施/开发 (moving
+// straight into implementation/development).
+const SKIP_REVIEW_MARKER_RE = /(跳过|略过|绕过).{0,10}(审查|审核|评审|review)|(不用|不需要|无需|不必|免).{0,6}(审查|审核|评审|review)|免审|(开始|进入)(实施|开发)|skip.{0,14}review|waive.{0,14}review|without.{0,18}review|\bno\b.{0,10}review/i;
 // A skip word negated in the preceding window ("不要跳过审查") is a refusal.
 const SKIP_REVIEW_NEGATION_RE = /(?:不要|别|先不|暂缓|不|没|未|never|do\s*not|don['’]?t|not)\s*[^，。,;；]{0,4}$/i;
 
@@ -790,6 +796,21 @@ export function goalCancel(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 	}
 	if (prev.status === "draft_cancelled") return okOp("goal_cancel", ctx, clone(prev), "already cancelled (idempotent)");
 	if (prev.status === "draft_confirmed") return failOp("goal_cancel", ctx, prev, "草案已确认并 init；取消需走 goal 变更流程", true);
+	// Eighth review BLOCKER 3: a natural-language cancel is authority only
+	// for the draft it was recorded against. The host records every owner
+	// event with the CURRENT draftId/draftVersion at record time, so the
+	// cited event must carry the FULL binding of the draft being cancelled;
+	// an absent, partial, other-draft or stale-version binding rejects. A
+	// cancel message for draft A can therefore never be re-cited to cancel
+	// a later draft B. UI events keep their own op/draft binding check.
+	if (ctx.ownerEvent && ctx.ownerEvent.kind !== "ui") {
+		const ev = ctx.ownerEvent;
+		if (ev.draftId === undefined || ev.draftVersion === undefined) {
+			return failOp("goal_cancel", ctx, prev, `goal_cancel 拒绝：owner 取消事件必须绑定当前草案（${prev.draftId} v${prev.draftVersion}）；未绑定完整草案的事件不授权取消`, true);
+		}
+		if (ev.draftId !== prev.draftId) return failOp("goal_cancel", ctx, prev, `goal_cancel 拒绝：owner 取消事件绑定的是其他草案（${ev.draftId} ≠ ${prev.draftId}）`, true);
+		if (ev.draftVersion !== prev.draftVersion) return failOp("goal_cancel", ctx, prev, `goal_cancel 拒绝：owner 取消事件绑定的是旧版本（v${ev.draftVersion} ≠ v${prev.draftVersion}）`, true);
+	}
 	if (!canTransitionDraft(prev.status, "draft_cancelled")) {
 		return failOp("goal_cancel", ctx, prev, `当前阶段 ${prev.status} 不能取消`);
 	}

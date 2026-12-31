@@ -267,10 +267,13 @@ test("skipReview: negated or interrogative forms carry no skip intent", () => {
 		assert.equal(r.blocked, true);
 		assert.equal(r.draft.proposal, undefined);
 	}
-	// Positive forms are intents (unit level).
-	for (const text of ["跳过审查", "skip the review", "不用审核", "直接开始"]) {
+	// Positive forms are intents (unit level). Eighth review BLOCKER 2:
+	// generic start phrasing ("直接开始") is NOT a skip instruction — only
+	// explicit waive/skip wording is.
+	for (const text of ["跳过审查", "skip the review", "不用审核", "免审", "直接进入实施"]) {
 		assert.equal(P.isSkipReviewIntent(text), true, `"${text}" is a skip instruction`);
 	}
+	assert.equal(P.isSkipReviewIntent("直接开始"), false, "a start request is not a review waiver");
 	assert.equal(P.isSkipReviewIntent(""), false);
 	assert.equal(P.isSkipReviewIntent(undefined), false);
 });

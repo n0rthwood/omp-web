@@ -497,7 +497,7 @@ test("case 0c-skip: skipReview requires an explicit skip-review intent bound to 
 	// but only when the event carries the full current-draft binding
 	// (Seventh BLOCKER 2: the host records that binding when the owner
 	// event is captured).
-	for (const text of ["不用审查，直接开始", "跳过计划审查", "skip the plan review", "直接发送"]) {
+	for (const text of ["不用审查，直接开始", "跳过计划审查", "skip the plan review", "直接进入实施"]) {
 		const r = P.goalPropose(d, { ...args, proposalId: `pS-${text.length}` }, ownerCtx(5, `in-5-${text.length}`, text, { draftId: d.draftId, draftVersion: d.draftVersion }));
 		assert.ok(r.ok, `${text}: ${r.error}`);
 		assert.equal(r.draft.status, "draft_publishing");
@@ -563,10 +563,12 @@ test("case 0c-skip: skipReview requires an explicit skip-review intent bound to 
 });
 
 test("case 0c-skip: isSkipReviewIntent unit — markers need affirmative, non-question skip wording", () => {
-	for (const text of ["跳过计划审查", "跳过 review", "不用审查", "无需评审", "直接开始", "直接发送", "马上执行", "skip the plan review", "Skip Review", "without the independent review", "no review needed", "不用 review，直接发"]) {
+	for (const text of ["跳过计划审查", "跳过 review", "不用审查", "无需评审", "直接进入实施", "免审", "开始实施", "skip the plan review", "Skip Review", "waive the review", "without the independent review", "no review needed", "不用 review，直接发"]) {
 		assert.equal(P.isSkipReviewIntent(text), true, text);
 	}
-	for (const text of ["", "把这个文档作为 goal 启动 smart todo", "确认这个计划", "不包含 UI", "不要跳过审查", "别跳过审查", "先不跳过，等 review 过了再说", "要跳过审查吗？", "要不要跳过审查", "跳过审查了吗", "do not skip the review", "not skip review", "启动 smart todo"]) {
+	// Eighth review BLOCKER 2: generic start/send/execute phrasing — including
+	// "直接开始审查" (a request to BEGIN the review) — is never skip authority.
+	for (const text of ["", "把这个文档作为 goal 启动 smart todo", "确认这个计划", "不包含 UI", "不要跳过审查", "别跳过审查", "先不跳过，等 review 过了再说", "要跳过审查吗？", "要不要跳过审查", "跳过审查了吗", "do not skip the review", "not skip review", "启动 smart todo", "直接开始", "直接开始审查", "直接发送", "马上执行", "立即发送", "马上审查"]) {
 		assert.equal(P.isSkipReviewIntent(text), false, text);
 	}
 });
@@ -579,7 +581,9 @@ test("case 0c: unanswered clarifying questions block into draft_blocked, not pla
 	assert.ok(timedOut.ok, timedOut.error);
 	assert.equal(timedOut.draft.status, "draft_blocked");
 	assert.equal(timedOut.draft.ownerQuestions[0].answer, undefined, "no assumed answer");
-	const cancel = P.goalCancel(timedOut.draft, {}, ownerCtx(5, "in-5", "取消这个草案"));
+	// Eighth review BLOCKER 3: a natural-language cancel must cite the
+	// host-recorded draft binding of the draft it was captured for.
+	const cancel = P.goalCancel(timedOut.draft, {}, ownerCtx(5, "in-5", "取消这个草案", { draftId: timedOut.draft.draftId, draftVersion: timedOut.draft.draftVersion }));
 	assert.ok(cancel.ok, cancel.error);
 	assert.equal(cancel.draft.status, "draft_cancelled");
 	assert.equal(P.nextOnboardingPhase(cancel.draft), "no_goal");
@@ -686,7 +690,7 @@ test("case 5/6: goal change while active pauses the old goal and execution stays
 	assert.equal(P.onboardingExecutionGate({ committed: first.committed, draft: start.draft, control: paused, targetGoalId: "g-old" }), false);
 	assert.equal(Proto.executionAllowed({ committedGoalId: "g-old", initialized: true, confirmed: true, activeDraft: start.draft, control: paused }), false);
 	// owner cancels the new draft: no init, old goal stays paused (no auto-resume)
-	const cancelled = P.goalCancel(start.draft, {}, ownerCtx(21, "in-21", "算了，取消"));
+	const cancelled = P.goalCancel(start.draft, {}, ownerCtx(21, "in-21", "算了，取消", { draftId: start.draft.draftId, draftVersion: start.draft.draftVersion }));
 	assert.ok(cancelled.ok, cancelled.error);
 	assert.equal(cancelled.draft.status, "draft_cancelled");
 	assert.equal(P.onboardingExecutionGate({ committed: first.committed, draft: cancelled.draft, control: paused, targetGoalId: "g-old" }), false, "paused old goal is never auto-resumed");
