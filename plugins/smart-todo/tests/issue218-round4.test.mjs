@@ -210,7 +210,7 @@ test("round-4 P2: a retained marker survives the cancelled dispatch's late settl
 // the dispatchPendingObligations redispatch loop.
 // ---------------------------------------------------------------------------
 
-test("round-4 F5: a re-armed obligation is redispatched within the same activation — the stale set entry never skips it forever", async () => {
+test("round-4 F5 (amended round-5 F-2): one live dispatch per retry — the re-armed record's direct redispatch IS the retry; compaction does not duplicate it", async () => {
 	const helds = [];
 	let acceptanceCalls = 0;
 	const f = await started({
@@ -250,23 +250,27 @@ test("round-4 F5: a re-armed obligation is redispatched within the same activati
 	assert.equal(ob2.status, "pending", "the stale settle re-armed the record");
 	assert.equal(ob2.retryCount, 1, "the re-arm charged one retry");
 	// A queue-preserving rebuild (compaction) re-runs
-	// dispatchPendingObligations. Pre-fix the re-armed record's id was
-	// still in the generation's set (no settle-time deletion), so the
-	// redispatch SKIPPED it — the record would wait for the next
-	// generation boundary. Post-fix the re-arm released the id and the
-	// record is redispatched: the redispatch callback's own chain
-	// produces 4 judge runs (J1 voided, J2 stale, then J_b and J_c
-	// each run ok); the compaction redispatch enqueues one MORE
-	// (J_d) — the 5th run.
+	// dispatchPendingObligations. Round-5 F-2 (#218): the re-armed
+	// record's direct redispatch IS the retry's one live dispatch —
+	// preserveStaleJudgement records the id in the dedupe set when the
+	// direct enqueue succeeds, so the compaction SKIPS the record. The
+	// old expectation (a 5th judge run from the compaction) was
+	// rewarding the bug: a SECOND authoritative judgement for the same
+	// retry, able to close the node via a duplicate `achieved` even
+	// though the first retry kept it open. One live dispatch per retry.
 	await f.emit("session_compact");
 	await tick(12);
+	assert.equal(acceptanceCalls, 3, "the compaction added no judgement while the held dispatch is live");
+	const obMid = (f.state().obligations ?? []).find((o) => o.kind === "acceptance" && o.subjectKey === "acceptance:t1.1");
+	assert.equal(obMid?.status, "pending", "the re-armed record is still pending under the held dispatch");
 	helds[2].resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] });
 	await tick(24);
-	assert.equal(acceptanceCalls, 4, "the stale-settled judgement and the redispatch-callback judgement both ran");
+	assert.equal(acceptanceCalls, 4, "the held dispatch's settlement and the direct retry J_c both ran — no compaction duplicate");
+	assert.equal(helds.length, 4, "exactly four judgement runs — the pre-fix compaction duplicate (J_d) is absent");
 	helds[3].resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] });
 	await tick(24);
-	assert.ok(acceptanceCalls >= 5, `the compaction redispatched the re-armed obligation (acceptanceCalls=${acceptanceCalls})`);
-	for (const h of helds.slice(4)) { h.resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] }); await tick(12); }
+	assert.equal(acceptanceCalls, 4, "J_c's settlement runs no further judgement");
 	const final = (f.state().obligations ?? []).find((o) => o.kind === "acceptance" && o.subjectKey === "acceptance:t1.1");
 	assert.equal(final?.status, "done", "the record terminalizes done through the chain");
+	assert.deepEqual(f.state().acceptanceRuns ?? [], [], "every dispatch marker ends with its settlement");
 });

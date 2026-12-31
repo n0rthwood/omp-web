@@ -510,6 +510,13 @@ function targetsOf(text: string): TargetScan {
 				const junction = before.slice(considered[i].index + considered[i][0].length, considered[i + 1].index);
 				if (!/^[\s、，,/]*$/.test(junction)) break;
 				if (enumSepWord.test(considered[i][0])) continue;
+				// Round-5 F-1 (#218): stoplisted prose BETWEEN runs
+				// terminates the group walk — "from red to blue" is a
+				// directional phrase, not an enumeration of {red, blue}.
+				// A run that is neither an enumeration separator nor an
+				// identifier ends the group; runs before the break keep
+				// the non-adjacent classification.
+				if (!preCueRunIsIdentifier(considered[i][0], true)) break;
 				groupFrom = i;
 			}
 		}
@@ -1339,6 +1346,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  ledger and thread judgements) bypass it — they are not
 		 *  redispatch loops. */
 		const enqueuedObligationIds = new Set<string>();
+		/** Round-5 F-3 (#218): runIds the rebuild's cleanup pass RETAINED
+		 *  for reconstruction (persistObligation failed — the marker is
+		 *  the only retry handle). The acceptance settle skips ending a
+		 *  marker ONLY for these ids; every other stale-generation settle
+		 *  ends its marker as before (round-3 semantics). Cleared when
+		 *  reconstruction succeeds or a cleanup pass ends the marker. */
+		const retainedAcceptanceRunIds = new Set<string>();
 		function makeQueue(): { queue: JudgeQueue; alive: { on: boolean } } {
 			const alive = { on: true };
 			const rawQueue = judgeQueue({
@@ -1501,9 +1515,22 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				terminalizeObligation(ctx, id, kind, `retry_limit_reached:${retryCount}`);
 				return;
 			}
-			if (existing) rearmObligation(ctx, existing.id, retryCount, subject);
-			else persistObligation(ctx, kind, subjectId, subject?.reportId, subject?.reportVersion, false, { ...subject, retryCount });
-			try { redispatch(); } catch { /* durable record stays pending for refill */ }
+			let recordId: string | undefined;
+			if (existing) { rearmObligation(ctx, existing.id, retryCount, subject); recordId = existing.id; }
+			else { recordId = persistObligation(ctx, kind, subjectId, subject?.reportId, subject?.reportVersion, false, { ...subject, retryCount }); }
+			try {
+				redispatch();
+				// Round-5 F-2 (#218): the direct redispatch IS this
+				// retry's one live dispatch — record the id in the
+				// dedupe set so a queue-preserving rebuild (compaction)
+				// does not enqueue a SECOND judgement for the same
+				// retry. The retry's own settle releases the id
+				// (finishObligation / terminalizeObligation /
+				// completeObligation / the next rearm). If redispatch()
+				// throws, no job is live — the id stays released so
+				// dispatchPendingObligations can dispatch it.
+				if (recordId) enqueuedObligationIds.add(recordId);
+			} catch { /* durable record stays pending for refill */ }
 		}
 		/** The subject's newest non-done obligation record: its one working
 		 *  record through the retry cycle (Review6 B5/B6). A done record
@@ -1537,6 +1564,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (!state) return;
 			const targets = (state.acceptanceRuns ?? []).filter((r) => nodeId === undefined || r.nodeId === nodeId);
 			for (const { runId } of targets) {
+				retainedAcceptanceRunIds.delete(runId);
 				try { save(ctx, mutateInternal(state, { op: "acceptance", action: "end", runId }, limits(), "judge")); } catch { /* already ended */ }
 			}
 		}
@@ -1551,6 +1579,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		function endAcceptanceMarkersIn(next: SmartTodoState): SmartTodoState {
 			let out = next;
 			for (const { runId } of [...(next.acceptanceRuns ?? [])]) {
+				retainedAcceptanceRunIds.delete(runId);
 				try { out = mutateInternal(out, { op: "acceptance", action: "end", runId }, limits(), "judge"); } catch { /* already ended */ }
 			}
 			return out;
@@ -2103,7 +2132,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// queue-cancelling rebuild can no longer reconstruct
 					// the obligation. A normal (non-voided) settle still
 					// ends the marker for every outcome.
-					if (runId && !generationLost(born, bornGoal)) endAcceptanceRun(ctx, runId);
+					// Round-5 F-3 (#218): the skip is scoped to the
+					// reconstruction-retention set, not to every lost
+					// generation — a goal_updated objective change keeps
+					// the markers but owns no reconstruction, and a
+					// cancelled dispatch of a replaced goal must not
+					// fence the subtree either; those late settles end
+					// their marker (round-3 semantics). Only a marker
+					// the cleanup pass RETAINED for reconstruction is
+					// spared.
+					if (runId && !retainedAcceptanceRunIds.has(runId)) endAcceptanceRun(ctx, runId);
 				if (outcome.status === "ok" || outcome.status === "skipped") return;
 				// #218-10 (B1e): void a judgement of the replaced goal —
 				// AFTER the marker end (the marker dies with the dispatch
@@ -5112,6 +5150,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						if (id === undefined) kept.add(nodeId);
 					} catch { kept.add(nodeId); }
 				}
+				// Round-5 F-3 (#218): record the retained markers' runIds
+				// so the cancelled dispatch's late settle skips ending
+				// them; release the ids of markers this pass ends.
+				for (const marker of [...(state?.acceptanceRuns ?? [])]) {
+					if (kept.has(marker.nodeId)) retainedAcceptanceRunIds.add(marker.runId);
+					else retainedAcceptanceRunIds.delete(marker.runId);
+				}
 				// End every stale marker except the kept ones: markers of
 				// closed or missing nodes are inert and are cleaned as
 				// before.
@@ -5206,7 +5251,28 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				nextReminder = 0;
 				backoff = 1;
 			}
-			save(ctx, { ...next, pendingContext: true });
+			let persisted = next;
+			// Round-5 F-3 (#218): an objective change under the same goal
+			// id keeps the node tree but voids the in-flight generation's
+			// judgements (goalKey changed → their settles void). Their
+			// dispatch markers are obsolete the moment the objective
+			// changes — isolation ends markers in the same save as a goal
+			// replacement; mirror that here so a late settle (or a job
+			// dropped without one) can never leave an orphaned fence.
+			// Retained markers (the reconstruction contract) are kept:
+			// the reconstruction obligation is the ledger there, and the
+			// next queue-cancelling rebuild owns it. Minimal choice: end
+			// the obsolete markers and let existing obligation recovery
+			// (dispatchPendingObligations) take over — syncGoal preserves
+			// nodes/reports, so no reconstruction obligations are created
+			// here.
+			if (state && goalKey(state) !== goalKey(next)) {
+				for (const { runId } of [...(next.acceptanceRuns ?? [])]) {
+					if (retainedAcceptanceRunIds.has(runId)) continue;
+					try { persisted = mutateInternal(persisted, { op: "acceptance", action: "end", runId }, limits(), "judge"); } catch { /* already ended */ }
+				}
+			}
+			save(ctx, { ...persisted, pendingContext: true });
 			seedLedger(ctx);
 		}));
 
