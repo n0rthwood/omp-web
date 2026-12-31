@@ -122,3 +122,76 @@ test("round-4 P1: the termination save keeps its own state — the next ordinary
 	assert.ok(b.state().inputs.some((e) => e.eventId === "q-p12-second"), "the post-termination mutation survives the restart");
 	assert.equal(b.state().completion.deferredResend, true, "the termination intent survives too");
 });
+
+// ---------------------------------------------------------------------------
+// Round-4 P2 (#218): a same-session branch cancels a RUNNING first-round
+// acceptance and the reconstruction's persistObligation fails at the 64-
+// slot cap — the cleanup pass RETAINS the marker (round-3 P2) as the
+// only retry handle. The cancelled provider's LATER settlement ran
+// settle's first statement endAcceptanceRun(runId) BEFORE the
+// generationLost guard, deleting the retained marker: with no obligation
+// either, the next queue-cancelling rebuild found nothing to retry and
+// the node stranded with neither fence nor record. The settle now skips
+// the marker end when its generation is lost (a normal, non-voided
+// settle still ends the marker for every outcome).
+// ---------------------------------------------------------------------------
+
+test("round-4 P2: a retained marker survives the cancelled dispatch's late settlement — the obligation is retried once slots free", async () => {
+	const helds = [];
+	let acceptanceCalls = 0;
+	const f = await started({
+		judge: (kind) => {
+			if (kind !== "acceptance") return undefined;
+			acceptanceCalls++;
+			const h = Promise.withResolvers();
+			helds.push(h);
+			return h.promise;
+		},
+	}, GOAL, TREE);
+	await tick();
+	// A first-round acceptance is in flight (held): it carries its
+	// marker and persists no obligation.
+	await f.tool({ op: "report", id: "t1.1", ...REPORT_A });
+	await tick(12);
+	assert.equal(acceptanceCalls, 1, "precondition: the first-round acceptance is running");
+	const firstRun = (f.state().acceptanceRuns ?? []).find((r) => r.nodeId === "t1.1");
+	assert.ok(firstRun, "precondition: the in-flight dispatch carries its marker");
+	// Saturate the obligation slots: all 64 hold live (pending,
+	// non-terminal) stop-kind filler records — inert for dispatch.
+	const base = f.state();
+	const fillers = Array.from({ length: 64 }, (_, i) => ({ id: `filler-${i + 1}`, kind: "stop", subjectId: `filler-${i + 1}`, judgementId: `j-filler-${i + 1}`, dependencies: {}, status: "pending", attempts: 0 }));
+	f.pi.appendEntry("smart-todo-state", { ...base, revision: base.revision + 1, obligations: fillers });
+	// Rebuild #1 (queue-cancelling): the reconstruction's persistObligation
+	// hits the 64-slot cap — the marker is RETAINED for a retry.
+	await f.emit("session_branch");
+	await tick(12);
+	assert.ok((f.state().acceptanceRuns ?? []).some((r) => r.nodeId === "t1.1"), "the marker survives the failed reconstruction");
+	assert.ok(!(f.state().obligations ?? []).some((o) => o.kind === "acceptance"), "nothing was persisted through the cap");
+	// The cancelled provider settles LATER: its settle must NOT end the
+	// retained marker. Pre-fix the first settle statement ended it and
+	// the generationLost guard then voided with no obligation — the next
+	// rebuild had neither marker nor record to retry.
+	helds[0].resolve({ achieved: true, method_ok: true, reasoning: "done", quotes: [], gaps: [] });
+	await tick(12);
+	assert.ok((f.state().acceptanceRuns ?? []).some((r) => r.nodeId === "t1.1"), "the late cancelled settlement leaves the retained marker intact");
+	// Free slots: the next rebuild retries — the obligation persists,
+	// is dispatched and judged, and the retained marker is cleared once
+	// its replacement exists.
+	const freed = { ...f.state(), revision: f.state().revision + 1, obligations: f.state().obligations.slice(0, 32) };
+	f.pi.appendEntry("smart-todo-state", freed);
+	await f.emit("session_branch");
+	await tick(12);
+	const ob = (f.state().obligations ?? []).find((o) => o.kind === "acceptance" && o.subjectKey === "acceptance:t1.1");
+	assert.ok(ob, "the retry persisted the obligation");
+	// The RETAINED marker is cleared; the re-dispatched judgement
+	// legitimately mints a FRESH marker for the node (its run holds
+	// the fence while it judges), so the assertion tracks the old
+	// run id, not the node.
+	assert.ok(!(f.state().acceptanceRuns ?? []).some((r) => r.runId === firstRun.runId), "the retained marker is cleared once the obligation persisted");
+	assert.equal(acceptanceCalls, 2, "the reconstructed obligation was re-dispatched and judged");
+	helds[1].resolve({ achieved: true, method_ok: true, reasoning: "done", quotes: [], gaps: [] });
+	await tick(24);
+	const done = (f.state().obligations ?? []).find((o) => o.kind === "acceptance" && o.subjectKey === "acceptance:t1.1");
+	assert.equal(done?.status, "done", "the retried acceptance settles done");
+	assert.deepEqual(f.state().acceptanceRuns ?? [], [], "the retried judgement's own marker ends with its settlement");
+});

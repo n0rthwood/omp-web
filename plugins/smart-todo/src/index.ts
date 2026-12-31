@@ -2071,7 +2071,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// stale, cancelled and skipped alike; a skipped job
 					// never minted one, and a waiting job cancelled
 					// without settlement never ran, so never minted one).
-				if (runId) endAcceptanceRun(ctx, runId);
+					// Round-4 P2 (#218): EXCEPT when the dispatch's
+					// generation is lost and the rebuild's cleanup pass
+					// RETAINED its marker for reconstruction — a
+					// first-round acceptance whose replacement obligation
+					// never persisted (the 64-slot cap) keeps the marker
+					// as the only retry handle; a late settle of the
+					// cancelled dispatch must not delete it, or the next
+					// queue-cancelling rebuild can no longer reconstruct
+					// the obligation. A normal (non-voided) settle still
+					// ends the marker for every outcome.
+					if (runId && !generationLost(born, bornGoal)) endAcceptanceRun(ctx, runId);
 				if (outcome.status === "ok" || outcome.status === "skipped") return;
 				// #218-10 (B1e): void a judgement of the replaced goal —
 				// AFTER the marker end (the marker dies with the dispatch
