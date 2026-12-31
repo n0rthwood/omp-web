@@ -2256,6 +2256,21 @@ function dropBranch(next: SmartTodoState, target: SmartTodoNode, seq: number): v
 		delete node.completedSeq;
 		node.updatedSeq = seq;
 	}
+	// #219-1: a judgement obligation whose subject was dropped is dead work.
+	// Terminalize the live records (pending/running) with the state-legal
+	// terminal mapping — the reducer-side equivalent of index.ts
+	// `terminalRecord` (triage/thread/owner_need → stale, everything else →
+	// failed, attempts raised to the retry limit so a later refill pass
+	// keeps the record terminal instead of requeueing it). Never `done`:
+	// the judgement did not succeed, it lost its subject.
+	const limit = 1 + (next.cycle?.maxJudgeRetries ?? 2);
+	const droppedIds = new Set([target.id, ...descendantsOf(next, target.id).map((d) => d.id)]);
+	for (const obligation of next.obligations) {
+		if ((obligation.status !== "pending" && obligation.status !== "running") || !droppedIds.has(obligation.subjectId)) continue;
+		obligation.status = obligation.kind === "triage" || obligation.kind === "thread" || obligation.kind === "owner_need" ? "stale" : "failed";
+		(obligation as unknown as Record<string, unknown>).terminalReason = "subject_dropped";
+		obligation.attempts = Math.max(obligation.attempts, limit);
+	}
 }
 
 function mutateDecide(prev: SmartTodoState, params: Record<string, unknown>): SmartTodoState {
