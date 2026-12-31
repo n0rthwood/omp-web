@@ -30,11 +30,14 @@ import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-sett
 // The native-continuation arbiter must enforce the SAME auto-advance/cycle
 // budget the plugin scheduler enforces (BLOCKER 10), so the exhaustion
 // predicate comes from the plugin's own pure protocol module — no drift.
-// #220-3: the charge reuses the plugin's own pure scheduler reducer
-// (recordWake) so a native continuation is booked against the cycle budget
-// exactly like the plugin's stop-continue path — no second bookkeeping rule.
+// #220-3: the charge is booked through the plugin's OWN state owner
+// (chargeSmartTodoWake -> recordCycleWake -> save), so a native continuation
+// is counted against the cycle budget exactly like the plugin's stop-continue
+// path — no second bookkeeping rule, and no journal append behind the
+// plugin's in-memory state (which its next revision-bearing save would
+// clobber).
 import { cycleExhausted, type AutoAdvanceCycle } from "../../plugins/smart-todo/src/protocol";
-import { recordWake } from "../../plugins/smart-todo/src/scheduler";
+import { chargeSmartTodoWake } from "../../plugins/smart-todo/src/index";
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import type { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -973,42 +976,51 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // withholds the enqueue, so a later owner action resumes continuation
   // normally.
   //
-  // #220-3: the gate is the single choke point the SDK's RpcGoalController
-  // consults before EVERY native continuation enqueue, so it is also where a
-  // native continuation must be CHARGED. Reading the budget without ever
-  // draining it let an active goal loop past maxAutoWakes: the plugin scheduler
-  // books its own auto-advance through recordCycleWake -> recordWake, and a
-  // native continuation is the host's auto-advance and must obey the same rule.
-  // Each ALLOW therefore books one wake, mirroring the stop-continue charge path
-  // exactly (the recordWake reducer, noProgress preserved because wake
-  // bookkeeping is not a progress judgement, revision bumped). The charge is
-  // best-effort and touches only the Smart TODO cycle budget — never the goal's
-  // durable state — and a failed bookkeeping write never blocks the continuation.
+  // #220-3: a native goal continuation is charged into the unified wake
+  // budget at ACTUAL DISPATCH — not at the gate. The SDK's
+  // RpcGoalController consults session.goalContinuationGate when it SCHEDULES
+  // a continuation AND when it ADMITS it (rpc-goal.ts #scheduleContinuation),
+  // and probes it on session changes; charging there spends wakes without
+  // dispatch — with one wake left the schedule probe would consume it and the
+  // admission would then REJECT the continuation that should have run. The
+  // gate therefore stays READ-ONLY. The one host-observable dispatch point is
+  // session.promptCustomMessage with customType "goal-continuation" — the
+  // controller's enqueue — which resolves true only when the submission is
+  // picked up by an agent turn. Each successful dispatch is charged exactly
+  // once through the plugin's state owner (chargeSmartTodoWake ->
+  // recordCycleWake -> save), so the plugin's in-memory state,
+  // persistedRevision and the durable store move together: a host journal
+  // append would be clobbered by the plugin's next revision-bearing save
+  // reusing the revision number. What gets charged is owned by the plugin's
+  // epoch-scoped state, so a reset with no new Smart TODO state charges
+  // nothing and never republishes a pre-reset snapshot.
   const chargeNativeContinuationWake = (): void => {
     try {
-      const entries = sessionManager.getEntries();
-      let state: unknown;
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = entries[i] as { type?: unknown; customType?: unknown; data?: unknown } | null;
-        if (entry && typeof entry === "object" && entry.type === "custom" && entry.customType === "smart-todo-state" && entry.data && typeof entry.data === "object") { state = entry.data; break; }
-      }
-      // No journalled state, or no real cycle: there is no budget to charge —
-      // the gate's cycleExhausted read is equally inert here — so stay silent.
-      if (!state || typeof state !== "object") return;
-      const st = state as { cycle?: unknown; revision?: unknown };
-      if (!st.cycle || typeof st.cycle !== "object") return;
-      const next = recordWake({ cycle: st.cycle as AutoAdvanceCycle }, "wake", { actionId: "native-continuation", progress: false });
-      const manager = sessionManager as unknown as { appendCustomEntry?: (customType: string, data: unknown) => unknown; flushSync?: () => unknown };
-      if (typeof manager.appendCustomEntry !== "function") return;
-      manager.appendCustomEntry("smart-todo-state", { ...(state as object), cycle: { ...next.cycle, noProgress: (st.cycle as AutoAdvanceCycle).noProgress }, revision: (typeof st.revision === "number" ? st.revision : 0) + 1 });
-      if (typeof manager.flushSync === "function") manager.flushSync();
+      chargeSmartTodoWake(sessionManager.getSessionId(), "native_goal_continuation");
     } catch { /* budget bookkeeping must never block the continuation itself */ }
   };
-  session.goalContinuationGate = () => {
-    const allowed = smartTodoAllowsNativeContinuation(sessionManager.getEntries());
-    if (allowed) chargeNativeContinuationWake();
-    return allowed;
-  };
+  session.goalContinuationGate = () => smartTodoAllowsNativeContinuation(sessionManager.getEntries());
+  // Dispatch observation: wrap the controller's enqueue seam. The wrapper
+  // returns the ORIGINAL promise untouched (resolution/rejection semantics
+  // are preserved for RpcGoalController); the charge rides a side handler
+  // that fires only on a dispatched === true resolution. A session without
+  // the method (test stubs) is simply not wrapped.
+  if (typeof session.promptCustomMessage === "function") {
+    // The session's enqueue seam is a generic method; the host replaces it
+    // with a concrete passthrough that only observes the dispatch result.
+    // The cast erases the type parameter — the runtime contract is identical
+    // (same arguments, same Promise<boolean>, rejections pass through to the
+    // controller).
+    const enqueue = session as unknown as { promptCustomMessage: (message: unknown, options?: unknown) => Promise<boolean> };
+    const originalPromptCustomMessage = enqueue.promptCustomMessage.bind(session);
+    enqueue.promptCustomMessage = (message, options) => {
+      const dispatched = originalPromptCustomMessage(message, options);
+      if (message && typeof message === "object" && "customType" in message && message.customType === "goal-continuation") {
+        dispatched.then((ok) => { if (ok === true) chargeNativeContinuationWake(); }, () => { /* the controller reports the failed dispatch; nothing to charge */ });
+      }
+      return dispatched;
+    };
+  }
 
   // Shadow registry: runRpcMode's own registry is a local const, unreachable
   // from here. This one subscribes to the same bus for snapshots/transcript
