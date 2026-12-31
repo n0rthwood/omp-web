@@ -14,7 +14,7 @@ import {
 	MAX_OWNER_MESSAGES_BYTES, type ContinueReason, type ReportTally,
 } from "./render";
 import {
-	applySummaryAck, attemptTerminated, bindOutgoingAttempt, buildNativeGoalCompletion, hostAccepted, invalidateCompletion, isSummaryAckFor, recoverSummaryAttempt, requestSummary, shouldCloseRootT0, type SummaryAckCandidate,
+	applySummaryAck, attemptTerminated, bindOutgoingAttempt, buildNativeGoalCompletion, completionBlockers as fullCompletionBlockers, hostAccepted, invalidateCompletion, isSummaryAckFor, recoverSummaryAttempt, requestSummary, shouldCloseRootT0, type SummaryAckCandidate,
 } from "./completion";
 import { applyThreadJudgeOutput } from "./threads";
 import { arbitrateContinuation, bindDependencies, canAutoAdvance, deriveWorkPhase, recordWake, refillObligations, startCycle, validateObligationDependencies, type RefillResult, type SchedulerObligation } from "./scheduler";
@@ -114,8 +114,13 @@ const DRAFT_REVIEW_MAX_ATTEMPTS = 3;
 const DRAFT_REVIEW_RETRY_MS = 2_000;
 /** #218-9 (B2d): control-mode restriction ranks. The withdrawal
  *  replay may only TIGHTEN a pause whose origin is not in state.inputs,
- *  never loosen it. */
-const CONTROL_MODE_RESTRICTION: Record<string, number> = { active: 0, paused_by_owner: 1, scope_uncertain: 2, completed: 3 };
+ *  never loosen it. The ranking follows transitionControl's priority
+ *  (input.ts): paused beats scope_uncertain — a pause from
+ *  scope_uncertain lands on paused_by_owner, a scope clarification from
+ *  paused_by_owner does not resume — so a replay may demote scope
+ *  uncertainty over an owner pause NEVER (review finding 8: the old
+ *  ranks contradicted transitionControl and demoted owner pauses). */
+const CONTROL_MODE_RESTRICTION: Record<string, number> = { active: 0, scope_uncertain: 1, paused_by_owner: 2, completed: 3 };
 const MAX_FULL_REPORTS = 16;
 const MAX_FULL_REPORT_CHARS = 120_000;
 const MAX_JOBS = 64;
@@ -369,9 +374,20 @@ function targetsOf(text: string): Set<string> {
 		const cue = m[0];
 		// The window after the cue stops at sentence punctuation; the
 		// short window before it catches "北京服务器"/"A 环境" phrasing.
+		// Review finding 10: only the run ADJACENT to the cue is an
+		// identifier. The before window contributes its LAST run ("北京"
+		// of "北京服务器", "A" of "A 环境"); the after window contributes
+		// every run it carries ("A 和 B" enumerates two targets). Scanning
+		// the whole window made the target set depend on the PROSE around
+		// the cue: "deploy to server A" and "agree to deploy to server A"
+		// named different targets because the longer sentence pulled
+		// "deploy"/"to" into the before window.
 		const after = lower.slice(m.index + cue.length, m.index + cue.length + 32).split(/[。？！；;:\n]/)[0];
 		const before = lower.slice(Math.max(0, m.index - 12), m.index).split(/[。？！；;:\n]/).pop() ?? "";
-		for (const run of `${before}\u0000${after}`.matchAll(TARGET_RUN)) {
+		const beforeRuns = [...before.matchAll(TARGET_RUN)];
+		const runs: RegExpMatchArray[] = beforeRuns.length > 0 ? [beforeRuns[beforeRuns.length - 1]] : [];
+		runs.push(...after.matchAll(TARGET_RUN));
+		for (const run of runs) {
 			const raw = run[0];
 			if (/^[\u4e00-\u9fff]+$/.test(raw)) {
 				let kept = raw;
@@ -474,6 +490,16 @@ function isOpen(node: SmartTodoState["nodes"][number]) {
 
 function goalKey(state: SmartTodoState): string {
 	return `${state.goal.nativeGoalId ?? "plugin"}\u0000${state.goal.text}`;
+}
+
+/** Review finding 4: the COMPLETE goal identity a dispatch stamp
+ *  carries. goalId alone survives a mutateInit that rewrites the goal
+ *  TEXT under a preserved goalId (the plugin clone branch), so a late
+ *  inline result would pass a goalId-only comparison and reconstruct
+ *  bindings against the replacement; goalKey folds the native goal id
+ *  and the goal text into the stamp. */
+function goalStamp(state: SmartTodoState | undefined): string | undefined {
+	return state?.goalId === undefined ? undefined : `${state.goalId}\u0000${goalKey(state)}`;
 }
 
 function snapshot(ctx: ExtensionContext) {
@@ -857,7 +883,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  (old t1 is not new t1); in-flight judgements belong to the old
 		 *  goal. Cancel the queue and clear the map so a late old-goal
 		 *  delivery finds no binding and is ignored. */
-		function isolateGoalReplacement(ctx: ExtensionContext) {
+		function isolateGoalReplacement(ctx: ExtensionContext, endMarkers = true) {
 			judging.queue.cancel();
 			// #218-10 (B1e): the replacement advances the dispatch epoch:
 			// every judgement dispatched under the old goal captured
@@ -870,8 +896,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// #218-5 (B1c): the old goal's markers reference node ids the
 			// new goal re-mints — a stale marker would fence the new
 			// goal's auto-close scan. End them all: the dispatches that
-			// carried them were just cancelled.
-			endAcceptanceRunMarkers(ctx);
+			// carried them were just cancelled. Review finding 3: the
+			// public replacement path folds the marker end into the
+			// replacement state and persists ONCE (endMarkers=false) —
+			// a separate save here would collide on revision and the
+			// journal would dedupe the goal change away.
+			if (endMarkers) endAcceptanceRunMarkers(ctx);
 			jobs = {};
 			captured = {};
 			// #218-10 (B1e): the binding stamps die with the bindings.
@@ -1353,6 +1383,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				try { save(ctx, mutateInternal(state, { op: "acceptance", action: "end", runId }, limits(), "judge")); } catch { /* already ended */ }
 			}
 		}
+		/** Review finding 3: the PURE variant of endAcceptanceRunMarkers —
+		 *  returns `next` with every acceptance-dispatch marker ended,
+		 *  WITHOUT saving. The caller persists the state itself so the
+		 *  marker end lands in the SAME journal entry as the goal
+		 *  replacement: a separate save here would land at the same
+		 *  revision the replacement is about to save at, and save()'s
+		 *  revision dedupe would drop the goal change out of the journal
+		 *  (the stale marker would then be restored from it). */
+		function endAcceptanceMarkersIn(next: SmartTodoState): SmartTodoState {
+			let out = next;
+			for (const { runId } of [...(next.acceptanceRuns ?? [])]) {
+				try { out = mutateInternal(out, { op: "acceptance", action: "end", runId }, limits(), "judge"); } catch { /* already ended */ }
+			}
+			return out;
+		}
 		/** #218-4 (B1b): a pending record whose subject node is closed or
 		 *  gone is stranded work: its judgement is a no-op (a closed node
 		 *  is never rejudged — the enqueue paths bail on it), so the
@@ -1377,6 +1422,30 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  before the recovery re-dispatch, which mints fresh markers for
 		 *  the work that is genuinely live. */
 		let acceptanceMarkersStale = false;
+		/** Review finding 2: open nodes whose acceptance-dispatch markers a
+		 *  queue-cancelling rebuild cleared but that have NO persisted
+		 *  obligation for the recovery re-dispatch to find — a first-round
+		 *  acceptance mints its marker at dispatch and persists no record,
+		 *  so the interrupted judgement would be discarded with the dead
+		 *  process. Captured before the markers are cleared; re-dispatched
+		 *  once the judge surface is live (enabled() false during a cold
+		 *  start keeps the list for the session_start re-entry). */
+		let staleAcceptanceNodes: string[] = [];
+		function redispatchStaleAcceptance(ctx: ExtensionContext): void {
+			if (!state || !enabled() || !judgeOn() || staleAcceptanceNodes.length === 0) return;
+			const remaining: string[] = [];
+			for (const nodeId of staleAcceptanceNodes) {
+				try {
+					// A persisted pending/running record is the recovery
+					// re-dispatch's job — never double-dispatch it.
+					const live = state.obligations.some((o) => o.kind === "acceptance" && (o.status === "pending" || o.status === "running")
+						&& (o as unknown as ObligationSubject).subjectKey === `acceptance:${nodeId}`);
+					if (live) continue;
+					enqueueReportJudges(ctx, nodeId, [], "acceptance");
+				} catch { remaining.push(nodeId); }
+			}
+			staleAcceptanceNodes = remaining;
+		}
 		/** #218-5 (B1c): mint and persist an acceptance-dispatch marker
 		 *  for nodeId: the auto-close scan must not close the node out
 		 *  from under an in-flight (or waiting) acceptance judgement
@@ -1511,14 +1580,22 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  goal identity carries no stamp — there is nothing to
 		 *  validate against. */
 		function stampDispatchGeneration(key: string): void {
-			if (state?.goalId !== undefined) dispatchGenerations.set(key, state.goalId);
+			// Review finding 4: the stamp carries the COMPLETE goal identity
+			// (goalId + goalKey) — a goalId-only stamp survives a goal-text
+			// rewrite under a preserved goalId.
+			const stamp = goalStamp(state);
+			if (stamp !== undefined) dispatchGenerations.set(key, stamp);
 		}
 		/** #218-10 (B1e) / #220-4: stamp a task tool call's toolCallId
 		 *  with the goal it was dispatched under, bounded like the
 		 *  dispatch bookkeeping (the oldest stamps go first). */
 		function stampTaskCallGeneration(toolCallId: string): void {
-			if (state?.goalId === undefined) return;
-			taskCallGenerations.set(toolCallId, state.goalId);
+			// Review finding 4: the COMPLETE goal identity (goalId + goalKey)
+			// — a goalId-only stamp survives a goal-text rewrite under a
+			// preserved goalId (mutateInit's clone branch).
+			const stamp = goalStamp(state);
+			if (stamp === undefined) return;
+			taskCallGenerations.set(toolCallId, stamp);
 			if (taskCallGenerations.size > MAX_JOBS) {
 				for (const key of [...taskCallGenerations.keys()].slice(0, taskCallGenerations.size - MAX_JOBS)) taskCallGenerations.delete(key);
 			}
@@ -1531,12 +1608,23 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  the new goal's same-named node. */
 		function voidedDispatchGeneration(id: string): boolean {
 			const stamp = dispatchGenerations.get(id);
-			if (stamp === undefined || state?.goalId === undefined || stamp === state.goalId) return false;
+			// Review finding 4: the comparison is against the COMPLETE goal
+			// identity, not the bare goalId.
+			if (stamp === undefined || state?.goalId === undefined || stamp === goalStamp(state)) return false;
 			const node = jobs[id];
 			delete jobs[id];
 			dispatchGenerations.delete(id);
 			try { pi.appendEntry("smart-todo-voided-dispatch", { key: id, ...(node !== undefined ? { node } : {}), goalId: stamp, currentGoalId: state.goalId, at: nowIso() }); } catch { /* audit is advisory */ }
 			return true;
+		}
+		/** Durable subject identity for one ledger judgement (review finding
+		 *  1): the owner input it judges, or the goal seed. Shared by the
+		 *  job and the receipt-path enqueue-time persist so both name the
+		 *  SAME record. */
+		function ledgerSubjectFor(owner: { ownerInputEventId?: string; ownerMessageId?: string }): ObligationSubject {
+			return owner.ownerInputEventId
+				? { subjectKey: `ledger:${owner.ownerInputEventId}`, ownerInputEventId: owner.ownerInputEventId, ...(owner.ownerMessageId ? { ownerMessageId: owner.ownerMessageId } : {}) }
+				: { subjectKey: "ledger:goal" };
 		}
 		function ledgerJob(ctx: ExtensionContext, owner: Parameters<typeof ledgerMaterials>[1] & { ownerInputEventId?: string; ownerMessageId?: string }): JudgeJob & { source: { kind: "goal" | "owner_message" }; tag(result: JudgeResult): JudgeResult } {
 			const born = epoch;
@@ -1572,9 +1660,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// Durable subject: the owner input this ledger judges. Without
 			// an input identity it is the goal seed, never a shared
 			// bucket other inputs can reuse (BLOCKER 9/10).
-			const subject: ObligationSubject = owner.ownerInputEventId
-				? { subjectKey: `ledger:${owner.ownerInputEventId}`, ownerInputEventId: owner.ownerInputEventId, ...(owner.ownerMessageId ? { ownerMessageId: owner.ownerMessageId } : {}) }
-				: { subjectKey: "ledger:goal" };
+			const subject: ObligationSubject = ledgerSubjectFor(owner);
 			const job = {
 				kind: "ledger" as const,
 				timeoutMs: settings.judgeTimeoutMs,
@@ -1637,7 +1723,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// `skipped` job (no materials at dispatch) persisted
 				// nothing, and its settle early-returns.
 			settle: (outcome: JudgeOutcome) => {
-				if (outcome.status === "ok" || outcome.status === "skipped") return;
+				if (outcome.status === "ok") return;
+				if (outcome.status === "skipped") {
+					// Review finding 1: a receipt-path job can carry an
+					// obligation persisted at ENQUEUE time. A skipped job
+					// (no materials: state gone / not running) must settle
+					// that record instead of stranding it pending forever;
+					// B1d's dispatch-time persist never produced a record
+					// for a skipped job, so this only ever fires for the
+					// enqueue-persisted record.
+					if (obligationId !== undefined) finishObligation(ctx, obligationId, "stale");
+					return;
+				}
 				// #218-10 (B1e): the goal this judgement was dispatched
 				// for is gone (replaced / epoch advanced): void it — the
 				// old record is terminalized, the void is journalled, and
@@ -3105,6 +3202,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (goalVerificationForState(s, { now: nowIso() }).state !== "satisfied") reasons.push("goal verification is not satisfied");
 			return reasons;
 		}
+		/** Review finding 5: the FULL state-level blocker projection
+		 *  (completion.ts) for the paths that call dispatchSummary
+		 *  DIRECTLY — the recovery resend, the terminated-attempt resend
+		 *  and the withdrawal re-evaluation — which bypass
+		 *  requestSummary, whose internal enforcement is the only thing
+		 *  that ever checked pending obligations, control, disabled and
+		 *  onboarding on them. The summary_state blocker is excluded:
+		 *  these paths dispatch FROM a requested/failed summary state by
+		 *  design. */
+		function fullSummaryBlockers(s: SmartTodoState): string[] {
+			return fullCompletionBlockers(s).filter((b) => b.kind !== "summary_state").map((b) => b.reason);
+		}
 		/** Request the one summary when work is clear and verification is
 		 *  satisfied. Used both at stop entry and after a judge pass that
 		 *  may have just created the missing verification records. */
@@ -3573,7 +3682,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				try { recordOwnerEvent(ctx, answerText, answerEventId); } catch { /* state registration below still lands */ }
 			}
 			const base = answerEventId && answerText ? registerOwnerAnswerInput(old, answerEventId, answerText) : old;
-			const next = mutate(base, input, limits(), origin, first ? human.at(-1) && redact(human.at(-1)!.slice(0, 512)).slice(0, 160) : undefined);
+			// `let`: the goal-replacement isolation folds the marker clear
+			// into the replacement state (review finding 3) before the
+			// single save below.
+			let next = mutate(base, input, limits(), origin, first ? human.at(-1) && redact(human.at(-1)!.slice(0, 512)).slice(0, 160) : undefined);
 			if (next !== old) {
 				// Seventh review 12: a goal change through a public op
 				// isolates the dispatch epoch exactly like goal_confirm.
@@ -3581,7 +3693,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// preserving prev.goalId can never regress (its ids are
 				// equal), while a replacement minting a new id isolates
 				// even when the goal text is unchanged.
-				if (old && (goalKey(old) !== goalKey(next) || (old.goalId !== undefined && next.goalId !== undefined && old.goalId !== next.goalId))) isolateGoalReplacement(ctx);
+				// Review finding 3: clear the old goal's acceptance markers
+				// INSIDE the replacement state and persist the replacement
+				// in ONE save (below). Isolating first would end the
+				// markers with a separate save at the same revision the
+				// replacement lands on: the journal would dedupe the goal
+				// change away and restore the stale marker from it.
+				if (old && (goalKey(old) !== goalKey(next) || (old.goalId !== undefined && next.goalId !== undefined && old.goalId !== next.goalId))) {
+					next = endAcceptanceMarkersIn(next);
+					isolateGoalReplacement(ctx, false);
+				}
 				backoff = 1;
 				nextReminder = turn;
 				save(ctx, { ...next, pendingContext: origin === "user" || !old });
@@ -4019,8 +4140,23 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				const currentMode = state.control.mode;
 				const citesWithdrawn = state.control.inputId === eventId;
 				const derivedTightens = CONTROL_MODE_RESTRICTION[derived.mode] > CONTROL_MODE_RESTRICTION[currentMode];
+				// Review finding 7: chained pauses. Two queued pause inputs
+				// admit under ONE control record citing the FIRST (the
+				// admission only writes control while the mode differs);
+				// withdrawing it leaves the derived mode UNCHANGED — the
+				// surviving pause still holds — so the mode-inequality gate
+				// below skipped the save and control kept citing the
+				// withdrawn event; withdrawing the second pause could no
+				// longer restore active. Rebind the provenance to the
+				// surviving derived control even when the mode is unchanged
+				// (a direct save: the reducer's control op rejects a
+				// no-mode-change).
+				const rebindProvenance = derived.mode === currentMode && currentMode !== "completed" && citesWithdrawn
+					&& typeof derived.inputId === "string" && derived.inputId !== "";
 				if (derived.mode !== currentMode && currentMode !== "completed" && (currentMode === "active" || citesWithdrawn || derivedTightens)) {
 					save(ctx, mutateInternal(state, { op: "control", mode: derived.mode, reason: `input ${eventId} withdrawn`, inputId: eventId, ownerMessageId: eventId }, limits(), "user"));
+				} else if (rebindProvenance) {
+					save(ctx, { ...state, versions: { ...state.versions, controlVersion: state.versions.controlVersion + 1 }, control: { ...derived, reason: `input ${eventId} withdrawn`, setBy: derived.setBy ?? "owner" }, revision: state.revision + 1 });
 				}
 			} catch { /* withdrawn record stands; gates re-derive on next input */ }
 			const released = releasableInputs({
@@ -4042,6 +4178,26 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					} as never, id, nowIso());
 					if (applied.applied && state) save(ctx, mutateInternal(state, { op: "input", eventId: id, text: applied.event?.text ?? "", state: "applied", arrivedAt: applied.event?.arrivedAt ?? nowIso() }, limits(), "user"));
 				} catch { /* queued input stays queued for the next pass */ }
+			}
+			// Review finding 6: a deferred summary resend strands when its
+			// blocker is WITHDRAWN instead of consumed — the consumption
+			// path invalidates the pending completion (ingestOwnerInput),
+			// withdrawal never did: summaryState stays `requested` (the
+			// terminated attempt's ids are cleared) and nothing re-requests
+			// it, stranding the goal. Re-evaluate the deferred resend
+			// here: ready now -> dispatch it; still blocked -> invalidate
+			// the undispatched request (nothing is in flight: the attempt
+			// was terminated) so the next stop re-requests from `none`.
+			if (state && state.completion.summaryState === "requested" && !pendingDispatch) {
+				if (summaryDispatchReady(state).length === 0 && fullSummaryBlockers(state).length === 0) {
+					dispatchSummary(ctx, `attempt-${nextSeq()}`);
+				} else {
+					try {
+						const inv = invalidateCompletion(state);
+						if (inv.ok) { save(ctx, { ...inv.state, revision: inv.state.revision + 1 }); state = inv.state; }
+					} catch { /* the request stays; the next stop re-derives */ }
+					pendingCompletion = undefined;
+				}
 			}
 			return { withdrawn: true, releasable: released };
 		}
@@ -4319,6 +4475,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// recovery re-dispatch (compaction skips this block on
 				// purpose — its queue and markers stay live).
 				acceptanceMarkersStale = true;
+				// Review finding 9: the cancelled generation takes any
+				// re-entered draft-plan review with it — reset the
+				// re-entry marker so the review re-enqueues instead of
+				// stranding the draft. Idempotency within one activation
+				// is preserved: rebuild's own re-entry (and the
+				// session_start one after it) re-arm the marker in the
+				// SAME pass.
+				draftReviewReenteredFor = undefined;
 				if (id !== sessionId) judging = makeQueue();
 				epoch++;
 				cards = [];
@@ -4546,7 +4710,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 							// consuming that input invalidates the pending
 							// completion (ingestOwnerInput) and the next
 							// stop re-requests from `none`.
-							if (summaryDispatchReady(state).length === 0) dispatchSummary(ctx, `attempt-${nextSeq()}`);
+							// Review finding 5: the FULL blocker projection
+							// gates it too — dispatchSummary bypasses
+							// requestSummary's internal enforcement.
+							if (summaryDispatchReady(state).length === 0 && fullSummaryBlockers(state).length === 0) dispatchSummary(ctx, `attempt-${nextSeq()}`);
 						}
 						else pendingCompletion = undefined;
 					} else if (recovered.action === "failed") pendingCompletion = undefined;
@@ -4583,8 +4750,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		// state's generation — a late delivery is only honoured while
 		// the goal identity still matches the stamp.
 		dispatchGenerations.clear();
-		const hydratedGoalId = state?.goalId;
-		if (hydratedGoalId !== undefined) for (const key of Object.keys(jobs)) dispatchGenerations.set(key, hydratedGoalId);
+		const hydratedStamp = goalStamp(state);
+		if (hydratedStamp !== undefined) for (const key of Object.keys(jobs)) dispatchGenerations.set(key, hydratedStamp);
 		human = restored.human;
 			planMode = restored.plan;
 			planSeen = planEntry(ctx)?.key;
@@ -4638,11 +4805,25 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// the previous process would fence the auto-close scan of
 			// live work — end them before the recovery re-dispatch mints
 			// fresh ones for the work that is genuinely live.
-			if (acceptanceMarkersStale) { acceptanceMarkersStale = false; endAcceptanceRunMarkers(ctx); }
+			if (acceptanceMarkersStale) {
+				acceptanceMarkersStale = false;
+				// Review finding 2: capture the affected OPEN nodes from
+				// the markers BEFORE they are cleared — a first-round
+				// acceptance persists no obligation, so the recovery
+				// re-dispatch below would find nothing and the
+				// interrupted judgement would be discarded with the dead
+				// process (redispatchStaleAcceptance re-enqueues them
+				// once the judge surface is live).
+				const marked = [...new Set((state?.acceptanceRuns ?? []).map((r) => r.nodeId))]
+					.filter((nodeId) => { const n = state?.nodes.find((x) => x.id === nodeId); return n !== undefined && isOpen(n); });
+				for (const nodeId of marked) if (!staleAcceptanceNodes.includes(nodeId)) staleAcceptanceNodes.push(nodeId);
+				endAcceptanceRunMarkers(ctx);
+			}
 			// Recovery dispatch (BLOCKER 9/10): pending obligations
 			// persisted before a restart are live work — dispatch the
 			// exact subjects, not a reconstruction from history.
 			if (state) dispatchPendingObligations(ctx);
+			redispatchStaleAcceptance(ctx);
 		}
 
 		function quiet<E, R>(handler: (event: E, ctx: ExtensionContext) => R | Promise<R>): (event: E, ctx: ExtensionContext) => R | undefined | Promise<R | undefined> {
@@ -4678,6 +4859,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// fresh pending never gets a second chance from refill.
 			// Dispatch them now that the tool is live.
 			if (state) dispatchPendingObligations(ctx);
+			// Review finding 2: the same activation gap applies to the
+			// stale-marker acceptance reconstruction (a cold-start
+			// rebuild is inert): re-dispatch it now that the tool is
+			// live.
+			redispatchStaleAcceptance(ctx);
 			// #218-12 (B2e): cold-start draft-review re-entry — the same
 			// activation reason as the obligation dispatch above; the
 			// per-version marker makes this idempotent with rebuild's
@@ -4964,7 +5150,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				if (state && running() && judgeOn()) {
 					const seed = needsSeed();
 					if (seed) seededFor = goalKey(state);
-					void judging.queue.enqueue(ledgerJob(ctx, { goal: seed, messages: [text], ...(recordedInput?.inputEventId ? { ownerInputEventId: recordedInput.inputEventId, ownerMessageId: recordedInput.inputEventId } : {}) }));
+					const owner = { goal: seed, messages: [text], ...(recordedInput?.inputEventId ? { ownerInputEventId: recordedInput.inputEventId, ownerMessageId: recordedInput.inputEventId } : {}) };
+					// Review finding 1: persist the receipt-bound ledger
+					// obligation HERE, BEFORE the serial queue admission.
+					// B2f routes every consumption receipt through the
+					// queue: a job WAITING behind another judge has not
+					// run materials() yet, so without this record a
+					// restart in that window discards the consumed owner
+					// message with nothing for recovery to re-dispatch
+					// (and no pending_obligation blocker for the
+					// completion gate). The job reuses this record at
+					// materials() (pendingObligationId finds it); B1d's
+					// persist-if-undefined stays as the fallback for the
+					// paths that do not pre-persist.
+					try { persistObligation(ctx, "ledger", "ledger", undefined, undefined, false, ledgerSubjectFor(owner)); } catch { /* the job's own materials() persist is the fallback */ }
+					void judging.queue.enqueue(ledgerJob(ctx, owner));
 				}
 				return;
 			}
@@ -5390,7 +5590,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// result it guarded.
 			if (event.toolCallId !== undefined) {
 				const stamp = taskCallGenerations.get(event.toolCallId);
-				if (stamp !== undefined && state.goalId !== undefined && stamp !== state.goalId) {
+				// Review finding 4: compare the COMPLETE goal identity — a
+				// goalId-only comparison lets a late result survive a
+				// goal-text rewrite under a preserved goalId.
+				if (stamp !== undefined && state.goalId !== undefined && stamp !== goalStamp(state)) {
 					taskCallGenerations.delete(event.toolCallId);
 					try { pi.appendEntry("smart-todo-voided-dispatch", { toolCallId: event.toolCallId, goalId: stamp, currentGoalId: state.goalId, at: nowIso() }); } catch { /* audit is advisory */ }
 					return undefined;
@@ -6101,7 +6304,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 								// waits; consuming that input invalidates
 								// the pending completion (ingestOwnerInput)
 								// and the next stop re-requests from `none`.
-								if (summaryDispatchReady(state).length === 0) dispatchSummary(ctx, `attempt-${nextSeq()}`);
+								// Review finding 5: the FULL blocker projection
+								// gates it too — dispatchSummary bypasses
+								// requestSummary's internal enforcement.
+								if (summaryDispatchReady(state).length === 0 && fullSummaryBlockers(state).length === 0) dispatchSummary(ctx, `attempt-${nextSeq()}`);
 							}
 						}
 					}

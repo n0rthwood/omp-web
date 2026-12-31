@@ -120,19 +120,26 @@ test("B1c (#218-5): only the RUNNING dispatch carries a marker; a cancelled queu
   assert.deepEqual(after.filter((r) => before.includes(r.runId)), [], "the cancelled dispatch's marker is cleared at settlement");
 });
 
-test("B1c (#218-5): a rebuild ends the markers left by the dead process before re-dispatching", async () => {
-  const held = Promise.withResolvers();
-  const f = await started({ judge: (kind) => kind === "acceptance" ? held.promise : undefined }, "Ship the Jetson port", TREE);
-  await tick();
-  await f.tool({ op: "report", id: "t1.1", ...REPORT_A });
-  await tick(12);
-  const stale = f.state().acceptanceRuns ?? [];
-  assert.equal(stale.length, 1, `the in-flight dispatch carries its marker (got ${JSON.stringify(stale)})`);
-  // Restart: the marker was minted by a dispatch that died with the
-  // process — the rebuild must end it (the auto-close guard must not be
-  // fenced by a dead run) before any recovery re-dispatch.
-  const b = await restart(f);
-  assert.deepEqual(b.state().acceptanceRuns ?? [], [], "the dead process's markers are ended by the rebuild");
+test("B1c (#218-5): a rebuild ends the markers left by the dead process and re-dispatches the interrupted acceptance judgement", async () => {
+	const held = Promise.withResolvers();
+	const f = await started({ judge: (kind) => kind === "acceptance" ? held.promise : undefined }, "Ship the Jetson port", TREE);
+	await tick();
+	await f.tool({ op: "report", id: "t1.1", ...REPORT_A });
+	await tick(12);
+	const stale = f.state().acceptanceRuns ?? [];
+	assert.equal(stale.length, 1, `the in-flight dispatch carries its marker (got ${JSON.stringify(stale)})`);
+	// Restart: the marker was minted by a dispatch that died with the
+	// process — the rebuild must end it (the auto-close guard must not be
+	// fenced by a dead run). A FIRST-ROUND acceptance persists no
+	// obligation, so the recovery re-dispatch alone would find nothing:
+	// the rebuild reconstructs the interrupted judgement (#218 review
+	// finding 2) — the re-dispatch holds on the judge and carries a
+	// fresh marker for t1.1.
+	const heldRestart = Promise.withResolvers();
+	const b = await restart(f, { judge: (kind) => kind === "acceptance" ? heldRestart.promise : undefined });
+	const runs = b.state().acceptanceRuns ?? [];
+	assert.equal(runs.length, 1, `the dead marker is ended and the interrupted judgement is re-dispatched with a fresh marker (got ${JSON.stringify(runs)})`);
+	assert.equal(runs[0].nodeId, "t1.1");
 });
 
 test("B1c (#218-5): a goal replacement ends every marker — the new goal re-mints the node ids", async () => {

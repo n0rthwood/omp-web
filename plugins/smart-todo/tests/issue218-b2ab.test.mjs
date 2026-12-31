@@ -54,6 +54,20 @@ test("B2a (#218-1): target matching is fail-closed — conflicting or unproven t
 	assert.equal(ownerReplyAgreesWithQuestion("approve deploying to production?", "approve deploying to production"), true);
 });
 
+// #218 review finding 10: the target set must not depend on the PROSE
+// around the cue — the same authorization embedded in a longer sentence
+// names the same target (pre-fix the before-window scan added every
+// surrounding Latin token: "deploy to server A" and "agree to deploy to
+// server A" got different target sets).
+test("review finding 10: the target set is the identifier adjacent to the cue, independent of the surrounding prose", () => {
+	assert.equal(ownerReplyAgreesWithQuestion("deploy to server A", "agree to deploy to server A"), true);
+	assert.equal(ownerReplyAgreesWithQuestion("approve deploying to server A", "agree to deploy to server A"), true);
+	assert.equal(ownerReplyAgreesWithQuestion("deploy to server A", "agree to deploy to server B"), false);
+	// The CJK name-before-cue phrasing still extracts the name.
+	assert.equal(ownerReplyAgreesWithQuestion("批准部署到北京服务器吗？", "同意部署到北京服务器"), true);
+	assert.equal(ownerReplyAgreesWithQuestion("批准部署到北京服务器吗？", "同意部署到上海服务器"), false);
+});
+
 // The judge classifies only; the grant comes from the recorded owner
 // input via materializeAuthorization, which is where the matching lives.
 const authJudge = (kind) => kind === "thread"
