@@ -329,20 +329,62 @@ export function ownerAffirms(text: string): boolean {
  *  names its own action must match the question's action. */
 const AFFIRMATION_EDGE_WORDS = ["同意", "批准", "确认", "可以", "好的", "行", "没问题", "是的", "对的", "approve", "approved", "approves", "agree", "agreed", "agrees", "confirm", "confirmed", "confirms", "ok", "okay", "yes", "yep", "yeah", "sure", "correct", "affirm", "affirmative", "go ahead", "goahead", "right"];
 const QUESTION_EDGE_WORDS = ["是否", "是不是", "要不要", "能不能", "可不可以", "需不需要", "应不应该", "可否", "能否", "如何", "怎样", "怎么样", "吗", "呢", "do you", "do i", "should i", "should we", "would you", "can you", "will you", "shall i", "shall we", "whether"];
-/** Scope/target groups that qualify WHERE an action happens (Seventh
- *  review 1): agreeing on the verb is not agreement on the asked
- *  action — "同意部署到测试环境" never authorizes "批准部署到生产
- *  环境吗？". Two texts conflict when each names a scope group and
- *  they share none. */
-const SCOPE_GROUPS: readonly (readonly string[])[] = [
+/** Scope equivalence classes that qualify WHERE an action happens
+ *  (Seventh review 1, split by #218-1): each class is ONE environment.
+ *  Synonyms inside one class agree; naming two different classes
+ *  conflicts. The former single merged 测试/预发/开发/灰度 group
+ *  wrongly equated 测试环境 with 开发环境 (and 预发 with both). */
+const SCOPE_CLASSES: readonly (readonly string[])[] = [
 	["生产", "正式", "线上", "production", "prod", "live"],
-	["测试", "预发", "开发", "灰度", "test", "staging", "stage", "dev", "preview", "qa", "uat"],
+	["测试", "test", "qa", "uat", "测试环境"],
+	["预发", "灰度", "staging", "stage", "preview", "canary", "预发环境", "灰度环境"],
+	["开发", "dev", "开发环境"],
 ];
-function scopeGroupsOf(text: string): number[] {
+function scopeClassesOf(text: string): number[] {
 	const lower = (text ?? "").toLowerCase();
-	const groups: number[] = [];
-	for (let g = 0; g < SCOPE_GROUPS.length; g++) if (SCOPE_GROUPS[g].some((token) => lower.includes(token))) groups.push(g);
-	return groups;
+	const classes: number[] = [];
+	for (let g = 0; g < SCOPE_CLASSES.length; g++) if (SCOPE_CLASSES[g].some((token) => lower.includes(token))) classes.push(g);
+	return classes;
+}
+/** Proper-name targets an authorization points at (#218-1). Cue words
+ *  name the KIND of thing acted on (a server, host, node, instance,
+ *  vm, cluster, db, an environment); the identifier run around the cue
+ *  names the OBJECT — "服务器 A", "server-a", "北京服务器", "机器 109".
+ *  Latin scope synonyms ("staging", "prod", …) are never targets:
+ *  they are scope classes, checked separately. CJK runs survive only
+ *  when they are not noise words (particles, verbs, scope terms). */
+const TARGET_CUE = /(?:服务器|机器|主机|节点|实例|环境|(?:server|host|node|instance|vm|cluster|db|database|env)(?![a-z0-9]))/i;
+const TARGET_RUN = /[A-Za-z0-9][A-Za-z0-9._-]*|[\u4e00-\u9fff]+/g;
+const TARGET_CJK_NOISE = ["环境", "服务器", "机器", "主机", "节点", "实例", "部署", "发布", "上线", "下线", "重启", "回滚", "测试", "开发", "预发", "灰度", "生产", "正式", "线上", "同意", "批准", "确认", "执行", "运行", "操作", "处理", "检查", "验证", "完成", "开始", "结束", "继续", "推进", "然后", "现在", "一下", "看看", "上面", "里面", "情况", "问题", "时候", "如果", "需要", "应该", "必须", "已经", "正在", "进行", "以及", "并且", "或者", "但是", "因为", "所以", "之前", "之后", "中间", "的", "吗", "呢", "吧", "啊", "了", "上", "中", "里", "和", "与", "及", "或", "到", "在", "是", "就", "都", "也", "还", "再", "又", "很", "着", "过", "被", "把", "从", "往", "对"];
+const SCOPE_TOKENS = new Set(SCOPE_CLASSES.flat().map((token) => token.toLowerCase()));
+function targetsOf(text: string): Set<string> {
+	const targets = new Set<string>();
+	const lower = (text ?? "").toLowerCase();
+	const cueRe = new RegExp(TARGET_CUE.source, "gi");
+	let m: RegExpExecArray | null;
+	while ((m = cueRe.exec(lower)) !== null) {
+		const cue = m[0];
+		// The window after the cue stops at sentence punctuation; the
+		// short window before it catches "北京服务器"/"A 环境" phrasing.
+		const after = lower.slice(m.index + cue.length, m.index + cue.length + 32).split(/[。？！；;:\n]/)[0];
+		const before = lower.slice(Math.max(0, m.index - 12), m.index).split(/[。？！；;:\n]/).pop() ?? "";
+		for (const run of `${before}\u0000${after}`.matchAll(TARGET_RUN)) {
+			const raw = run[0];
+			if (/^[\u4e00-\u9fff]+$/.test(raw)) {
+				let kept = raw;
+				for (const noise of TARGET_CJK_NOISE) kept = kept.split(noise).join("");
+				// A surviving run of at least two characters is a name.
+				if (kept.length >= 2) targets.add(kept);
+			} else {
+				const t = raw.toLowerCase().replace(/^[-_.]+/, "").replace(/[-_.]+$/, "");
+				if (t && !SCOPE_TOKENS.has(t)) targets.add(t);
+			}
+		}
+	}
+	return targets;
+}
+function sameTargetSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+	return a.size === b.size && [...a].every((t) => b.has(t));
 }
 function stripEdgeWords(text: string, words: readonly string[]): string {
 	let rest = text.trim();
@@ -396,13 +438,24 @@ export function ownerReplyAgreesWithQuestion(question: string, reply: string): b
 	let action = stripEdgeWords(q, QUESTION_EDGE_WORDS);
 	action = stripEdgeWords(action, AFFIRMATION_EDGE_WORDS);
 	if (action === "") return true; // the question names no specific action
-	// Seventh review 1: scope/target agreement. A reply naming a
-	// different scope than the question ("部署到测试环境" to a
-	// "部署到生产环境" question) conflicts even though it shares the
-	// verb; both sides must name no scope, or a shared scope group.
-	const qGroups = scopeGroupsOf(action);
-	const rGroups = scopeGroupsOf(rest);
-	if (qGroups.length > 0 && rGroups.length > 0 && !qGroups.some((g) => rGroups.includes(g))) return false;
+	// Seventh review 1 / #218-1: scope equivalence. Each environment is
+	// its own equivalence class; a reply naming a different class than
+	// the question ("部署到开发环境" to a "部署到测试环境" question)
+	// conflicts even though it shares the verb.
+	const qClasses = scopeClassesOf(action);
+	const rClasses = scopeClassesOf(rest);
+	if (qClasses.length > 0 && rClasses.length > 0 && !qClasses.some((g) => rClasses.includes(g))) return false;
+	// #218-1: proper-name target equivalence, FAIL CLOSED. Agreement
+	// requires PROOF of the same target: both sides naming targets
+	// agree only on an identical set (服务器 A vs 服务器 B, or A vs
+	// A+B, proves nothing); a reply naming a target the question never
+	// mentioned, or a targeted question answered with a verb-only
+	// reply that names no target, authorizes nothing. Only the bare
+	// affirmation above — carrying no target of its own — stands.
+	const qTargets = targetsOf(action);
+	const rTargets = targetsOf(rest);
+	if (rTargets.size > 0 && (qTargets.size === 0 || !sameTargetSet(qTargets, rTargets))) return false;
+	if (qTargets.size > 0 && rTargets.size === 0) return false;
 	return actionMatchesReply(action, rest);
 }
 
