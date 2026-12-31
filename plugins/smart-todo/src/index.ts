@@ -29,7 +29,7 @@ import { loadSettings, settingsFor, type Settings } from "./settings";
 import { applyReport, applyVerdict, authorizationTargetMatches, chargeSpend, commitReconciled, completionBlockers, detectLanguage, escapeData, goalVerificationForState, INTERNAL_OPS, lineage, mutate, mutateInternal, normalizeState, parameters, recap, reconcileNodeStates, reconcileOwnerBlocks, registerDispatch, stateExecutionAllowed, syncGoal, uiProjection,
 	type SmartTodoState, type SmartTodoVerdictKind,
 } from "./state";
-import { appendStoreEvent, isStoreDegraded, migrateJournalSnapshots, readStore, readStoreForBranch } from "./store";
+import { appendStoreEvent, isStoreDegraded, migrateJournalSnapshots, readStore, readStoreEvents, readStoreForBranch } from "./store";
 import { addCalls, addJudgement, addLag, isTiming, timingLine, timingReport, type CallTiming } from "./timing";
 
 // Smart TODO v2 extension wiring (#209).
@@ -1687,6 +1687,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			recordedOwnerInputs.set(eventId, event);
 			consumedInputIds.add(eventId);
 			try { pi.appendEntry(OWNER_INPUT, { event }); } catch { /* in-memory record still gates this session */ }
+			// Durable identity mirror (Review6 G3 caveat): the store
+			// "input" record carries the event verbatim — kind, UI op
+			// identity and the draftId/draftVersion bindings included —
+			// so recordedEventFor's persisted reconstruction returns the
+			// SAME identity fields as this in-memory path even when the
+			// journal entry is lost. The journal stays the primary
+			// record; the mirror only matters when it is gone.
+			if (sessionId) appendStoreEvent(sessionId, "input", { event }, undefined, { eventId });
 			return event;
 		}
 		/** Admit a host-queued input: persist it as `queued` at admission
@@ -1719,6 +1727,39 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				return mutateInternal(base, { op: "input", eventId, text, state: "applied", arrivedAt: nowIso() }, limits(), "user");
 			} catch { return base; }
 		}
+		/** Journal verdict for an owner-input id: "found" when the
+		 *  journal (any epoch) holds a record for it, "absent" when it
+		 *  holds none. An in-epoch record is already hydrated into the
+		 *  registry by restoreDraft; a pre-reset record is pre-reset
+		 *  authority that never restores into a new epoch (BLOCKER 20).
+		 *  Either way the durable store mirror must not resurrect it —
+		 *  only an id the journal knows NOTHING about (a lost entry)
+		 *  may resolve through the mirror. */
+		function ownerEventJournalVerdict(id: string): "found" | "absent" {
+			try {
+				if (cx) for (const e of cx.sessionManager.getBranch()) {
+					if (e.type === "custom" && e.customType === OWNER_INPUT && isRecord(e.data) && isRecord(e.data.event) && e.data.event.inputEventId === id) return "found";
+				}
+			} catch { /* no branch view: the mirror stays inconclusive */ }
+			return "absent";
+		}
+		/** The durable owner-event mirror for an id: the LATEST store
+		 *  "input" record carrying this event (a later withdrawn marker
+		 *  overrides an earlier applied entry, mirroring the journal's
+		 *  branch-order semantics). Undefined when the store holds no
+		 *  record for the id or is unreadable. */
+		function durableOwnerEventRecord(id: string): OwnerEvent | undefined {
+			if (!sessionId) return undefined;
+			try {
+				let found: OwnerEvent | undefined;
+				for (const ev of readStoreEvents(sessionId).events) {
+					if (ev.type !== "input" || !isRecord(ev.data) || !isRecord(ev.data.event)) continue;
+					const candidate = ev.data.event as unknown as OwnerEvent;
+					if (candidate.inputEventId === id) found = candidate;
+				}
+				return found;
+			} catch { return undefined; }
+		}
 		/** Resolve caller-supplied ids against actually recorded applied
 		 *  owner inputs only. Unknown, queued or withdrawn ids resolve to
 		 *  undefined — a caller can never mint owner authority. */
@@ -1731,6 +1772,38 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// persisted-state fallback (BLOCKER 15).
 			if (recorded) return recorded.state === "applied" ? recorded : undefined;
 			const persisted = state?.inputs.find((e) => e.eventId === id);
+			// A withdrawn projection is terminal (BLOCKER 15): no
+			// reconstruction path below may resurrect it.
+			if (persisted?.state === "withdrawn") return undefined;
+			// Durable owner-event mirror (Review6 G3 caveat): the store
+			// "input" record carries the event verbatim — kind, UI op
+			// identity and the draftId/draftVersion bindings included —
+			// so a post-restart reconstruction returns the SAME identity
+			// fields as the in-memory path (a valid skip-review answer
+			// keeps its draft binding). The journal owns every id it
+			// holds a record for: an in-epoch entry is already in the
+			// registry above, and a pre-reset entry is pre-reset authority
+			// that never restores into a new epoch (BLOCKER 20). Only an
+			// id the journal has LOST resolves through the mirror.
+			if (ownerEventJournalVerdict(id) === "absent") {
+				const durable = durableOwnerEventRecord(id);
+				if (durable) {
+					if (durable.state !== "applied") return undefined;
+					return {
+						seq: durable.seq,
+						sessionId: branchIdOf(cx ?? ({} as ExtensionContext)),
+						branchId: branchIdOf(cx ?? ({} as ExtensionContext)),
+						inputEventId: durable.inputEventId,
+						state: "applied",
+						kind: durable.kind ?? "message",
+						text: durable.text,
+						...(durable.uiOp !== undefined ? { uiOp: durable.uiOp } : {}),
+						...(durable.draftId !== undefined ? { draftId: durable.draftId } : {}),
+						...(durable.proposalId !== undefined ? { proposalId: durable.proposalId } : {}),
+						...(durable.draftVersion !== undefined ? { draftVersion: durable.draftVersion } : {}),
+					};
+				}
+			}
 			// A clipped projection is not authoritative text: hydrate the
 			// full text by id, or resolve to undefined (never a partial
 			// refusal) when no authoritative source holds it (BLOCKER 21).
@@ -3191,6 +3264,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// marker after the original applied entry so a rebuild
 				// restores the withdrawal, never the original authority.
 				try { pi.appendEntry(OWNER_INPUT, { event: withdrawn }); } catch { /* in-memory invalidation stands */ }
+				// Mirror the withdrawal into the durable store record so
+				// the latest-record-wins reconstruction never resurrects
+				// the applied event when the journal marker is lost.
+				if (sessionId) appendStoreEvent(sessionId, "input", { event: withdrawn }, undefined, { eventId });
 			}
 			if (!state) return { withdrawn: recorded !== undefined, releasable: [] };
 			const ledger = {
