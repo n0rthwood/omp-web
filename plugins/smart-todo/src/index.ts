@@ -585,6 +585,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		let onboardingDraft: SmartTodoGoalDraft | null = null;
 		let inputSerial = 0;
 		let seqCounter = 0;
+		/** Monotonic serial for host-minted draft ids (Review6 draft-identity
+		 *  collision): the pure goalStart fallback derives `gd-${ctx.seq}`, so
+		 *  two starts citing the SAME owner event reused one draft id (both
+		 *  drafts got gd-3). The host therefore always mints an explicit,
+		 *  unique draftId per start; restore re-seeds the serial from the
+		 *  journal so post-restart starts stay unique too. A repeated start
+		 *  while a draft is active is still refused by goalStart's
+		 *  active-draft guard — no second draft is ever created. */
+		let draftIdSerial = 0;
+		const nextDraftId = (authoritySeq: number): string => `gd-${authoritySeq}-${++draftIdSerial}`;
 		let pendingCompletion: { completionId: string; attemptId: string; runId?: string } | undefined;
 		/** Outgoing summary dispatch awaiting its own run: the attempt is
 		 *  persisted before sending, but the binding runId is captured
@@ -1978,6 +1988,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const normalized = normalizeState(e.data);
 					if (normalized) seqCounter = Math.max(seqCounter, normalized.seq);
 				}
+				// Re-seed the draft-id serial from journaled drafts so a
+				// post-restart start citing a restored owner event can never
+				// re-mint a draft id that already exists in this branch.
+				if (e.type === "custom" && e.customType === "smart-todo-onboarding" && isRecord(e.data) && isRecord(e.data.draft) && typeof e.data.draft.draftId === "string") {
+					const seeded = /^gd-(\d+)-(\d+)$/.exec(e.data.draft.draftId);
+					if (seeded) draftIdSerial = Math.max(draftIdSerial, Number(seeded[2]));
+				}
 			}
 			// Persisted state is a second authority: a withdrawn input
 			// there wins over a stray applied journal entry.
@@ -2562,7 +2579,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						// Validate intent BEFORE mutating the current goal
 						// (BLOCKER 15): a negated/unrelated citation must
 						// leave the active goal untouched.
-						const started = goalStart(onboardingDraft, { goalText: isNonEmptyStr(params.goalText) ? params.goalText : isNonEmptyStr(params.goal) ? params.goal : isNonEmptyStr(params.text) ? params.text : undefined, baseGoalId: isNonEmptyStr(params.baseGoalId) ? params.baseGoalId : state?.goalId }, ctx0);
+						const started = goalStart(onboardingDraft, { goalText: isNonEmptyStr(params.goalText) ? params.goalText : isNonEmptyStr(params.goal) ? params.goal : isNonEmptyStr(params.text) ? params.text : undefined, baseGoalId: isNonEmptyStr(params.baseGoalId) ? params.baseGoalId : state?.goalId, draftId: nextDraftId(recorded.seq) }, ctx0);
 						if (!started.ok) return error(started.error ?? "goal_start failed");
 						if (state && state.nodes.length > 0) {
 							// Goal change while a goal is active: pause the old goal, no auto-widen.
@@ -2824,7 +2841,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				if (!recorded || !old) throw new Error("btw_promote requires a real recorded owner input event (ownerMessageId/inputEventId)");
 				const entry = old.btw.find((b) => b.id === (input as Record<string, unknown>).id);
 				if (!entry) throw new Error(`unknown BTW id: ${String((input as Record<string, unknown>).id)}`);
-				const started = goalStart(onboardingDraft, { goalText: entry.question, baseGoalId: old.goalId }, { seq: recorded.seq, eventId: recorded.inputEventId!, at: nowIso(), origin: "owner", ownerEvent: recorded });
+				const started = goalStart(onboardingDraft, { goalText: entry.question, baseGoalId: old.goalId, draftId: nextDraftId(recorded.seq) }, { seq: recorded.seq, eventId: recorded.inputEventId!, at: nowIso(), origin: "owner", ownerEvent: recorded });
 				if (!started.ok) throw new Error(started.error ?? "btw_promote draft failed");
 				// BTW identity (BLOCKER 18): persist the source BTW and the
 				// replacement relationship on the draft, and pause the old
