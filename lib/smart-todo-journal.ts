@@ -75,7 +75,7 @@ export function emptyHistory(): SmartTodoHistory {
  *  never trusted (BLOCKER 20). With a branch named, only that
  *  branch's history is returned; unscoped history is never combined
  *  across branches. */
-function readStoreSnapshot(sessionId: string, branchId?: string): { verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; archived?: { completed: number; dropped: number } } | undefined {
+function readStoreSnapshot(sessionId: string, branchId?: string): { verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; archived?: { completed: number; dropped: number }; state?: unknown } | undefined {
   try {
     const base = process.env.SMART_TODO_STORE_DIR?.trim() || undefined;
     const stored = readStoreForBranch(sessionId, branchId ? { branchId } : {}, base);
@@ -89,6 +89,7 @@ function readStoreSnapshot(sessionId: string, branchId?: string): { verdicts?: u
       verdicts: stored.snapshot.verdicts as unknown[],
       totals: { nodes: stored.snapshot.totals.nodes, verdicts: stored.snapshot.totals.verdicts, decisions: stored.snapshot.totals.decisions, requirements: stored.snapshot.totals.requirements },
       archived,
+      ...(stored.snapshot.state ? { state: stored.snapshot.state } : {}),
     };
   } catch {
     return undefined;
@@ -272,6 +273,14 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   const sessionId = /_([0-9a-f-]{36})\.jsonl$/i.exec(basename(filePath))?.[1] ?? basename(filePath).replace(/\.jsonl$/i, "");
   const stored = readStoreSnapshot(sessionId, branchId);
   if (stored) {
+    // The branch/goal-scoped store is the authoritative recovered
+    // state (BLOCKER 20): when its materialized state is at a higher
+    // revision than the journal's newest entry, select it — the
+    // journal only augments history, it never overrides a newer
+    // durable state.
+    const journalRevision = isRecord(snapshot.state) && typeof snapshot.state.revision === "number" ? snapshot.state.revision : -1;
+    const storeRevision = isRecord(stored.state) && typeof stored.state.revision === "number" ? stored.state.revision : -1;
+    if (stored.state && storeRevision > journalRevision) snapshot.state = stored.state;
     if (stored.verdicts?.length) {
       const known = new Set(snapshot.history.verdicts.map((v) => (isRecord(v) ? v.id : undefined)));
       snapshot.history.verdicts = [...stored.verdicts.filter((v) => !(isRecord(v) && known.has(v.id))), ...snapshot.history.verdicts];

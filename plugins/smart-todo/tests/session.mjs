@@ -116,7 +116,8 @@ await offline(off);
 await off.prompt("Hello there.");
 await off.waitForIdle();
 assert.equal(calls.length, 1);
-assert.deepEqual(smartEntries(off), []);
+// Dormant (disabled) built-in still journals owner inputs only (BLOCKER 14).
+assert.deepEqual(smartEntries(off).filter(e => e.customType !== "smart-todo-owner-input"), []);
 assert.equal(judged.length, 0);
 await off.dispose();
 calls.length = 0;

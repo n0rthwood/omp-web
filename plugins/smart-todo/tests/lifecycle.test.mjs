@@ -100,7 +100,9 @@ test("disabled (the built-in default) is a complete no-op: no tool, no entry, no
   await f.slash("show");
   await f.slash("focus t1");
   await tick();
-  assert.deepEqual(f.entries.filter(e => e.type === "custom"), []);
+	// Dormant owner inputs are journalled (BLOCKER 14) so a later
+	// goal_start can cite real evidence; no state/tool/card/model call.
+	assert.deepEqual(f.entries.filter(e => e.type === "custom" && e.customType !== "smart-todo-owner-input"), []);
   assert.deepEqual(f.sent, []);
   assert.deepEqual(f.widgets, []);
   assert.deepEqual(f.statuses, []);
@@ -206,7 +208,9 @@ test("a subagent session sees no tool and runs no handler", async () => {
   assert.equal(await f.emit("tool_call", { toolName: "task", toolCallId: "c", input: { agent: "task", task: "x", solutionSpace: "" } }), undefined);
   assert.equal(await f.emit("session_stop", { messages: [] }), undefined);
   await tick();
-  assert.deepEqual(f.entries.filter(e => e.type === "custom"), []);
+	// Dormant owner inputs are journalled (BLOCKER 14) so a later
+	// goal_start can cite real evidence; no state/tool/card/model call.
+	assert.deepEqual(f.entries.filter(e => e.type === "custom" && e.customType !== "smart-todo-owner-input"), []);
   assert.deepEqual(f.sent, []);
   assert.equal(f.calls.length, 0);
   // The same extension instance then serves the main session normally.

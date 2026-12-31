@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createWebCompat, buildSmartTodoAnswerText, buildSmartTodoStartText, parseSmartTodoAnswerText, createSmartTodoAttemptQuery, smartTodoAttemptStatusFromEntries } from "./web-compat.ts";
+import { createWebCompat, buildSmartTodoAnswerText, buildSmartTodoStartText, parseSmartTodoAnswerText, createSmartTodoAttemptQuery, smartTodoAttemptStatusFromEntries, smartTodoAllowsNativeContinuation } from "./web-compat.ts";
 
 function makeCompat(t, { commands = {}, goalState = null, goalRuntime, entries = [] } = {}) {
   const savedRunDir = process.env.OMP_WEB_HOST_RUN_DIR;
@@ -389,38 +389,52 @@ const stateEntry = (completion) => ({ type: "custom", customType: "smart-todo-st
 const waitingAck = (over = {}) => ({ summaryState: "waiting_ack", completionId: "completion-1", attemptId: "att-1", runId: "run-1", attempts: 0, acknowledged: false, summaryFailed: false, ...over });
 const finalMessage = (over = {}) => ({ type: "message", message: { role: "assistant", id: "m-final", runId: "run-1", stopReason: "stop", content: [{ type: "text", text: "All verified." }], ...over } });
 
-test("smartTodoAttemptStatusFromEntries: persisted binding, final-text proof, and no-state cases", () => {
-  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck())], "att-1"), "running");
-  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck())], "att-1", "run-1"), "running");
+const dispatchEntry = (attemptId = "att-1") => ({ type: "custom_message", customType: "smart-todo:complete", details: { smartTodoSummary: { attemptId, dispatchId: "dispatch-1" } } });
+const acceptedReceipt = (attemptId = "att-1", hostRunId = "host-run-1") => ({ type: "custom", customType: "smart-todo-summary-receipt", data: { kind: "accepted", attemptId, hostRunId, dispatchId: "dispatch-1" } });
+const completedReceipt = (attemptId = "att-1") => ({ type: "custom", customType: "smart-todo-summary-receipt", data: { kind: "completed", attemptId, hostRunId: "host-run-1", finalMessageId: "entry-final" } });
+
+test("smartTodoAttemptStatusFromEntries: receipt/dispatch evidence, not requested state", () => {
+  // A persisted binding with no dispatch evidence is a crash before
+  // dispatch: not_found, so recovery resends instead of waiting forever.
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck())], "att-1"), "not_found");
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck())], "att-1", "run-1"), "not_found");
   assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck())], "other"), "not_found");
   assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck({ summaryState: "acked", acknowledged: true }))], "att-1"), "completed");
   assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck({ summaryState: "failed", attempts: 2, summaryFailed: true }))], "att-1"), "failed");
   assert.equal(smartTodoAttemptStatusFromEntries([], "att-1"), "unknown");
   assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck())], "  "), "unknown");
-  // A final text after the binding proves delivery even if the ack never landed.
-  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), finalMessage()], "att-1", "run-1"), "completed");
-  // A final text recorded before the binding, a tool-carrying message, or
-  // another run's final text do not prove this attempt delivered.
-  assert.equal(smartTodoAttemptStatusFromEntries([finalMessage(), stateEntry(waitingAck())], "att-1"), "running");
-  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), finalMessage({ content: [{ type: "toolCall", name: "bash" }] })], "att-1"), "running");
-  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), finalMessage({ runId: "run-other" })], "att-1", "run-1"), "running");
+  // A journalled dispatch proves the run started; an accepted receipt too.
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), dispatchEntry()], "att-1"), "running");
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), acceptedReceipt()], "att-1"), "running");
+  // A terminal receipt completes the attempt with its durable message id.
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), acceptedReceipt(), completedReceipt()], "att-1"), "completed");
+  // A final text after the dispatch proves delivery only when it carries
+  // the bound run id; tool-carrying or other-run texts do not.
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), dispatchEntry(), { id: "entry-final", ...finalMessage() }], "att-1", "run-1"), "completed");
+  assert.equal(smartTodoAttemptStatusFromEntries([finalMessage(), stateEntry(waitingAck())], "att-1"), "not_found");
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), dispatchEntry(), finalMessage({ content: [{ type: "toolCall", name: "bash" }] })], "att-1"), "running");
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), dispatchEntry(), finalMessage({ runId: "run-other" })], "att-1", "run-1"), "running");
+  // A final message lacking a run id is never accepted.
+  assert.equal(smartTodoAttemptStatusFromEntries([stateEntry(waitingAck()), dispatchEntry(), { id: "entry-norun", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done." }] } }], "att-1"), "running");
 });
 
 test("createSmartTodoAttemptQuery reads the live session journal", () => {
   const entries = [stateEntry(waitingAck())];
   const query = createSmartTodoAttemptQuery({ getEntries: () => entries });
-  assert.equal(query("att-1", "run-1"), "running");
-  entries.push(finalMessage());
-  assert.equal(query("att-1", "run-1"), "completed", "the callback must see entries appended after creation");
+  assert.equal(query("att-1", "run-1").status, "not_found");
+  entries.push(dispatchEntry());
+  assert.equal(query("att-1", "run-1").status, "running");
+  entries.push({ id: "entry-final", ...finalMessage() });
+  assert.deepEqual(query("att-1", "run-1"), { status: "completed", finalMessageId: "entry-final" }, "the callback must see entries appended after creation");
 });
 
 test("smart_todo_attempt_status wire command answers from the full journal", async (t) => {
-  const { compat, frames } = makeCompat(t, { entries: [stateEntry(waitingAck())] });
+  const { compat, frames } = makeCompat(t, { entries: [stateEntry(waitingAck()), dispatchEntry()] });
   compat.handleInboundFrame({ type: "smart_todo_attempt_status", id: "q1", attemptId: "att-1", runId: "run-1" });
   await until(() => frames.some((f) => f.type === "response" && f.id === "q1"), "attempt status response");
   assert.deepEqual(frames.find((f) => f.id === "q1").data, { attemptId: "att-1", status: "running", runId: "run-1" });
 
-  const delivered = makeCompat(t, { entries: [stateEntry(waitingAck()), finalMessage()] });
+  const delivered = makeCompat(t, { entries: [stateEntry(waitingAck()), dispatchEntry(), { id: "entry-final", ...finalMessage() }] });
   delivered.compat.handleInboundFrame({ type: "smart_todo_attempt_status", id: "q2", attemptId: "att-1", runId: "run-1" });
   await until(() => delivered.frames.some((f) => f.type === "response" && f.id === "q2"), "delivered attempt status response");
   assert.equal(delivered.frames.find((f) => f.id === "q2").data.status, "completed");
@@ -458,17 +472,19 @@ test("wait generation: a stale end from a previous run does not delete the new e
   const waiting = frames.filter((f) => f.type === "host_wait_tool" && f.status === "waiting");
   assert.equal(waiting.length, 2);
   assert.equal(waiting[1].runId, waiting[0].runId + 1);
-  // The old generation's end frame arrives late: FIFO consumes the
-  // OLDEST start (runId of the first wait), leaving the new entry.
+  // An end frame carries no runId, so it is generation-bound to the
+  // CURRENT generation: it consumes the new start, never a stale one.
   compat.handleOutboundFrame({ type: "tool_execution_end", toolCallId: "t1", toolName: "wait" });
   const firstEnded = frames.filter((f) => f.type === "host_wait_tool" && f.status === "ended");
   assert.equal(firstEnded.length, 1);
-  assert.equal(firstEnded[0].runId, waiting[0].runId, "stale end is attributed to its own generation");
-  // The new generation's end is then reported against its own start.
+  assert.equal(firstEnded[0].runId, waiting[1].runId, "end consumes the current generation's start");
+  // A late end from the superseded generation finds no live entry:
+  // it is reported without a start, not against another generation.
   compat.handleOutboundFrame({ type: "tool_execution_end", toolCallId: "t1", toolName: "wait" });
   const ended = frames.filter((f) => f.type === "host_wait_tool" && f.status === "ended");
   assert.equal(ended.length, 2);
-  assert.equal(ended[1].runId, waiting[1].runId);
+  assert.equal(ended[1].runId, undefined);
+  assert.equal(ended[1].elapsedMs, undefined);
 });
 
 test("smart_todo_complete_goal: paused/disabled goals rejected, explicit payload needs committed ack", async (t) => {
@@ -504,6 +520,13 @@ test("smart_todo_complete_goal: concurrent drains serialize to one completeGoal 
   compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "d2", payload });
   await until(() => frames.filter((f) => f.type === "response" && (f.id === "d1" || f.id === "d2")).length === 2, "both drains respond");
   assert.equal(calls, 1, "concurrent drains must not double-fire");
+});
+
+test("native continuation arbitration: a first-onboarding draft entry blocks without committed state", () => {
+  const draft = { type: "custom", customType: "smart-todo-onboarding", data: { draft: { status: "draft_grounding" } } };
+  assert.equal(smartTodoAllowsNativeContinuation([]), true);
+  assert.equal(smartTodoAllowsNativeContinuation([draft]), false);
+  assert.equal(smartTodoAllowsNativeContinuation([draft, { type: "custom", customType: "smart-todo-onboarding", data: { draft: { status: "draft_confirmed" } } }]), true);
 });
 
 test("native continuation arbitration: agent_end pauses goal when Smart TODO blocks execution", async (t) => {

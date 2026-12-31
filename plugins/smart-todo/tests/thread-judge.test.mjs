@@ -47,6 +47,19 @@ test("threadMaterials includes question, latest owner reply, recent thread, stat
 	assert.equal(threadMaterials(state, "d99"), undefined);
 });
 
+test("threadMaterials hydrates full owner answers from the archive by fullTextRef (BLOCKER 21)", () => {
+	let state = syncGoal(undefined, { id: "goal-1", objective: "Ship", status: "active" });
+	state = agent(state, { op: "owner", question: "Which?", why: "w" });
+	const full = "x".repeat(5000) + " FULL-TAIL";
+	state = user(state, { op: "answer", id: "d1", answer: full, ownerMessageId: "m-1", inputEventId: "evt-full", deferResolution: true });
+	assert.equal(state.decisions[0].thread.at(-1).truncated, true);
+	const clipped = threadMaterials(state, "d1");
+	assert.match(clipped.docs[1].text, /truncated: full text archived under evt-full/);
+	assert.doesNotMatch(clipped.docs[1].text, /FULL-TAIL/);
+	const hydrated = threadMaterials(state, "d1", new Map([["evt-full", full]]));
+	assert.match(hydrated.docs[1].text, /FULL-TAIL/);
+});
+
 test("judge queue timeout releases the slot and ignores a provider that never settles on abort", async () => {
 	const { judgeQueue } = await import("../src/judge-queue.ts");
 	const timers = new Map();

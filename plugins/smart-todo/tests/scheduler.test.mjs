@@ -195,6 +195,29 @@ test("failed/timeout retries are bounded, then settle into blocked/inconclusive"
 	assert.equal(r.obligations[0].status, "inconclusive");
 });
 
+test("retired subjects are never requeued into pending replacements (BLOCKER 6/10)", () => {
+	const done = { ...acceptanceObligation(), kind: "thread", subjectId: "d1", reportId: undefined, reportVersion: undefined, dependencies: S.bindDependencies("thread", committedView()), status: "done", attempts: 1, history: [{ event: "finished", outcome: "done" }] };
+	// The apply bumped threadVersion after the obligation was bound.
+	const r = S.refillObligations({ ...committedView({ threadVersion: 3 }), obligations: [done], cycle: freshCycle(), retiredSubjects: ["thread:d1"] }, T0);
+	assert.deepEqual(r.enqueued, []);
+	assert.deepEqual(r.rejudged, []);
+	assert.equal(r.obligations[0].status, "done");
+	const pending = { ...done, status: "pending" };
+	const r2 = S.refillObligations({ ...committedView({ threadVersion: 3 }), obligations: [pending], cycle: freshCycle(), retiredSubjects: ["thread:d1"] }, T0);
+	assert.deepEqual(r2.enqueued, []);
+	assert.equal(r2.obligations[0].status, "cancelled");
+	// Without the retirement, the stale done record requeues as before.
+	const r3 = S.refillObligations({ ...committedView({ threadVersion: 3 }), obligations: [done], cycle: freshCycle() }, T0);
+	assert.ok(r3.rejudged.length === 1, "non-retired stale done still requeues");
+});
+
+test("a failed obligation that was never started is still retried (stop retry id consumed)", () => {
+	const failed = acceptanceObligation({ status: "failed", attempts: 0 });
+	const r = S.refillObligations({ ...committedView(), obligations: [failed], cycle: freshCycle() }, T0);
+	const pending = r.obligations.find((ob) => ob.status === "pending");
+	assert.ok(pending, "never-started failure requeues instead of settling terminal");
+	assert.deepEqual(r.terminal, []);
+});
 test("refill requeues a done judgement only when its own bound scope changed (rejudge budget)", () => {
 	const done = { ...acceptanceObligation(), status: "done", attempts: 1, history: [{ event: "finished", outcome: "done" }] };
 	const r1 = S.refillObligations({ ...committedView(), obligations: [done], cycle: freshCycle() }, T0);

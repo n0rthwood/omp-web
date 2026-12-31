@@ -115,6 +115,10 @@ export interface RefillStateView extends ObligationStateView {
 	obligations?: readonly SchedulerObligation[];
 	required?: readonly RequiredJudgement[];
 	cycle?: AutoAdvanceCycle;
+	/** Subjects whose work is finished (`kind:subjectId`, e.g. a resolved
+	 *  thread decision): their obligations are retired, never requeued
+	 *  into pending replacements. */
+	retiredSubjects?: readonly string[];
 }
 
 export interface RefillStatusUpdate {
@@ -414,11 +418,17 @@ export function refillObligations(state: RefillStateView, now?: string): RefillR
 	// Retry a failed/timed-out obligation within the bound, else settle it
 	// into a terminal blocked/inconclusive state instead of dropping it.
 	const retryOrTerminal = (index: number, ob: SchedulerObligation, failure: "timeout" | "failed") => {
+		// The duplicate guard excludes this record itself: a failed
+		// obligation that was never started (attempts unchanged) must
+		// still be retryable under its consumed id.
 		const retries = ob.attempts < limit && budgetLeft()
-			&& !obligations.some((candidate) => candidate.id === obligationId(ob.kind, ob.subjectId, state.inputWatermark, ob.attempts));
+			&& !obligations.some((candidate, ci) => ci !== index && candidate.id === obligationId(ob.kind, ob.subjectId, state.inputWatermark, ob.attempts));
 		if (retries) {
 			const stage = ob.dependencies.kind === "draft" ? "draft" : "committed";
-			const next = requeuedCopy(ob, state, stage);
+			let next = requeuedCopy(ob, state, stage);
+			// A failure recorded without a start carries the same id as
+			// the retry: consume the id by advancing the attempt.
+			if (next && next.id === ob.id) next = { ...next, id: obligationId(ob.kind, ob.subjectId, state.inputWatermark, ob.attempts + 1), attempts: ob.attempts + 1 };
 			if (next) {
 				consumeRetry("judgeRetries");
 				mark(index, failure, `requeued_after_${failure}`, "requeued");
@@ -440,8 +450,22 @@ export function refillObligations(state: RefillStateView, now?: string): RefillR
 	// Pass 1: release timed-out in-flight work and retry it in this same
 	// pass; done obligations are re-checked against their bound
 	// dependencies (rejudge), running ones only against timeout.
+	const retired = new Set(state.retiredSubjects ?? []);
+	const retire = (index: number, ob: SchedulerObligation) => {
+		if (ob.status === "pending") {
+			statusUpdates.push({ id: ob.id, from: ob.status, to: "cancelled", reason: "retired_subject" });
+			obligations[index] = withHistory({ ...ob, status: "cancelled", terminalReason: "retired_subject" }, { at: now, event: "cancelled", reason: "retired_subject" });
+		} else if (ob.status !== "done") {
+			statusUpdates.push({ id: ob.id, from: ob.status, to: "done", reason: "retired_subject" });
+			obligations[index] = withHistory({ ...ob, status: "done", terminalReason: "retired_subject" }, { at: now, event: "finished", outcome: "retired_subject", reason: "retired_subject" });
+		}
+	};
 	for (let i = 0; i < obligations.length; i++) {
 		const ob = obligations[i];
+		if (retired.has(`${ob.kind}:${ob.subjectId}`) && ob.status !== "running") {
+			retire(i, ob);
+			continue;
+		}
 		if (ob.status === "running") {
 			if (now !== undefined && ob.timeoutAt !== undefined && now > ob.timeoutAt) {
 				released.push(ob.id);
@@ -459,7 +483,7 @@ export function refillObligations(state: RefillStateView, now?: string): RefillR
 			if (!check.fresh) {
 				const stage = ob.dependencies.kind === "draft" ? "draft" : "committed";
 				const next = requeuedCopy(ob, state, stage);
-				if (next && budgetLeft() && !obligations.some((candidate) => candidate.id === next.id)) {
+				if (next && budgetLeft() && !obligations.some((candidate, ci) => ci !== i && candidate.id === next.id)) {
 					consumeRetry("rejudgeCalls");
 					mark(i, "stale", `stale:${check.reason}`, "stale");
 					obligations.push(next);
@@ -477,6 +501,7 @@ export function refillObligations(state: RefillStateView, now?: string): RefillR
 	// Pass 2: required subjects without a live obligation (pending, running,
 	// or freshly requeued above) are enqueued with bound current versions.
 	for (const need of state.required ?? []) {
+		if (retired.has(`${need.kind}:${need.subjectId}`)) continue;
 		const stage = need.stage ?? (need.kind === "plan" && state.draftId !== undefined && state.goalId === undefined ? "draft" : "committed");
 		// Pass 1 owns retry/rejudge; terminal records must never be revived.
 		// Only a subject whose records are all cancelled/skipped is missing.

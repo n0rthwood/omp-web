@@ -46,7 +46,7 @@ import { persistExplicitStartupPreferences } from "../../lib/startup-preferences
 import { FOREIGN_LEASE_ERROR } from "../../lib/session-host-transport";
 import { createSessionTransport, sessionSocketPath } from "./transport";
 import { decorateWebUiContext, type WebUiDecoration } from "./ui-decoration";
-import { createSmartTodoAttemptQuery, createWebCompat, withExtensionTools } from "./web-compat";
+import { createSmartTodoAttemptQuery, createSmartTodoProposalDeliveryQuery, createWebCompat, withExtensionTools } from "./web-compat";
 import { startIdleReaper } from "./idle";
 import { beginCrashMarker, restoreInterruptedWork } from "./restore";
 import { bindPromptProfile } from "../../lib/prompt-store";
@@ -298,7 +298,7 @@ async function main(): Promise<void> {
     // the status from the branch snapshot alone.
     const builtin = resolveBuiltinExtensionOptions({
       restricted: toolsOption !== undefined,
-      factories: [createSmartTodo({ builtin: true, deps: { querySummaryAttempt: createSmartTodoAttemptQuery(sessionManager) } })],
+      factories: [createSmartTodo({ builtin: true, deps: { querySummaryAttempt: createSmartTodoAttemptQuery(sessionManager), queryProposalDelivery: createSmartTodoProposalDeliveryQuery(sessionManager) } })],
       discoveredExtensionPaths: extensionPaths,
       untrustedExtensionPaths: untrusted?.preloadedExtensionPaths,
     });

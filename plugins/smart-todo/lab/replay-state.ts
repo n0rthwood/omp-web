@@ -450,7 +450,10 @@ function applyEvent(fold: Fold, fixture: ReplayFixture, event: ReplayEvent): voi
 // Ledger requirements come from the fixture master list, applied only when
 // the ledger event is reached, so an earlier checkpoint cannot leak them.
 function fixtureRequirements(fixture: ReplayFixture, event: ReplayEvent, seq: number): SmartTodoRequirement[] {
-	if (event.requirements !== "all") fail(`ledger event ${event.id} must use requirements: "all"`);
+	// "all" applies the master list; the R12-unknown marker applies the
+	// same list but records that only R1–R11 wording is preserved
+	// (fixture fact vs unknown, SHOULD-FIX 26).
+	if (event.requirements !== "all" && event.requirements !== "R1-R11 wording preserved; R12 unknown") fail(`ledger event ${event.id} must use requirements: "all"`);
 	return fixture.requirements.map((r) => ({
 		id: r.id,
 		text: r.text,

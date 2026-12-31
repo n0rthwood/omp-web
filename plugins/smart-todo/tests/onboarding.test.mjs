@@ -330,6 +330,18 @@ test("case 0b: commitDraft refuses to init anything that never passed the confir
 	assert.match(mismatch.error, /session\/branch/);
 });
 
+test("case 0b: applied but unrelated owner events do not authorize goal_start/cancel/revise (BLOCKER 15 intent binding)", () => {
+	const started = P.goalStart(null, { goalText: "g", draftId: "gdIntent" }, ownerCtx(1, "in-1", "把这个作为 goal 启动 smart todo"));
+	assert.ok(started.ok, started.error);
+	const unrelatedStart = P.goalStart(null, { goalText: "other", draftId: "gdIntent2" }, ownerCtx(2, "in-2", "今天天气怎么样"));
+	assert.equal(unrelatedStart.ok, false, "unrelated applied message is not goal-start authority");
+	assert.equal(unrelatedStart.blocked, true);
+	const unrelatedCancel = P.goalCancel(started.draft, {}, ownerCtx(3, "in-3", "今天天气怎么样"));
+	assert.equal(unrelatedCancel.ok, false, "unrelated applied message is not cancel authority");
+	const unrelatedRevise = P.goalRevise(started.draft, { reason: "改成完全不同的方向" }, ownerCtx(4, "in-4", "今天天气怎么样"));
+	assert.equal(unrelatedRevise.ok, false, "agent-invented revision citing an unrelated message is rejected");
+});
+
 test("case 0b: owner-evidence ops reject agent fabrication (answer/revise/cancel)", () => {
 	let d = P.goalStart(null, { goalText: "g", draftId: "gdD" }, ownerCtx(1, "in-1", "启动")).draft;
 	const ask = P.goalAskOwner(P.goalGround(d, { facts: [FACT], unresolved: ["q?"] }, agentCtx(2, "t2")).draft, { questions: [{ question: "q?", why: "w", unresolvedRef: "q?" }] }, agentCtx(3, "t3"));
@@ -585,7 +597,7 @@ test("case 5/6: the new goal reaches execution only across the confirmation/comm
 	const draft = deliveredDraft();
 	const first = P.commitDraft(draft, confirmationFor(draft, 9), identity("g-old"), ownerEvent(9, "确认"));
 	// new draft confirmed -> commit with a new key replaces the old goal
-	let d2 = P.goalStart(null, { goalText: "新目标 B", draftId: "gd3", baseGoalId: "g-old" }, ownerCtx(30, "in-30", "按 B 做")).draft;
+	let d2 = P.goalStart(null, { goalText: "新目标 B", draftId: "gd3", baseGoalId: "g-old" }, ownerCtx(30, "in-30", "换个目标 B，启动")).draft;
 	d2 = P.goalGround(d2, { facts: [FACT] }, agentCtx(31, "t31")).draft;
 	d2 = P.goalPlan(d2, { vision: { successCriteria: ["b1"] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "b1" }] }, agentCtx(32, "t32")).draft;
 	d2 = P.goalReview(d2, { verdict: "accept" }, agentCtx(33, "j33")).draft;

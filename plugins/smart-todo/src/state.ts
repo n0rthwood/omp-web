@@ -270,6 +270,11 @@ export interface SmartTodoState {
 	 *  plugin goals must set it via onboarding confirm, never by node
 	 *  presence alone (2A.4). */
 	legacyConfirmed?: boolean;
+	/** True for a state migrated from a v2 snapshot: v2 carried no
+	 *  branch/goal scope, so scope validation tolerates the canonical
+	 *  migration identity instead of rejecting every scoped answer
+	 *  (BLOCKER 19). Cleared on the first onboarding-confirmed init. */
+	migratedFromV2?: boolean;
 	/** Set by btw_promote: direction changed without goal replacement.
 	 *  Execution stays gated until onboarding confirms the new goal. */
 	goalChangePending?: boolean;
@@ -536,6 +541,33 @@ function rejectUnknown(params: Record<string, unknown>, allowed: readonly string
 	for (const key of Object.keys(params)) {
 		if (!allowed.includes(key)) fail(`unknown field: ${key}`);
 	}
+}
+/** Canonical authorization target forms for one binding: a grant may name
+ *  the requirement/node bare (`R1`, `t2`), prefixed (`requirement:R1`,
+ *  `node:t2`) or by decision id — all denote the same target. Free text
+ *  (requirement prose, action words) never matches. */
+export function canonicalTargetsFor(binding: { requirementId?: string; nodeId?: string; decisionId?: string }): string[] {
+	return [
+		...(binding.decisionId ? [binding.decisionId] : []),
+		...(binding.requirementId ? [binding.requirementId, `requirement:${binding.requirementId}`] : []),
+		...(binding.nodeId ? [binding.nodeId, `node:${binding.nodeId}`] : []),
+	];
+}
+/** One canonical target matcher for grant creation, verification,
+ *  req_met/done and resolution: `authTarget` names the binding when it is
+ *  one of its canonical forms, or when a supplied `candidate` target
+ *  (judge-supplied, in any canonical form) denotes the same binding. */
+export function authorizationTargetMatches(authTarget: string, binding: { requirementId?: string; nodeId?: string; decisionId?: string }, candidate?: string): boolean {
+	const canonical = new Set(canonicalTargetsFor(binding));
+	if (canonical.has(authTarget)) return true;
+	if (candidate !== undefined && candidate !== "" && canonical.has(candidate) && canonical.has(authTarget)) return true;
+	return false;
+}
+/** Per-requirement waiver version: waivers sequence independently per
+ *  requirement (first waiver = 1), so waiving R2 never invalidates R1's
+ *  waiver. The global requirementVersion is untouched by waives. */
+export function nextWaiverVersion(previous: RequirementWaiver | undefined): number {
+	return (previous?.version ?? 0) + 1;
 }
 function freshCompletion(): SmartTodoCompletion {
 	return { summaryState: "none", completionVersion: 0, attempts: 0, acknowledged: false, summaryFailed: false };
@@ -1170,9 +1202,9 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 			note: "migrated from a v2 met claim: unverified",
 		}];
 		if (r.status === "waived") {
-			const waiver: RequirementWaiver = { sourceOwnerMessageId: "v2-migration", action: "waive", scope: [r.id as string], version: versions.requirementVersion };
+			const waiver: RequirementWaiver = { sourceOwnerMessageId: "v2-migration", action: "waive", scope: [r.id as string], version: 1 };
 			return [{
-				requirementId: r.id as string, requirementVersion: versions.requirementVersion, kind: "deliverable" as RequirementKind,
+				requirementId: r.id as string, requirementVersion: 1, kind: "deliverable" as RequirementKind,
 				status: "waived" as const, evidenceRefs: [], counterEvidenceRefs: [], verifiedBy: "owner" as const, verifiedAt: "", waiver,
 				validForGoalVersion: versions.goalVersion, validForEvidenceVersion: versions.evidenceVersion,
 			}];
@@ -1194,7 +1226,12 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 		return { ...base, status: "waiting_owner" as const, thread: [] };
 	});
 	const migrated = {
-		...legacy, version: 3 as const, versions, verifications, authorizations: [],
+		...legacy, version: 3 as const, migratedFromV2: true as const, versions, verifications, authorizations: [],
+		// Canonical migrated scope: v2 had no branch identity; derive a
+		// stable one from the legacy session id when present so scoped
+		// reads never fall back to the bare session id, and keep the
+		// native goal id as the goal identity when one exists.
+		branchId: typeof legacy.sessionId === "string" && legacy.sessionId ? legacy.sessionId : "v2-migration",
 		vision: typeof legacy.goal.text === "string" && legacy.goal.text ? { original: legacy.goal.text, successCriteria: legacy.requirements.map((r) => r.text as string), constraints: [] as string[], ownerMessages: [] as never[], updatedSeq: legacy.seq } : undefined,
 		control: freshControl(legacy.seq, "migrated from v2"), onboarding: null,
 		completion: freshCompletion(), cycle: null, obligations: [], inputs: [], reports: [],
@@ -1348,7 +1385,7 @@ export function goalVerificationForState(state: SmartTodoState, opts: {
 			&& v.requirementVersion === state.versions.requirementVersion),
 	).length;
 	return protocolGoalVerification({
-		requirements: state.requirements.map((r) => ({ requirementId: r.id, kind: r.kind ?? "deliverable", requirementVersion: state.versions.requirementVersion, ...(r.waiver ? { waiver: r.waiver } : {}) })),
+		requirements: state.requirements.map((r) => ({ requirementId: r.id, kind: r.kind ?? "deliverable", requirementVersion: r.waiver ? r.waiver.version : state.versions.requirementVersion, ...(r.waiver ? { waiver: r.waiver } : {}) })),
 		verifications: state.verifications,
 		goalVersion: state.versions.goalVersion,
 		evidenceVersion: state.versions.evidenceVersion,
@@ -1616,15 +1653,24 @@ function runMutate(
 		// branch/goal identity requires the answer to carry the same
 		// identity; an answer carrying scope against a state that lacks
 		// it is rejected too (missing identity is never a wildcard).
-		if (params.branchId !== undefined && state.branchId === undefined) fail(`answer branchId ${String(params.branchId)} has no matching current branch: state carries no branch identity`);
-		if (params.goalId !== undefined && state.goalId === undefined) fail(`answer goalId ${String(params.goalId)} has no matching current goal: state carries no goal identity`);
-		if (state.branchId !== undefined && params.branchId === undefined) fail("answer branchId is required: current state is branch-scoped");
-		// goalId is auto-assigned on every init, so it only becomes a
-		// required scope marker once the state is branch-scoped
-		// (onboarding-confirmed identity).
-		if (state.branchId !== undefined && state.goalId !== undefined && params.goalId === undefined) fail("answer goalId is required: current state is goal-scoped");
-		if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId) fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
-		if (params.goalId !== undefined && state.goalId !== undefined && params.goalId !== state.goalId) fail(`answer goalId ${String(params.goalId)} does not match current goal ${state.goalId}`);
+		// Migrated v2 states are the one exception: v2 carried no
+		// scope, so the canonical migration identity must not reject
+		// every answer (BLOCKER 19). Scope is still checked when BOTH
+		// sides name a non-migration identity.
+		if (!state.migratedFromV2) {
+			if (params.branchId !== undefined && state.branchId === undefined) fail(`answer branchId ${String(params.branchId)} has no matching current branch: state carries no branch identity`);
+			if (params.goalId !== undefined && state.goalId === undefined) fail(`answer goalId ${String(params.goalId)} has no matching current goal: state carries no goal identity`);
+			if (state.branchId !== undefined && params.branchId === undefined) fail("answer branchId is required: current state is branch-scoped");
+			// goalId is auto-assigned on every init, so it only becomes a
+			// required scope marker once the state is branch-scoped
+			// (onboarding-confirmed identity).
+			if (state.branchId !== undefined && state.goalId !== undefined && params.goalId === undefined) fail("answer goalId is required: current state is goal-scoped");
+			if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId) fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
+			if (params.goalId !== undefined && state.goalId !== undefined && params.goalId !== state.goalId) fail(`answer goalId ${String(params.goalId)} does not match current goal ${state.goalId}`);
+		} else {
+			if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId && state.branchId !== "v2-migration") fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
+			if (params.goalId !== undefined && state.goalId !== undefined && params.goalId !== state.goalId) fail(`answer goalId ${String(params.goalId)} does not match current goal ${state.goalId}`);
+		}
 			const answer = checkString(params.answer, "answer", MAX_OWNER_ANSWER_CHARS, true);
 			const inputEventId = checkString(params.inputEventId, "inputEventId", 200, false);
 			const ownerMessageId = checkString(params.ownerMessageId, "ownerMessageId", 200, false);
@@ -2049,8 +2095,7 @@ function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>
 					fail(`requirement ${requirement.id} needs the owner's check: objective_evidence resolution ${decision.id} is not an owner check`);
 				}
 				if (decision.resolutionType === "explicit_authorization") {
-					const targetOk = (t: string) => t === requirement.id || t === `requirement:${requirement.id}` || t === decision.id;
-					const grant = prev.authorizations.some((a) => a.status === "active" && a.source !== "judge" && targetOk(a.target) && (a.action.trim() !== "" || a.scope.length > 0));
+					const grant = prev.authorizations.some((a) => a.status === "active" && a.source !== "judge" && authorizationTargetMatches(a.target, { requirementId: requirement.id, decisionId: decision.id }) && (a.action.trim() !== "" || a.scope.length > 0));
 					if (!grant) {
 						fail(`requirement ${requirement.id} needs the owner's check: decision ${decision.id} has no active owner authorization targeting ${requirement.id}`);
 					}
@@ -2066,11 +2111,13 @@ function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>
 			rejectUnknown(params, ["op", "id", "reason", "ownerMessageId"]);
 			const requirement = requireRequirement(next, params.id);
 			const why = checkString(params.reason, "reason", MAX_EVIDENCE_CHARS, false);
-			const sourceOwnerMessageId = checkString(params.ownerMessageId, "ownerMessageId", 200, false) ?? `owner-call:${requirement.id}`;
-			next.versions = bumpVersion(next.versions, "requirementVersion");
-			// A waive persists a versioned owner-sourced waiver record and a
-			// matching verification (verify.ts counts only such waivers).
-			const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [requirement.id], version: next.versions.requirementVersion };
+			// Owner-only op; the call must cite the recorded owner input
+			// (the slash path records first). No synthetic identity.
+			const sourceOwnerMessageId = checkString(params.ownerMessageId, "ownerMessageId", 200, true);
+			// Per-requirement waiver version; waiving never bumps the
+			// global requirementVersion, so other requirements' records
+			// and earlier waivers stay current.
+			const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [requirement.id], version: nextWaiverVersion(requirement.waiver) };
 			requirement.status = "waived";
 			requirement.waiver = waiver;
 			if (why !== undefined) requirement.evidence = why;
@@ -2124,7 +2171,7 @@ function parseEvidenceRefs(raw: unknown): RequirementVerification["evidenceRefs"
 	});
 }
 
-function parseWaiver(raw: unknown, requirementVersion: number): RequirementWaiver {
+function parseWaiver(raw: unknown, requirement: SmartTodoRequirement): RequirementWaiver {
 	if (!isPlainObject(raw)) fail("waiver must be an object");
 	const waiver = {
 		sourceOwnerMessageId: checkString(raw.sourceOwnerMessageId, "waiver.sourceOwnerMessageId", 200, true),
@@ -2133,7 +2180,8 @@ function parseWaiver(raw: unknown, requirementVersion: number): RequirementWaive
 		version: counter(raw.version) ? raw.version as number : fail("waiver.version must be a non-negative integer"),
 	} as RequirementWaiver;
 	if (waiver.scope.length === 0) fail("waiver.scope must be non-empty");
-	if (waiver.version !== requirementVersion) fail("waiver.version must match the current requirementVersion");
+	if (!waiver.scope.includes(requirement.id)) fail("waiver.scope must include the requirement id");
+	if (waiver.version !== nextWaiverVersion(requirement.waiver)) fail("waiver.version must be the requirement's next waiver version");
 	return waiver;
 }
 
@@ -2157,11 +2205,11 @@ function mutateVerification(prev: SmartTodoState, params: Record<string, unknown
 	if (status === "verified" && evidenceRefs.length === 0) fail("verified verification requires evidenceRefs or evidence");
 	const counterEvidenceRefs = stringArrayParam(params, "counterEvidenceRefs");
 	const noteParts = [typeof params.note === "string" ? params.note : undefined, typeof params.method === "string" ? `method: ${params.method}` : undefined].filter(Boolean) as string[];
-	const waiver = params.waiver !== undefined ? parseWaiver(params.waiver, params.requirementVersion as number) : undefined;
+	const waiver = params.waiver !== undefined ? parseWaiver(params.waiver, requirement) : undefined;
 	if (status === "waived" && (!waiver || verifiedBy !== "owner")) fail("waived verification requires verifiedBy owner and a waiver with an owner source");
 	if (status === "verified" && (kind === "authorization" || kind === "subjective") && verifiedBy !== "owner") fail(`${kind} verification requires verifiedBy owner: a judge or evidence cannot substitute for the owner's behaviour or words`);
 	const record: RequirementVerification = {
-		requirementId: requirement.id, requirementVersion: params.requirementVersion as number, kind, status,
+		requirementId: requirement.id, requirementVersion: waiver ? waiver.version : params.requirementVersion as number, kind, status,
 		evidenceRefs, counterEvidenceRefs, verifiedBy, verifiedAt,
 		validForGoalVersion: params.validForGoalVersion as number, validForEvidenceVersion: params.validForEvidenceVersion as number,
 		...(noteParts.length ? { note: noteParts.join(" ") } : {}),
@@ -2184,9 +2232,9 @@ function mutateWaive(prev: SmartTodoState, params: Record<string, unknown>): Sma
 	const action = checkString(params.action, "action", 400, true);
 	const scope = stringArrayParam(params, "scope");
 	if (scope.length === 0) fail("waive requires a non-empty scope");
+	if (!scope.includes(requirement.id)) fail("waive scope must include the requirement id");
 	const next = clone(prev);
-	next.versions = bumpVersion(next.versions, "requirementVersion");
-	const waiver: RequirementWaiver = { sourceOwnerMessageId, action, scope, version: next.versions.requirementVersion };
+	const waiver: RequirementWaiver = { sourceOwnerMessageId, action, scope, version: nextWaiverVersion(requirement.waiver) };
 	const target = next.requirements.find((r) => r.id === requirement.id) as SmartTodoRequirement;
 	target.status = "waived";
 	target.waiver = waiver;
@@ -2293,7 +2341,14 @@ function mutateInput(prev: SmartTodoState, params: Record<string, unknown>): Sma
 		return commit(next);
 	}
 	if (next.inputs.some((e) => e.eventId === eventId)) fail(`duplicate input event id: ${eventId}`);
-	if (next.inputs.length >= MAX_INPUTS) fail(`too many inputs (max ${MAX_INPUTS})`);
+		// Retire oldest non-queued projections at the ceiling instead of
+		// rejecting new input: full texts stay in the durable journal /
+		// store, only the bounded live projection ages out (BLOCKER 21).
+		while (next.inputs.length >= MAX_INPUTS) {
+			const retireIndex = next.inputs.findIndex((e) => e.state !== "queued");
+			if (retireIndex < 0) fail(`too many inputs (max ${MAX_INPUTS})`);
+			next.inputs.splice(retireIndex, 1);
+		}
 	const state = ["queued", "applied", "withdrawn"].includes(params.state as string) ? params.state as SmartTodoInputEvent["state"] : fail("state must be queued, applied or withdrawn");
 	const seq = next.versions.inputSeq + 1;
 	next.versions = { ...next.versions, inputSeq: seq, inputWatermark: state === "applied" ? seq : next.versions.inputWatermark };
@@ -2504,12 +2559,14 @@ function parseGoalDraft(raw: unknown): SmartTodoGoalDraft {
 }
 
 function mutateOnboarding(prev: SmartTodoState, params: Record<string, unknown>, limits: Limits): SmartTodoState {
-	rejectUnknown(params, ["op", "action", "draft", "status", "confirmation", "ownerEvent", "updatedAt"]);
+	rejectUnknown(params, ["op", "action", "draft", "status", "confirmation", "ownerEvent", "updatedAt", "nativeGoalId"]);
 	const action = checkString(params.action, "action", 40, true);
 	const next = clone(prev);
 	if (action === "attach") {
 		const draft = parseGoalDraft(params.draft);
-		if (next.onboarding && !["draft_cancelled", "draft_confirmed"].includes(next.onboarding.status)) fail("an onboarding draft is already active");
+		// Updating the SAME attached draft (ground/plan/cancel sync, BLOCKER 18)
+		// replaces it in place; a different active draft still blocks.
+		if (next.onboarding && next.onboarding.draftId !== draft.draftId && !["draft_cancelled", "draft_confirmed"].includes(next.onboarding.status)) fail("an onboarding draft is already active");
 		next.onboarding = draft;
 		next.versions = { ...next.versions, goalDraftVersion: Math.max(next.versions.goalDraftVersion, draft.draftVersion) };
 		if (next.nodes.length > 0 && next.control.mode === "active") {
@@ -2551,13 +2608,12 @@ function mutateOnboarding(prev: SmartTodoState, params: Record<string, unknown>,
 		// Atomic init: new goal/t0/requirements/tree in one reducer step.
 		const seq = next.seq + 1;
 		const goalText = draft.vision.original || draft.goalText;
-		// Native provenance: drafts adopted from a native goal carry its
-		// id in the draftId (`gd-native-<id>`, set by adoptNativeGoal and
-		// preserved through draft persistence/recovery). Confirming such
-		// a draft commits a NATIVE goal, not a plugin one, so completion
-		// can build the native-goal close for that exact goal.
-		const nativeGoalId = draft.draftId.startsWith("gd-native-") && draft.draftId.length > "gd-native-".length
-			? draft.draftId.slice("gd-native-".length) : undefined;
+		// Native provenance is trusted, never derived from the caller
+		// supplied draftId: the plugin passes the native goal id it
+		// recorded from the real goal runtime, and it commits only when
+		// it matches the draft's baseGoalId set at adoption.
+		const nativeGoalId = isNonEmptyString(params.nativeGoalId) && draft.baseGoalId === params.nativeGoalId
+			? params.nativeGoalId : undefined;
 		next.goal = nativeGoalId ? { source: "native", nativeGoalId, text: goalText } : { source: "plugin", text: goalText };
 		// Top-level session/branch identity for the confirmed goal
 		// (BLOCKER 19): answers and judgments scope against these,
@@ -2637,8 +2693,8 @@ function mutateResolve(prev: SmartTodoState, params: Record<string, unknown>, or
 	if (by === "judge") {
 		const evidence = isNonEmptyString(params.evidence) ? params.evidence as string : undefined;
 		const authId = isNonEmptyString(params.authorizationId) ? params.authorizationId as string : undefined;
-		const canonical = new Set([decision.id, ...(decision.requirementId ? [decision.requirementId, `requirement:${decision.requirementId}`] : []), ...(decision.nodeId ? [decision.nodeId, `node:${decision.nodeId}`] : [])]);
-		const targetOk = (a: OwnerAuthorization) => (decision.requirementId || decision.nodeId || isNonEmptyString(params.target)) ? (isNonEmptyString(params.target) ? a.target === params.target : canonical.has(a.target)) : true;
+		const binding = { requirementId: decision.requirementId, nodeId: decision.nodeId, decisionId: decision.id };
+		const targetOk = (a: OwnerAuthorization) => (decision.requirementId || decision.nodeId || isNonEmptyString(params.target)) ? authorizationTargetMatches(a.target, binding, isNonEmptyString(params.target) ? params.target as string : undefined) : true;
 		const authOk = authId !== undefined && isNonEmptyString(params.action)
 			&& prev.authorizations.some((a) => a.id === authId && a.status === "active" && a.source !== "judge" && (a.action === params.action || a.scope.includes(params.action as string)) && targetOk(a));
 		if (decision.resolutionType === "explicit_authorization") {
@@ -2879,8 +2935,15 @@ function fileDecision(ctx: VerdictContext, raw: unknown, label: string, nodeId?:
 		const why = lenientString(raw.why ?? fallback.why, "why", MAX_DECISION_WHY_CHARS, true);
 		const recommendation = lenientString(raw.recommendation, "recommendation", MAX_DECISION_QUESTION_CHARS, false);
 		const options = parseOptions(raw.options, true);
-		const requirementId = isNonEmptyString(raw.requirementId) && ctx.next.requirements.some((r) => r.id === raw.requirementId) ? raw.requirementId : undefined;
-		const boundNodeId = isNonEmptyString(raw.nodeId) && findNode(ctx.next, raw.nodeId) ? raw.nodeId : nodeId;
+		// Normalize the producer's `from` (questions.ts emits the gap's
+		// source: a requirement id, a node id, or an audit/question key)
+		// into requirementId/nodeId bindings, so decisions keep their
+		// exact target instead of collapsing onto the subject node.
+		const from = isNonEmptyString(raw.from) ? raw.from as string : undefined;
+		const fromRequirement = from !== undefined && ctx.next.requirements.some((r) => r.id === from) ? from : undefined;
+		const fromNode = from !== undefined && findNode(ctx.next, from) ? from : undefined;
+		const requirementId = (isNonEmptyString(raw.requirementId) && ctx.next.requirements.some((r) => r.id === raw.requirementId) ? raw.requirementId : undefined) ?? fromRequirement;
+		const boundNodeId = (isNonEmptyString(raw.nodeId) && findNode(ctx.next, raw.nodeId) ? raw.nodeId : undefined) ?? fromNode ?? nodeId;
 		const duplicate = duplicateDecision(ctx.next, question, { ...(requirementId ? { requirementId } : {}), ...(boundNodeId ? { nodeId: boundNodeId } : {}) });
 		if (duplicate) fail(`duplicate of open decision ${duplicate.id}`);
 		if (ctx.next.decisions.length >= MAX_DECISIONS) fail(`too many owner decisions (max ${MAX_DECISIONS})`);
@@ -3079,10 +3142,14 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 		ctx.dropped.push(`${label}: achieved must be a boolean`);
 		return "not applied: invalid output";
 	}
+	// A provisional (incomplete) acceptance never closes a node, even
+	// if it claims achieved: only an explicitly complete judgement
+	// may close (BLOCKER 8).
+	const provisional = output.complete === false || output.provisional === true;
 	const gaps = Array.isArray(output.gaps) ? output.gaps : [];
 	const owner = isPlainObject(output.owner) ? output.owner : undefined;
 	const method = output.method_ok === false ? "; the method does not measure what the purpose asks" : "";
-	if (output.achieved && gaps.length === 0 && !owner) {
+	if (!provisional && output.achieved && gaps.length === 0 && !owner) {
 		const openDescendants = descendantsOf(next, node.id).filter((d) => isOpen(d.status));
 		const refusal =
 			node.id === "t0" ? "the root closes only through goal completion" :
@@ -3103,7 +3170,8 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 		ctx.applied.push(`${label}: achieved → completed`);
 		return `achieved${method}`;
 	}
-	if (output.achieved) ctx.dropped.push(`${label}: achieved=true contradicts its own gaps/owner question — node kept open`);
+	if (!provisional && output.achieved) ctx.dropped.push(`${label}: achieved=true contradicts its own gaps/owner question — node kept open`);
+	if (provisional && output.achieved) ctx.dropped.push(`${label}: provisional judgement cannot close the node`);
 	const parentId = followUpParent(next, node.id, ctx.limits);
 	let created = 0;
 	gaps.forEach((gap, index) => {
@@ -3210,16 +3278,14 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 	each("waive", (raw, quote) => {
 		const target = requirement(raw);
 		// Persist a versioned owner-sourced waiver record (verify.ts counts
-		// only such waivers) plus the matching verification, instead of
-		// flipping status alone. The owner source is the trusted input
-		// identity when supplied, else the verdict source ref, else the
-		// verbatim owner quote itself.
+		// only such waivers) plus the matching verification. A judge may
+		// only waive when it cites a recorded APPLIED owner input: no
+		// verdict-source ref, no quote-derived synthetic identity.
 		const cited = isNonEmptyString(raw.inputEventId) ? raw.inputEventId as string : isNonEmptyString(raw.ownerMessageId) ? raw.ownerMessageId as string : undefined;
 		const recorded = cited === undefined ? undefined : next.inputs.find((e) => e.eventId === cited || e.messageId === cited);
-		if (cited !== undefined && (!recorded || recorded.state !== "applied")) fail("ledger waive needs a recorded applied owner input event");
-		const sourceOwnerMessageId = recorded?.eventId ?? source.ref ?? `quote:${quote.slice(0, 80)}`;
-		next.versions = bumpVersion(next.versions, "requirementVersion");
-		const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [target.id], version: next.versions.requirementVersion };
+		if (!recorded || recorded.state !== "applied") fail("ledger waive needs a recorded applied owner input event");
+		const sourceOwnerMessageId = recorded.eventId;
+		const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [target.id], version: nextWaiverVersion(target.waiver) };
 		target.status = "waived";
 		target.waiver = waiver;
 		target.evidence = clip(`waived by the owner: ${quote}`, MAX_EVIDENCE_CHARS);
@@ -3289,6 +3355,12 @@ export function applyVerdict(
 			next, seq: next.seq + 1, verdictId: nextSerialId("v", next.verdicts), limits, allowCreate,
 			applied: [], dropped: [], quotes: [], refs: new Map(), skippedRefs: new Set(),
 		};
+		// Provisional (incomplete) judgements may file gaps/decisions as
+		// a projection, but never close a node: acceptance sets
+		// achieved=false when incomplete, and the index gates all
+		// authoritative verification/completion on the explicit
+		// `complete` flag. The final (complete) judgement of the same
+		// judgementId refines the projection with duplicate guards.
 		const conclusion =
 			kind === "ledger" ? applyLedger(ctx, output, source) :
 			kind === "triage" ? applyTriage(ctx, output) :

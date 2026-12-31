@@ -88,7 +88,10 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
     registerTool(t) { registrations++; tool = t; }, registerCommand(_, c) { registrations++; command = c; },
     getActiveTools: () => active, setActiveTools: async names => { active = names; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
-    sendMessage: (payload, options) => sent.push({ payload, options }),
+    // Host acceptance simulation: a goal-proposal send is journalled as
+    // a custom_message once the host accepts it (BLOCKER 16), so the
+    // plugin's delivery acknowledgment can observe it.
+    sendMessage: (payload, options) => { sent.push({ payload, options }); if (payload?.customType === "smart-todo:goal-proposal") entries.push({ type: "custom_message", customType: payload.customType, content: payload.content, display: true }); },
     events: { on: () => () => {} },
   };
   const complete = async (model, context, options) => {

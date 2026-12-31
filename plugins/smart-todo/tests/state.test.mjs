@@ -13,6 +13,7 @@ import {
 	USER_ONLY_OPS,
 	applyReport,
 	applyVerdict,
+	authorizationTargetMatches,
 	chargeSpend,
 	completionBlockers,
 	escapeData,
@@ -300,15 +301,20 @@ test("invariant: an agent can never waive, edit or delete a requirement", () => 
 
 test("invariant: the user and an owner-quoted ledger verdict can waive and modify", () => {
 	const state = tree();
-	const waived = checked(user(state, { op: "req_waive", id: "R2", reason: "owner changed plans" }));
+	assert.throws(() => user(state, { op: "req_waive", id: "R2", reason: "owner changed plans" }), /ownerMessageId is required/);
+	const waived = checked(user(state, { op: "req_waive", id: "R2", reason: "owner changed plans", ownerMessageId: "om-waive-1" }));
 	assert.equal(req(waived, "R2").status, "waived");
 	assert.throws(() => agent(waived, { op: "req_met", id: "R2", evidence: "e" }), /is waived/);
 	const edited = checked(user(state, { op: "req_edit", id: "R1", text: "Switch to Jetson Orin", quote: "the Orin, to be exact" }));
 	assert.equal(req(edited, "R1").text, "Switch to Jetson Orin");
 	assert.throws(() => user(state, { op: "req_edit", id: "R1" }), /needs text and\/or quote/);
-	const judged = verdict(state, "ledger", {
+	// A ledger waive needs a recorded APPLIED owner input to cite.
+	const uncited = verdict(state, "ledger", { waive: [{ id: "R2", quote: "forget about parity" }], reasoning: "owner said so" });
+	assert.equal(req(uncited.state, "R2").status, "open", "uncited ledger waive is dropped, never synthetic");
+	const withInput = mutateInternal(state, { op: "input", eventId: "in-waive-1", text: "forget about parity", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
+	const judged = verdict(withInput, "ledger", {
 		modify: [{ id: "R1", text: "Switch to Jetson Orin NX", quote: "use the Orin NX" }],
-		waive: [{ id: "R2", quote: "forget about parity" }],
+		waive: [{ id: "R2", quote: "forget about parity", inputEventId: "in-waive-1" }],
 		reasoning: "owner said so",
 	});
 	checked(judged.state);
@@ -320,7 +326,8 @@ test("invariant: the user and an owner-quoted ledger verdict can waive and modif
 	assert.ok(req(judged.state, "R2").waiver, "ledger waive records a waiver");
 	assert.equal(req(judged.state, "R2").waiver.action, "waive");
 	assert.deepEqual(req(judged.state, "R2").waiver.scope, ["R2"]);
-	assert.equal(req(judged.state, "R2").waiver.version, judged.state.versions.requirementVersion);
+	assert.equal(req(judged.state, "R2").waiver.version, 1, "waiver version is per-requirement");
+	assert.equal(judged.state.versions.requirementVersion, withInput.versions.requirementVersion + 1, "only the modify bumped the global requirementVersion; the waive did not");
 	assert.ok(judged.state.verifications.some((v) => v.requirementId === "R2" && v.status === "waived" && v.verifiedBy === "owner"));
 });
 
@@ -333,7 +340,7 @@ test("invariant: an agent requirement needs a verbatim quote and a source kind",
 
 test("invariant: requirement ids are never reused and node ids are never recycled", () => {
 	let state = tree();
-	state = user(state, { op: "req_waive", id: "R2" });
+	state = user(state, { op: "req_waive", id: "R2", ownerMessageId: "om-1" });
 	state = agent(state, { op: "req_add", text: "Third", quote: "third", source: "goal" });
 	assert.deepEqual(state.requirements.map((r) => r.id), ["R1", "R2", "R3"]);
 	state = agent(state, { op: "drop", id: "t2", rationale: "no" });
@@ -592,6 +599,7 @@ test("applyVerdict throws only for a non-object output or an unknown kind", () =
 
 test("ledger verdict applies per item: add, modify, waive, answers", () => {
 	let state = agent(tree(), { op: "owner", question: "Is FP16 acceptable?", why: "accuracy trade-off" });
+	state = mutateInternal(state, { op: "input", eventId: "m1", text: "parity no longer matters", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
 	const result = verdict(state, "ledger", {
 		add: [
 			{ text: "Stable for 24 h", quote: "it has to run all day", ownerCheck: true },
@@ -600,7 +608,7 @@ test("ledger verdict applies per item: add, modify, waive, answers", () => {
 			"junk",
 		],
 		modify: [{ id: "R1", text: "Switch to Jetson Orin", quote: "the Orin" }, { id: "R9", text: "x", quote: "q" }],
-		waive: [{ id: "R2", quote: "parity no longer matters" }, { id: "R2" }],
+		waive: [{ id: "R2", quote: "parity no longer matters", inputEventId: "m1" }, { id: "R2" }],
 		answers: [
 			{ decisionId: "d1", answer: "FP16 is fine", quote: "fp16 is fine" },
 			{ decisionId: "d1", answer: "again", quote: "again" },
@@ -1297,3 +1305,32 @@ test("obligation cap retires terminal records instead of refusing fresh judgemen
 	assert.equal(state.obligations.some((o) => o.id === first), false);
 	assert.ok(state.obligations.some((o) => o.judgementId === "j65"));
 });
+
+test("canonical authorization targets match prefixed, bare and decision forms only (BLOCKER 7)", () => {
+	const binding = { requirementId: "R1", decisionId: "d1" };
+	for (const target of ["R1", "requirement:R1", "d1"]) assert.equal(authorizationTargetMatches(target, binding), true, target);
+	for (const target of ["R2", "requirement:R2", "node:t1", "the requirement text", ""]) assert.equal(authorizationTargetMatches(target, binding), false, target);
+	// A judge candidate in any canonical form denotes the same binding.
+	assert.equal(authorizationTargetMatches("requirement:R1", binding, "R1"), true);
+	assert.equal(authorizationTargetMatches("requirement:R2", binding, "R1"), false);
+});
+
+test("provisional acceptance never closes a node; authoritative verification is index-gated (BLOCKER 8)", () => {
+	const state = tree();
+	const provisional = verdict(state, "acceptance", { achieved: true, complete: false, provisional: true, reasoning: "unfinished", gaps: [] }, { subject: "t2" });
+	assert.equal(node(provisional.state, "t2").status, node(state, "t2").status, "provisional acceptance never closes a node");
+	assert.ok(provisional.dropped.some((d) => d.includes("provisional judgement cannot close")));
+});
+
+test("owner items normalize `from` into requirement bindings, distinct per requirement (BLOCKER 12)", () => {
+	const state = tree();
+	const judged = verdict(state, "acceptance", { achieved: false, reasoning: "r", gaps: [], owners: [
+		{ question: "Approve R1 scope?", why: "owner call", from: "R1" },
+		{ question: "Approve R2 scope?", why: "owner call", from: "R2" },
+	] }, { subject: "t2" });
+	assert.equal(judged.state.decisions.length, 2, "two obligations on one node stay distinct");
+	assert.equal(judged.state.decisions[0].requirementId, "R1");
+	assert.equal(judged.state.decisions[1].requirementId, "R2");
+	assert.equal(judged.state.decisions[0].nodeId, "t2");
+});
+

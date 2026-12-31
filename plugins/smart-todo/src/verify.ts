@@ -28,15 +28,18 @@ import {
 // Shared helpers (used by several exports below)
 // ---------------------------------------------------------------------------
 
-/** A waiver only counts when it names an owner message, an action and a
- *  non-empty scope, and is stamped with the requirement's current version. */
-function hasValidWaiver(state: SmartTodoState, requirement: SmartTodoRequirement): boolean {
+/** A waiver only counts when it names an owner message, an action, a
+ *  scope covering this requirement, and a per-requirement version.
+ *  Waiver versions sequence per requirement, so waiving R2 never
+ *  invalidates R1's waiver (no global requirementVersion comparison). */
+export function hasValidWaiver(_state: SmartTodoState, requirement: SmartTodoRequirement): boolean {
 	const waiver = requirement.waiver;
 	return !!waiver
 		&& waiver.sourceOwnerMessageId.trim() !== ""
 		&& waiver.action.trim() !== ""
-		&& waiver.scope.length > 0
-		&& waiver.version === state.versions.requirementVersion;
+		&& waiver.scope.includes(requirement.id)
+		&& Number.isInteger(waiver.version) && waiver.version >= 1
+		&& requirement.status === "waived";
 }
 
 /** Due = not waived by an owner-sourced waiver. A `waived` status without
@@ -160,7 +163,7 @@ export function coverageOf(state: SmartTodoState, opts: {
 		requirements: state.requirements.map((r) => ({
 			requirementId: r.id,
 			kind: r.kind ?? "deliverable",
-			requirementVersion: state.versions.requirementVersion,
+			requirementVersion: r.waiver ? r.waiver.version : state.versions.requirementVersion,
 			...(r.waiver ? { waiver: r.waiver } : {}),
 		})),
 		verifications: state.verifications,
@@ -379,8 +382,9 @@ export function applyVerificationResults(
  * Waive one requirement from the owner's own words. Only an owner (the
  * `user` origin of the reducer) may waive; an agent or judge call throws.
  * The waiver must carry a non-empty `sourceOwnerMessageId`, an `action`
- * and a non-empty `scope`; the reducer stamps it with the next
- * `requirementVersion`.
+ * and a non-empty `scope` covering the requirement; the reducer stamps
+ * it with the requirement's next per-requirement waiver version (the
+ * global requirementVersion is untouched).
  */
 export function waiveRequirement(
 	state: SmartTodoState,

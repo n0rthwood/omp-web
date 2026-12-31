@@ -16,6 +16,8 @@ import {
 	canTransitionDraft,
 	emptyVersions,
 	executionAllowed,
+	isCancelIntent,
+	isGoalStartIntent,
 	ONBOARDING_PHASES,
 	ownerConfirmationValid,
 	type GoalDraftStatus,
@@ -311,6 +313,12 @@ export function goalStart(prev: SmartTodoGoalDraft | null, params: OnboardingOpP
 	if (!hasOwnerEvidence(ctx)) {
 		return failOp("goal_start", ctx, prev, "goal_start 需要 owner 的明确启动意图（真实 owner 输入事件）", true);
 	}
+	// Operation-specific intent (BLOCKER 15): the cited event must
+	// actually request a goal start (or contain the goal text, as the
+	// slash path records it); an unrelated applied message is not authority.
+	if (ctx.ownerEvent?.text && !isGoalStartIntent(ctx.ownerEvent.text, params.goalText)) {
+		return failOp("goal_start", ctx, prev, "goal_start 拒绝：引用的 owner 事件不是启动意图（无关消息不能授权开新草案）", true);
+	}
 	if (isDraftActive(prev)) {
 		return failOp("goal_start", ctx, prev, `已有进行中的草案 ${prev?.draftId}；先 goal_cancel 或完成确认后再开新草案`, true);
 	}
@@ -416,10 +424,12 @@ export function goalAnswer(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 		if (nonEmpty(q.answer)) return failOp("goal_answer", ctx, prev, `问题 ${a.id} 已有回答`, true);
 		if (!nonEmpty(a.answer) || !nonEmpty(a.ownerMessageId)) return failOp("goal_answer", ctx, prev, `问题 ${a.id} 的回答与 ownerMessageId 必填`, true);
 		// The recorded owner event is the only authority: the clarification
-		// text must be grounded in that event's text (not caller-invented),
-		// and the inner ownerMessageId must be a real id, not empty.
+		// text must be a substring of that event's text (not caller-invented
+		// and not padded around a real fragment), and the inner
+		// ownerMessageId must be a real id, not empty. Inner ids are
+		// additionally resolved against recorded events by the index layer.
 		const ownerText = ctx.ownerEvent?.text ?? "";
-		if (ownerText.trim() !== "" && !(ownerText.includes(a.answer) || a.answer.includes(ownerText))) {
+		if (ownerText.trim() !== "" && !ownerText.includes(a.answer)) {
 			return failOp("goal_answer", ctx, prev, `问题 ${a.id} 的回答不在记录的 owner 事件中（ownerMessageId=${a.ownerMessageId}）`, true);
 		}
 		q.answer = a.answer;
@@ -670,6 +680,9 @@ export function goalCancel(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 	if (!hasOwnerEvidence(ctx)) {
 		return failOp("goal_cancel", ctx, prev, "goal_cancel 需要 owner 指令（真实 owner 输入事件）", true);
 	}
+	if (ctx.ownerEvent?.text && !isCancelIntent(ctx.ownerEvent.text)) {
+		return failOp("goal_cancel", ctx, prev, "goal_cancel 拒绝：引用的 owner 事件不是取消意图", true);
+	}
 	if (prev.status === "draft_cancelled") return okOp("goal_cancel", ctx, clone(prev), "already cancelled (idempotent)");
 	if (prev.status === "draft_confirmed") return failOp("goal_cancel", ctx, prev, "草案已确认并 init；取消需走 goal 变更流程", true);
 	if (!canTransitionDraft(prev.status, "draft_cancelled")) {
@@ -684,6 +697,11 @@ export function goalCancel(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 export function goalRevise(prev: SmartTodoGoalDraft, params: OnboardingOpParams, ctx: OpContext): OnboardingOpResult {
 	if (!hasOwnerEvidence(ctx)) {
 		return failOp("goal_revise", ctx, prev, "goal_revise 必须引用 owner 的修改要求（真实 owner 消息）", true);
+	}
+	// The revision text must be grounded in the cited owner event: an
+	// agent-invented reason citing an unrelated applied message is not authority.
+	if (nonEmpty(params.reason) && ctx.ownerEvent?.text && !(ctx.ownerEvent.text.includes(params.reason!) || params.reason!.includes(ctx.ownerEvent.text))) {
+		return failOp("goal_revise", ctx, prev, "goal_revise 拒绝：修改要求不在引用的 owner 事件中", true);
 	}
 	if (prev.status === "draft_cancelled" || prev.status === "draft_confirmed") {
 		return failOp("goal_revise", ctx, prev, `终态 ${prev.status} 不能 revise；开新草案`);

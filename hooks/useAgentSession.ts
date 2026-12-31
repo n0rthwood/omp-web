@@ -348,7 +348,12 @@ export function sanitizeActiveWaits(snapshot: unknown): ActiveWait[] {
     const { toolCallId, startedAt, runId } = entry as ActiveWaitSnapshot;
     if (typeof toolCallId !== "string" || toolCallId.length === 0) continue;
     if (typeof startedAt !== "number" || !Number.isFinite(startedAt) || startedAt < 0) continue;
-    if (waits.some((wait) => wait.toolCallId === toolCallId)) continue;
+    // Dedupe by (toolCallId, runId): the same toolCallId in a new run
+    // generation is a distinct wait, not a duplicate (SHOULD-FIX 25).
+    // A runId-less entry is a legacy wildcard: it dedupes against any
+    // same-id entry, and any entry dedupes against a runId-less one.
+    const entryRunId = typeof runId === "number" && Number.isFinite(runId) ? runId : undefined;
+    if (waits.some((wait) => wait.toolCallId === toolCallId && (wait.runId === undefined || entryRunId === undefined || wait.runId === entryRunId))) continue;
     waits.push({
       toolCallId,
       startedAt,

@@ -42,6 +42,18 @@ test("out-of-order ends remove only their own wait", () => {
   assert.equal(removeActiveWait(waits, { toolCallId: "ghost", runId: 1 }), waits);
 });
 
+test("snapshot dedupes by (toolCallId, runId), not toolCallId alone (SHOULD-FIX 25)", () => {
+  const waits = sanitizeActiveWaits([
+    { toolCallId: "t1", startedAt: 1_000, runId: 1 },
+    { toolCallId: "t1", startedAt: 9_000, runId: 2 },
+    { toolCallId: "t1", startedAt: 9_000, runId: 2 },
+  ]);
+  assert.deepEqual(waits, [
+    { toolCallId: "t1", startedAt: 1_000, runId: 1 },
+    { toolCallId: "t1", startedAt: 9_000, runId: 2 },
+  ]);
+});
+
 test("a delayed end from an old run does not clear a new run's wait", () => {
   let waits = [{ toolCallId: "old", startedAt: 1_000, runId: 1 }];
   // New run starts its own wait before the old run's end arrives.

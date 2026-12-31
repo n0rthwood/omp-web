@@ -117,9 +117,21 @@ test("completion request -> ack -> t0 close; non-ack does not close", async () =
 	assert.equal(f.sent.filter((s) => s.payload.customType === "smart-todo:complete").length, 1);
 	assert.equal(f.state().completion.summaryState, "requested");
 	assert.equal(f.sent.filter((s) => s.payload.customType === "smart-todo:complete").length, 1);
-	// A tool-carrying assistant message must not ack.
-	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "summary", systemPrompt: [] });
+	// Real SDK ordering for an agent-attributed wake: before_agent_start
+	// never runs. The dispatched run binds at agent_start/message_start,
+	// and an intervening wake must not replace the bound run.
+	const dispatch = f.sent.find((s) => s.payload.customType === "smart-todo:complete");
+	const marker = dispatch.payload.details.smartTodoSummary;
+	assert.ok(marker?.attemptId, "dispatch carries the attempt marker");
+	// Intervening wake starts (and ends) before the summary message lands.
+	await f.emit("agent_start");
+	await f.emit("agent_end", { messages: [] });
+	// The summary run itself: agent_start then message_start binds it.
+	await f.emit("agent_start");
+	await f.emit("message_start", { type: "message_start", message: { role: "custom", customType: "smart-todo:complete", details: { smartTodoSummary: marker } } });
 	assert.equal(f.state().completion.summaryState, "waiting_ack");
+	assert.equal(f.state().completion.attemptId, marker.attemptId);
+	// A tool-carrying assistant message must not ack.
 	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "toolCall", name: "bash" }] } });
 	await f.entries.push({ type: "message", id: "entry-tool", message: { role: "assistant", stopReason: "stop", content: [{ type: "toolCall", name: "bash" }] } });
 	await f.emit("agent_end", { messages: [] });
@@ -236,7 +248,13 @@ test("native goal completion: payload recorded exactly once, only after ack", as
 	const completions = () => f.entries.filter((e) => e.customType === "smart-todo-completion");
 	await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
 	assert.equal(completions().length, 0, "no payload before ack");
-	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "summary", systemPrompt: [] });
+	// Dispatched summary run: agent_start then message_start of the
+	// summary custom message binds the attempt (no before_agent_start).
+	const dispatch = f.sent.find((s) => s.payload.customType === "smart-todo:complete");
+	const marker = dispatch.payload.details.smartTodoSummary;
+	await f.emit("agent_start");
+	await f.emit("message_start", { type: "message_start", message: { role: "custom", customType: "smart-todo:complete", details: { smartTodoSummary: marker } } });
+	assert.equal(f.state().completion.summaryState, "waiting_ack");
 	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
 	f.entries.push({ type: "message", id: "entry-native-final", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
 	await f.emit("agent_end", { messages: [] });
@@ -553,4 +571,29 @@ test("native onboarding: goal_updated draft keeps native id through owner confir
 	assert.equal(state.goal.source, "native", "confirmed native draft commits a native goal, not plugin");
 	assert.equal(state.goal.nativeGoalId, "g-native-9");
 	assert.equal(state.goalId, "g-native-9");
+});
+
+test("rebuild: host receipt detail binds a requested attempt and acks from the durable final message", async () => {
+	const f = await started({ querySummaryAttempt: () => ({ status: "completed", hostRunId: "host-run-9", finalMessageId: "entry-receipt-final" }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	const base = f.state();
+	f.pi.appendEntry("smart-todo-state", {
+		...base, revision: base.revision + 1,
+		completion: { ...base.completion, summaryState: "requested", completionId: "completion-receipt", completionVersion: base.completion.completionVersion + 1, attemptId: "att-receipt", attempts: 0, acknowledged: false, summaryFailed: false, requestedAt: "2026-12-30T10:00:00Z" },
+	});
+	f.entries.push({ type: "message", id: "entry-receipt-final", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified; receipt final." }] } });
+	await f.emit("session_start");
+	assert.equal(f.state().completion.summaryState, "acked");
+	assert.equal(f.state().completion.summaryMessageId, "entry-receipt-final");
+	assert.equal(f.state().completion.runId, "host-run-9");
+});
+
+test("native onboarding: replacement native goal with the same objective supersedes the draft", async () => {
+	const f = fixture();
+	await f.emit("session_start");
+	await f.emit("goal_updated", { goal: { id: "g-first", objective: "Ship the thing", status: "active" } });
+	assert.equal(draftOf(f)?.baseGoalId, "g-first");
+	await f.emit("goal_updated", { goal: { id: "g-second", objective: "Ship the thing", status: "active" } });
+	assert.equal(draftOf(f)?.baseGoalId, "g-second", "same objective, different native id must not be ignored");
+	assert.equal(f.state(), undefined, "still onboarding, no committed state");
 });

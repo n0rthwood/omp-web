@@ -160,14 +160,23 @@ export function btwMaterials(state: SmartTodoState, question: string): JudgeMate
  *  the latest owner reply, the recent related thread, the current state,
  *  and the authorization records — never a truncated one-doc summary.
  *  Undefined when the decision does not exist. */
-export function threadMaterials(state: SmartTodoState, decisionId: string): JudgeMaterials | undefined {
+/** Hydrate a thread entry's full authoritative text when the live record
+ *  only holds a projection: `fullTexts` maps fullTextRef (the owner
+ *  input event id) to the archived full text. Without a lookup the
+ *  projection is shown with its truncation marked, never silently. */
+function threadEntryText(m: { text: string; truncated?: boolean; fullTextRef?: string }, fullTexts?: ReadonlyMap<string, string> | { readonly [key: string]: string }): string {
+	if (!m.truncated || !m.fullTextRef) return m.text;
+	const full: string | undefined = fullTexts instanceof Map ? fullTexts.get(m.fullTextRef) : typeof fullTexts === "object" && fullTexts !== null ? (fullTexts as { readonly [key: string]: string })[m.fullTextRef] : undefined;
+	return full ?? `${m.text} …(truncated: full text archived under ${m.fullTextRef})`;
+}
+export function threadMaterials(state: SmartTodoState, decisionId: string, fullTexts?: ReadonlyMap<string, string> | { readonly [key: string]: string }): JudgeMaterials | undefined {
 	const decision = state.decisions.find((d) => d.id === decisionId);
 	if (!decision) return undefined;
 	const thread = decision.thread ?? [];
 	const latestOwner = [...thread].reverse().find((m) => m.role === "owner");
 	const recent = thread.slice(-12).map((m) => {
-		const entry = m as SmartTodoThreadEntryLike;
-		return `${m.seq} ${m.role}${entry.messageId ? ` [${entry.messageId}]` : ""}: ${m.text}${m.evidence ? `\n  evidence: ${m.evidence}` : ""}`;
+		const entry = m as SmartTodoThreadEntryLike & { truncated?: boolean; fullTextRef?: string };
+		return `${m.seq} ${m.role}${entry.messageId ? ` [${entry.messageId}]` : ""}: ${threadEntryText(m, fullTexts)}${m.evidence ? `\n  evidence: ${m.evidence}` : ""}`;
 	}).join("\n") || "(no thread messages yet)";
 	const linked = decision.nodeId ? state.nodes.find((n) => n.id === decision.nodeId) : undefined;
 	const requirement = decision.requirementId ? state.requirements.find((r) => r.id === decision.requirementId) : undefined;
@@ -188,7 +197,7 @@ export function threadMaterials(state: SmartTodoState, decisionId: string): Judg
 					...(decision.sourceVerdictId ? [`Source verdict: ${decision.sourceVerdictId}`] : []),
 				].join("\n"),
 			},
-			{ label: "Latest owner reply", text: latestOwner ? `${latestOwner.seq} owner${(latestOwner as SmartTodoThreadEntryLike).messageId ? ` [${(latestOwner as SmartTodoThreadEntryLike).messageId}]` : ""}: ${latestOwner.text}${latestOwner.evidence ? `\n  evidence: ${latestOwner.evidence}` : ""}` : "(no owner reply yet)", quotable: true },
+			{ label: "Latest owner reply", text: latestOwner ? `${latestOwner.seq} owner${(latestOwner as SmartTodoThreadEntryLike).messageId ? ` [${(latestOwner as SmartTodoThreadEntryLike).messageId}]` : ""}: ${threadEntryText(latestOwner as { text: string; truncated?: boolean; fullTextRef?: string }, fullTexts)}${latestOwner.evidence ? `\n  evidence: ${latestOwner.evidence}` : ""}` : "(no owner reply yet)", quotable: true },
 			{ label: "Recent related thread messages", text: recent },
 			{
 				label: "Current state",

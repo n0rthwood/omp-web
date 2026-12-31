@@ -119,6 +119,36 @@ test("case 0: dormant normal-conversation path — goal_start without owner evid
 	assert.equal(draft.goalText, "Ship the Jetson port");
 });
 
+test("case 0: builtin (production) dormant flow — owner prompt recorded while dormant, goal_start creates a draft", async () => {
+	const f = fixture({ builtin: true, settings: { judgeTokenBudget: 0 } });
+	await f.emit("session_start");
+	assert.deepEqual(f.active(), ["todo"], "builtin default is dormant (tool inactive)");
+	const inputEventId = await ownerInput(f, "把这个文档作为 goal 启动 smart todo");
+	const ok = await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: inputEventId, inputEventId });
+	assert.equal(ok.isError, undefined, ok.content[0].text);
+	assert.equal(f.state(), undefined, "draft only, still no init");
+	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+	assert.equal(draft.status, "draft_grounding");
+	const status = await f.tool({ op: "goal_status" });
+	assert.equal(status.isError, undefined, status.content[0].text);
+});
+
+test("case 0b: stale resume citation cannot override a later pause; withdrawn event cannot be cited again", async () => {
+	const f = await started({ settings: { judgeTokenBudget: 0 } }, "Ship the Jetson port");
+	const resumeId = await ownerInput(f, "继续");
+	await ownerInput(f, "停下来");
+	assert.equal(f.state().control.mode, "paused_by_owner");
+	const stale = await f.tool({ op: "resume", ownerMessageId: resumeId, inputEventId: resumeId, text: "继续" });
+	assert.equal(stale.isError, true, "old resume event predates the pause");
+	assert.match(stale.content[0].text, /predates|not an explicit resume/);
+	assert.equal(f.state().control.mode, "paused_by_owner");
+	const pauseEvent = f.state().inputs.find((e) => e.state === "applied" && /停下来/.test(e.text));
+	assert.ok(pauseEvent, "pause input persisted");
+	await f.slash(`withdraw ${pauseEvent.eventId}`);
+	const withdrawn = await f.tool({ op: "pause", ownerMessageId: pauseEvent.eventId, inputEventId: pauseEvent.eventId, text: "停下来" });
+	assert.equal(withdrawn.isError, true, "withdrawn event is not citable authority");
+});
+
 test("case 0: full happy path through the tool — grounding, plan, review, one rephrase, explicit confirm, atomic init", async () => {
 	const f = fixture();
 	await f.emit("session_start");

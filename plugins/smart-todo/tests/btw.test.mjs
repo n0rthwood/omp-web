@@ -143,6 +143,10 @@ test("BTW promote persists source identity and pauses the old goal; cancel leave
 	const cancelled = f.state();
 	assert.equal(cancelled.goalChangePending, false, "cancel clears goalChangePending");
 	assert.equal(cancelled.control.mode, "paused_by_owner", "old goal stays paused after cancel");
+	// BLOCKER 18: the attached onboarding record (not just the journal
+	// draft) reaches its terminal transition.
+	assert.equal(cancelled.onboarding?.status, "draft_cancelled", "attached draft is synchronously cancelled in state");
+	assert.equal(f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft.status, "draft_cancelled");
 	// Explicit resume works: the paused old goal is resumable.
 	await f.prompt("继续");
 	assert.equal(f.state().control.mode, "active", "old goal is explicitly resumable after BTW cancel");

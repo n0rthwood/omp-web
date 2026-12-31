@@ -457,6 +457,22 @@ export interface OwnerEvent {
 	text?: string;
 }
 
+/** Operation-specific owner intents (BLOCKER 15): an applied owner event
+ *  is authority only for the operation its text actually requests. A
+ *  recorded event about something else never authorizes a goal start or
+ *  a cancellation, however fresh it is. */
+const GOAL_START_INTENT_RE = /(作为\s*goal|goal\s*启动|启动\s*smart|启动|换个目标|换.*目标|新目标|start.*smart|smart.*goal|把.*(文档|总结|这段|这个).*(作为|当).*(goal|目标))/i;
+export function isGoalStartIntent(text: string, goalText?: string): boolean {
+	const trimmed = (text ?? "").trim();
+	if (!trimmed) return false;
+	if (goalText && goalText.trim() && trimmed.includes(goalText.trim())) return true;
+	return GOAL_START_INTENT_RE.test(trimmed);
+}
+const CANCEL_INTENT_RE = /(取消|cancel|算了|放弃|不要(这个|继续)|drop\s+(?:the\s+)?(?:draft|plan|goal))/i;
+export function isCancelIntent(text: string): boolean {
+	return CANCEL_INTENT_RE.test((text ?? "").trim());
+}
+
 const EXPLICIT_CONFIRM_RE = /(确认|同意.*(计划|方案)|按(这个|此)计划|初始化|confirm(?:ed)?|approve[ds]?\s+(?:the\s+)?plan)/i;
 const VAGUE_CONFIRM_RE = /^(好|好的|嗯|行|ok|okay|继续|开始|开始\s*smart\s*todo|go\s*ahead)$/i;
 // Negation immediately before a confirm word ("不要确认", "not confirmed",

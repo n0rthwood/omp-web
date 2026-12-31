@@ -95,7 +95,7 @@ test("migrateStateV2toV3: met claims become unverified, decisions become protoco
 	state = user(state, { op: "answer", id: "d1", answer: "buy" });
 	state = agent(state, { op: "done", id: "t2", evidence: "e" });
 	state = agent(state, { op: "req_met", id: "R2", evidence: "e", nodes: ["t2"] });
-	state = user(state, { op: "req_waive", id: "R1", reason: "no longer needed" });
+	state = user(state, { op: "req_waive", id: "R1", reason: "no longer needed", ownerMessageId: "om-migrate-1" });
 	const v2 = toV2(state);
 	const before = snapshot(v2);
 	assert.equal(isState(v2), true, "v2 snapshot still validates for migration");
@@ -136,6 +136,31 @@ test("migration keeps open decisions waiting on the owner and rejects v1", () =>
 	assert.equal(isState({ version: 1 }), false);
 });
 
+test("migrated v3 carries canonical scope and accepts answers without real branch/goal identity (BLOCKER 19)", () => {
+	const state = agent(seed(), { op: "owner", question: "Open?", why: "w" });
+	const migrated = migrateStateV2toV3(toV2(state));
+	assert.equal(migrated.migratedFromV2, true);
+	assert.equal(typeof migrated.branchId, "string");
+	assert.equal(migrated.branchId.length > 0, true);
+	// No branchId/goalId needed: v2 had no scope to match.
+	const answered = mutate(migrated, { op: "answer", id: "d1", answer: "yes", inputEventId: "e-mig" }, LIMITS, "user");
+	assert.equal(answered.decisions[0].status, "resolved");
+	// A real goal identity, when the migrated state has one, still conflicts.
+	const native = migrateStateV2toV3({ ...toV2(state), goal: { source: "native", nativeGoalId: "ng-1", text: "Ship the Jetson port" } });
+	assert.equal(native.goalId, "ng-1");
+	assert.throws(() => mutate(native, { op: "answer", id: "d1", answer: "yes", goalId: "ng-other", inputEventId: "e-mig-2" }, LIMITS, "user"), /does not match current goal/);
+});
+
+test("input ceiling retires oldest projections instead of rejecting new input (BLOCKER 21)", () => {
+	let state = seed();
+	for (let i = 0; i < 256; i++) state = recordInput(state, `in-${i}`, `input ${i}`);
+	assert.equal(state.inputs.length, 256);
+	state = recordInput(state, "in-256", "input 256");
+	assert.equal(state.inputs.length, 256);
+	assert.equal(state.inputs.at(-1).eventId, "in-256");
+	assert.equal(state.inputs.some((e) => e.eventId === "in-0"), false, "oldest projection retired");
+});
+
 test("isState v3 rejects missing versions and malformed new fields", () => {
 	const state = seed();
 	const broken = (edit) => { const copy = JSON.parse(snapshot(state)); edit(copy); return isState(copy); };
@@ -169,14 +194,15 @@ test("verification records a current record and rejects stale or unverifiable sh
 	assert.equal(replaced.verifications[0].status, "failed");
 });
 
-test("waive is owner-only, requires an owner source and scope, and bumps requirementVersion", () => {
+test("waive is owner-only, requires an owner source and scope, and versions per requirement", () => {
 	const state = seed();
 	assert.throws(() => agent(state, { op: "waive", id: "R1", sourceOwnerMessageId: "m1", action: "waive", scope: ["R1"] }), /owner's call/);
 	assert.throws(() => user(state, { op: "waive", id: "R1", action: "waive", scope: ["R1"] }), /sourceOwnerMessageId is required/);
 	assert.throws(() => user(state, { op: "waive", id: "R1", sourceOwnerMessageId: "m1", action: "waive", scope: [] }), /non-empty scope/);
 	const waived = user(state, { op: "waive", id: "R1", sourceOwnerMessageId: "m1", action: "waive", scope: ["R1"] });
 	assert.equal(waived.requirements.find((r) => r.id === "R1").status, "waived");
-	assert.equal(waived.requirements.find((r) => r.id === "R1").waiver.version, state.versions.requirementVersion + 1);
+	assert.equal(waived.requirements.find((r) => r.id === "R1").waiver.version, 1);
+	assert.equal(waived.versions.requirementVersion, state.versions.requirementVersion, "waiving never bumps the global requirementVersion");
 	assert.equal(waived.verifications.find((v) => v.requirementId === "R1").status, "waived");
 	assert.equal(isState(waived), true);
 });

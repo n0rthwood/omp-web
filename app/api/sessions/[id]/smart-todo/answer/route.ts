@@ -77,22 +77,26 @@ export async function POST(
 		// against. A stale tab on a replacement goal gets a 409, never
 		// the previous goal's committed message.
 		const scope = stateScope(snapshotState);
-		if (parsed.branchId !== undefined && !scope.branchId) {
+		// Migrated v2 states use the canonical migration identity, not
+		// real scope: skip the strict identity blocks (BLOCKER 19);
+		// requireAnswerScope above already tolerated them.
+		const migrated = snapshotState.migratedFromV2 === true;
+		if (!migrated && parsed.branchId !== undefined && !scope.branchId) {
 			return NextResponse.json({ error: `branchId has no matching state identity for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "state carries no branch identity" } }, { status: 409 });
 		}
-		if (parsed.goalId !== undefined && !scope.goalId) {
+		if (!migrated && parsed.goalId !== undefined && !scope.goalId) {
 			return NextResponse.json({ error: `goalId has no matching state identity for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "state carries no goal identity" } }, { status: 409 });
 		}
-		if (scope.branchId !== undefined && parsed.branchId === undefined) {
+		if (!migrated && scope.branchId !== undefined && parsed.branchId === undefined) {
 			return NextResponse.json({ error: `branchId is required for ${parsed.decisionId}: state is branch-scoped`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "missing branchId" } }, { status: 409 });
 		}
-		if (scope.goalId !== undefined && parsed.goalId === undefined) {
+		if (!migrated && scope.goalId !== undefined && parsed.goalId === undefined) {
 			return NextResponse.json({ error: `goalId is required for ${parsed.decisionId}: state is goal-scoped`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "missing goalId" } }, { status: 409 });
 		}
-		if (parsed.branchId !== undefined && scope.branchId && scope.branchId !== parsed.branchId) {
+		if (!migrated && parsed.branchId !== undefined && scope.branchId && scope.branchId !== "v2-migration" && scope.branchId !== parsed.branchId) {
 			return NextResponse.json({ error: `branchId mismatch for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "branchId mismatch", stateBranchId: scope.branchId } }, { status: 409 });
 		}
-		if (parsed.goalId !== undefined && scope.goalId && scope.goalId !== parsed.goalId) {
+		if (!migrated && parsed.goalId !== undefined && scope.goalId && scope.goalId !== parsed.goalId) {
 			return NextResponse.json({ error: `goalId mismatch for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "goalId mismatch", stateGoalId: scope.goalId } }, { status: 409 });
 		}
 		const ownerMessageId = parsed.ownerMessageId ?? parsed.inputEventId;
@@ -174,7 +178,8 @@ async function answerResponse(result: unknown, parsed: SmartTodoAnswerBody, file
 		const status = hostFailureStatus(message);
 		// Structured reducer conflict (BLOCKER 19): callers can tell a
 		// stale-scope / stale-seq conflict apart from a generic failure.
-		const conflict = status === 409 ? { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, ...(parsed.branchId ? { branchId: parsed.branchId } : {}), ...(parsed.goalId ? { goalId: parsed.goalId } : {}), ...(parsed.expectedThreadSeq !== undefined ? { expectedThreadSeq: parsed.expectedThreadSeq } : {}), reason: message } : undefined;
+		const hostConflict = typeof host.conflict === "object" && host.conflict !== null && !Array.isArray(host.conflict) ? host.conflict as Record<string, unknown> : undefined;
+		const conflict = status === 409 ? { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, ...(parsed.branchId ? { branchId: parsed.branchId } : {}), ...(parsed.goalId ? { goalId: parsed.goalId } : {}), ...(parsed.expectedThreadSeq !== undefined ? { expectedThreadSeq: parsed.expectedThreadSeq } : {}), reason: message, ...(hostConflict ? hostConflict : {}) } : undefined;
 		return NextResponse.json({ error: message, ...(conflict ? { conflict } : {}) }, { status });
 	}
 	const data: Record<string, unknown> = {

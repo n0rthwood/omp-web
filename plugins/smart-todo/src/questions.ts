@@ -696,6 +696,11 @@ export function acceptanceOutput(judgement: Judgement): Record<string, unknown> 
 	const complete = judgement.failed.length === 0 && judgement.pending.length === 0;
 	return {
 		achieved: judgement.verdict === "done" && complete,
+		// Explicit completeness: consumers must never infer "complete"
+		// from a missing flag (a failed/pending mandatory question is
+		// provisional and must not verify or close anything).
+		complete,
+		provisional: !complete,
 		method_ok: judgement.methodOk,
 		reasoning: complete || judgement.verdict !== "done" ? judgement.reasoning : `${judgement.reasoning} Not closed: some questions got no answer.`,
 		quotes: [],

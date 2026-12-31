@@ -25,7 +25,7 @@
   ],
   "events": [
     { "id": "e01", "at": "2026-12-30T16:43:52Z", "stateSeq": 1, "kind": "init" },
-    { "id": "e02", "at": "2026-12-30T16:45:00Z", "stateSeq": 2, "kind": "ledger", "verdict": { "id": "v1", "kind": "ledger", "conclusion": "ledger extracted from the goal: 12 requirements", "reasoning": "R1–R12 recorded from the owner's goal text." }, "requirements": "all" },
+    { "id": "e02", "at": "2026-12-30T16:45:00Z", "stateSeq": 2, "kind": "ledger", "verdict": { "id": "v1", "kind": "ledger", "conclusion": "ledger extracted from the goal: 12 requirements (R1–R11 wording preserved; R12 id + ownerCheck only)", "reasoning": "Reconstructed fact: the ledger held 12 requirement ids R1–R12. Only R1–R11 wording/quotes are preserved in the evidence pack; R12's wording is UNKNOWN (see requirements[].R12 and unknowns[]). Do not assert an extraction of R12's text." }, "requirements": "R1-R11 wording preserved; R12 unknown" },
     { "id": "e03", "at": "2026-12-30T16:46:00Z", "stateSeq": 3, "kind": "verdict", "verdict": { "id": "v2", "kind": "plan", "conclusion": "plan accepted for execution", "reasoning": "Plan verdict before 16:49; work had already started." } },
     { "id": "e04", "at": "2026-12-30T16:47:00Z", "stateSeq": 4, "kind": "verdict", "verdict": { "id": "v3", "kind": "triage", "conclusion": "initial triage recorded", "reasoning": "Triage verdict before 16:49." } },
     { "id": "e05", "at": "2026-12-30T16:48:00Z", "stateSeq": 5, "kind": "verdict", "verdict": { "id": "v4", "kind": "acceptance", "conclusion": "initial acceptance recorded", "reasoning": "Acceptance verdict before 16:49." } },

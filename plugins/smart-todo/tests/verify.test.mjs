@@ -227,10 +227,21 @@ test("waiveRequirement is owner-only and removes the requirement from the due se
 	assert.throws(() => waiveRequirement(state, { id: "R1", sourceOwnerMessageId: "m1", action: "waive", scope: [] }, "owner"), /non-empty scope/);
 	const waived = waiveRequirement(state, { id: "R1", sourceOwnerMessageId: "m1", action: "waive", scope: ["R1"] }, "owner");
 	assert.equal(waived.requirements.find((r) => r.id === "R1").status, "waived");
-	assert.equal(waived.requirements.find((r) => r.id === "R1").waiver.version, state.versions.requirementVersion + 1);
+	assert.equal(waived.requirements.find((r) => r.id === "R1").waiver.version, 1);
 	assert.deepEqual(dueRequirementsForCheck(waived, { asked: false }).ids, ["R2"]);
 	const { state: done } = applyVerificationResults(waived, [verified("R2")], { now: NOW });
 	assert.equal(goalVerificationForState(done).state, "satisfied");
+});
+
+test("sequential waivers do not invalidate each other (BLOCKER 13)", () => {
+	const state = seed(2);
+	const w1 = waiveRequirement(state, { id: "R1", sourceOwnerMessageId: "m1", action: "waive", scope: ["R1"] }, "owner");
+	const w2 = waiveRequirement(w1, { id: "R2", sourceOwnerMessageId: "m2", action: "waive", scope: ["R2"] }, "owner");
+	assert.deepEqual(dueRequirementsForCheck(w2, { asked: false }).ids, [], "both waivers stay valid after the second waive");
+	assert.deepEqual(goalVerificationForState(w2).missing, [], "waived requirements never become due again");
+	assert.equal(goalVerificationForState(w2).coverage.due, 0);
+	assert.equal(w2.requirements.find((r) => r.id === "R1").waiver.version, 1);
+	assert.equal(w2.requirements.find((r) => r.id === "R2").waiver.version, 1);
 });
 
 // ---------------------------------------------------------------------------
