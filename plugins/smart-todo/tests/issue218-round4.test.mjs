@@ -195,3 +195,78 @@ test("round-4 P2: a retained marker survives the cancelled dispatch's late settl
 	assert.equal(done?.status, "done", "the retried acceptance settles done");
 	assert.deepEqual(f.state().acceptanceRuns ?? [], [], "the retried judgement's own marker ends with its settlement");
 });
+
+// ---------------------------------------------------------------------------
+// Round-4 scope caveat F5 (#218): enqueuedObligationIds (the
+// compaction-redispatch dedupe set) had NO settle-time deletion, and
+// rearmObligation REUSES the existing obligation id — so an obligation
+// re-armed after a stale settle within the SAME queue generation would
+// be skipped by every dispatchPendingObligations pass for the rest of
+// the generation ("skipped forever"). The set is now released when the
+// record terminalizes (finishObligation / terminalizeObligation /
+// completeObligation) or re-arms (rearmObligation). Boundary: direct
+// enqueues (the preserveStaleJudgement redispatch callbacks, owner-
+// ledger and thread judgements) bypass the set — the set only guards
+// the dispatchPendingObligations redispatch loop.
+// ---------------------------------------------------------------------------
+
+test("round-4 F5: a re-armed obligation is redispatched within the same activation — the stale set entry never skips it forever", async () => {
+	const helds = [];
+	let acceptanceCalls = 0;
+	const f = await started({
+		judge: (kind) => {
+			if (kind !== "acceptance") return undefined;
+			acceptanceCalls++;
+			const h = Promise.withResolvers();
+			helds.push(h);
+			return h.promise;
+		},
+	}, GOAL, TREE);
+	await tick();
+	await f.tool({ op: "report", id: "t1.1", ...REPORT_A });
+	await tick(12);
+	assert.equal(acceptanceCalls, 1, "precondition: the first-round acceptance is in flight");
+	// A queue-cancelling rebuild reconstructs the acceptance obligation
+	// and dispatches it through dispatchObligation — the record's id
+	// enters the redispatch-dedupe set.
+	await f.emit("session_branch");
+	await tick(12);
+	const ob1 = (f.state().obligations ?? []).find((o) => o.kind === "acceptance" && o.subjectKey === "acceptance:t1.1");
+	assert.ok(ob1, "the reconstructed obligation is durable");
+	assert.equal(acceptanceCalls, 1, "the reconstructed job waits behind the held first-round judgement");
+	// The held first-round judgement voids (cancelled generation); the
+	// reconstructed judgement then runs and binds the record.
+	helds[0].resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] });
+	await tick(12);
+	assert.equal(acceptanceCalls, 2, "the reconstructed judgement runs");
+	// Supersede its report: when the judgement settles it is STALE, and
+	// settle preserves it by RE-ARMING the same record (the id is
+	// reused) — the redispatch callback enqueues the next judgement.
+	await f.tool({ op: "report", id: "t1.1", ...REPORT_B });
+	helds[1].resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] });
+	await tick(24);
+	const ob2 = (f.state().obligations ?? []).find((o) => o.kind === "acceptance" && o.subjectKey === "acceptance:t1.1");
+	assert.ok(ob2, "the record survived the stale settle");
+	assert.equal(ob2.status, "pending", "the stale settle re-armed the record");
+	assert.equal(ob2.retryCount, 1, "the re-arm charged one retry");
+	// A queue-preserving rebuild (compaction) re-runs
+	// dispatchPendingObligations. Pre-fix the re-armed record's id was
+	// still in the generation's set (no settle-time deletion), so the
+	// redispatch SKIPPED it — the record would wait for the next
+	// generation boundary. Post-fix the re-arm released the id and the
+	// record is redispatched: the redispatch callback's own chain
+	// produces 4 judge runs (J1 voided, J2 stale, then J_b and J_c
+	// each run ok); the compaction redispatch enqueues one MORE
+	// (J_d) — the 5th run.
+	await f.emit("session_compact");
+	await tick(12);
+	helds[2].resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] });
+	await tick(24);
+	assert.equal(acceptanceCalls, 4, "the stale-settled judgement and the redispatch-callback judgement both ran");
+	helds[3].resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] });
+	await tick(24);
+	assert.ok(acceptanceCalls >= 5, `the compaction redispatched the re-armed obligation (acceptanceCalls=${acceptanceCalls})`);
+	for (const h of helds.slice(4)) { h.resolve({ achieved: false, method_ok: true, reasoning: "open", quotes: [], gaps: [] }); await tick(12); }
+	const final = (f.state().obligations ?? []).find((o) => o.kind === "acceptance" && o.subjectKey === "acceptance:t1.1");
+	assert.equal(final?.status, "done", "the record terminalizes done through the chain");
+});

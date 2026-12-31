@@ -1327,7 +1327,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  waiting, and redispatch would enqueue a second judgement for
 		 *  the same record (double spend, double verdict). The set is
 		 *  per generation — makeQueue's cancel wrapper clears it, since
-		 *  every queue cancel is a generation boundary. */
+		 *  every queue cancel is a generation boundary.
+		 *  Round-4 F5 (#218): the set is ALSO released when a record
+		 *  terminalizes (finishObligation / terminalizeObligation /
+		 *  completeObligation) or re-arms (rearmObligation) — a re-
+		 *  armed record REUSES its id, and a stale entry would skip it
+		 *  from every dispatchPendingObligations pass for the rest of
+		 *  the queue generation. Boundary: the set only guards the
+		 *  dispatchPendingObligations redispatch loop; direct enqueues
+		 *  (the preserveStaleJudgement redispatch callbacks, owner-
+		 *  ledger and thread judgements) bypass it — they are not
+		 *  redispatch loops. */
 		const enqueuedObligationIds = new Set<string>();
 		function makeQueue(): { queue: JudgeQueue; alive: { on: boolean } } {
 			const alive = { on: true };
@@ -1641,6 +1651,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const dependencies = view ? bindDependencies(ob.kind, view) : undefined;
 			try {
 				save(ctx, { ...state, obligations: state.obligations.map((o) => o.id === id ? ({ ...o, status: "pending" as const, retryCount, attempts: o.attempts + 1, ...(dependencies ? { dependencies } : {}), ...(subject?.reportId ? { reportId: subject.reportId } : {}), ...(subject?.reportVersion !== undefined ? { reportVersion: subject.reportVersion } : {}) } as typeof o) : o), revision: state.revision + 1 });
+				// Round-4 F5 (#218): the re-armed record is dispatchable
+				// again — release the redispatch-dedupe entry. A stale
+				// entry would skip this record (its id is REUSED) from
+				// every dispatchPendingObligations pass for the rest of
+				// the queue generation.
+				enqueuedObligationIds.delete(id);
 			} catch { /* record stays as it is; refill retries it */ }
 		}
 		/** Review6 B5: a judgement that produced no usable output — a
@@ -1683,6 +1699,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		}
 		function terminalizeObligation(ctx: ExtensionContext, id: string | undefined, kind: Parameters<typeof bindDependencies>[0], reason: string): void {
 			if (!id || !state) return;
+			// Round-4 F5 (#218): release the redispatch-dedupe entry —
+			// a terminalized record is never requeued by
+			// dispatchPendingObligations, and its id must not block a
+			// replacement record. If the save below fails the record
+			// stays pending and a rebuild SHOULD see it as live work.
+			enqueuedObligationIds.delete(id);
 			try {
 				save(ctx, { ...state, obligations: state.obligations.map((o) => o.id === id ? terminalRecord(o, kind, reason) : o), revision: state.revision + 1 });
 			} catch { /* record stays pending; refill retires it */ }
@@ -3007,6 +3029,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  `done` instead of retiring it into a pending replacement. */
 		function completeObligation(ctx: ExtensionContext, id: string | undefined) {
 			if (!id || !state) return;
+			// Round-4 F5 (#218): release the redispatch-dedupe entry —
+			// a completed record is done work, and its id must not
+			// block a requeued replacement record (refill requeues
+			// derive their ids from the same shape).
+			enqueuedObligationIds.delete(id);
 			const ob = state.obligations.find((o) => o.id === id);
 			if (!ob) { setObligationStatus(ctx, id, "done"); return; }
 			const view = obligationViewOf(ctx);
@@ -3024,6 +3051,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  outcome (ok/timeout/failed/cancelled/skipped/stale) must land
 		 *  here — never leave the scheduler waiting on a running record. */
 		function finishObligation(ctx: ExtensionContext, id: string | undefined, outcome: JudgeOutcome | "done" | "failed" | "stale" | "timeout") {
+			// Round-4 F5 (#218): the queue outcome terminalizes the
+			// record — release the redispatch-dedupe entry (the set
+			// only guards dispatchPendingObligations; a stale entry
+			// would skip a re-armed id reuse for the generation).
+			if (id) enqueuedObligationIds.delete(id);
 			if (outcome === "done" || outcome === "failed" || outcome === "stale" || outcome === "timeout") { setObligationStatus(ctx, id, outcome); return; }
 			if (outcome.status === "ok") setObligationStatus(ctx, id, "done");
 			else if (outcome.status === "timeout") setObligationStatus(ctx, id, "timeout");
