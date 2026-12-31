@@ -435,11 +435,22 @@ test("B2: stop judgement pages through every due requirement beyond 24", async (
 // ---------------------------------------------------------------------------
 
 /** Seed a persisted waiting_ack attempt and re-emit session_start so
- *  rebuild reconciles it through the injected host query. */
+ *  rebuild reconciles it through the injected host query.
+ *
+ *  The work must be genuinely clear first (#219-3): the recovery ack
+ *  revalidates the completion conditions, and an ack over open work is
+ *  stale by design. Drive the map to work-clear through the tool (done
+ *  the node, meet the requirement, verify the claim) before injecting
+ *  the persisted attempt. */
 async function startedWithPendingAttempt(querySummaryAttempt, { attempts = 0, finalMessage } = {}) {
 	const calls = [];
-	const f = await started({ querySummaryAttempt: (id, runId) => { calls.push([id, runId]); return querySummaryAttempt(id, runId); } }, "Ship the Jetson port", [{ title: "Only task" }]);
+	const f = await started({ querySummaryAttempt: (id, runId) => { calls.push([id, runId]); return querySummaryAttempt(id, runId); }, judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
 	await tick();
+	await f.tool({ op: "done", id: "t1", evidence: "port runs" });
+	await f.tool({ op: "req_met", id: "R1", evidence: "it runs", nodes: ["t1"] });
+	// verification is an internal op: drive it through the trusted reducer.
+	const verified = mutateInternal(f.state(), { op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: f.state().versions.goalVersion, validForEvidenceVersion: f.state().versions.evidenceVersion, requirementVersion: f.state().versions.requirementVersion, evidenceRefs: [{ id: "t1", kind: "artifact", locator: "t1.log" }] }, LIMITS, "judge");
+	f.pi.appendEntry("smart-todo-state", { ...verified, revision: verified.revision + 1 });
 	const base = f.state();
 	f.pi.appendEntry("smart-todo-state", {
 		...base, revision: base.revision + 1,
@@ -590,8 +601,14 @@ test("native onboarding: goal_updated draft keeps native id through owner confir
 });
 
 test("rebuild: host receipt detail binds a requested attempt and acks from the durable final message", async () => {
-	const f = await started({ querySummaryAttempt: () => ({ status: "completed", hostRunId: "host-run-9", finalMessageId: "entry-receipt-final" }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	const f = await started({ querySummaryAttempt: () => ({ status: "completed", hostRunId: "host-run-9", finalMessageId: "entry-receipt-final" }), judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
 	await tick();
+	// The work must be genuinely clear first (#219-3): the receipt-driven
+	// recovery ack revalidates the completion conditions.
+	await f.tool({ op: "done", id: "t1", evidence: "port runs" });
+	await f.tool({ op: "req_met", id: "R1", evidence: "it runs", nodes: ["t1"] });
+	const verified = mutateInternal(f.state(), { op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: f.state().versions.goalVersion, validForEvidenceVersion: f.state().versions.evidenceVersion, requirementVersion: f.state().versions.requirementVersion, evidenceRefs: [{ id: "t1", kind: "artifact", locator: "t1.log" }] }, LIMITS, "judge");
+	f.pi.appendEntry("smart-todo-state", { ...verified, revision: verified.revision + 1 });
 	const base = f.state();
 	f.pi.appendEntry("smart-todo-state", {
 		...base, revision: base.revision + 1,

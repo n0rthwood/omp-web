@@ -299,16 +299,26 @@ test("A3: a legitimate post-ack native completion still fires (control=completed
 	assert.equal(ack.state.completion.summaryState, "acked");
 	// Mirror the runtime: the completed control is synced BEFORE native
 	// finalize (index.ts syncCompletedControl). buildNativeGoalCompletion
-	// must still produce the payload in that post-ack state.
+	// must still produce the payload in that post-ack state — the runtime
+	// passes { phase: "post_ack" } there (#219-3).
 	const synced = {
 		...ack.state,
 		versions: { ...ack.state.versions, controlVersion: ack.state.versions.controlVersion + 1 },
 		control: { mode: "completed", setBy: "system", inputId: ack.state.control.inputId, seq: ack.state.seq + 1, reason: "completion acked", allowedActions: [], forbiddenActions: [] },
 	};
+	// buildNativeGoalCompletion is inherently a post-ack call: its
+	// staleness re-check defaults to phase "post_ack", so the runtime's
+	// synced completed control is tolerated without any caller change.
 	const payload = buildNativeGoalCompletion(synced);
 	assert.ok(payload, "post-ack native completion with a synced completed control still fires");
 	assert.equal(payload.completionId, ack.state.completion.completionId);
 	assert.equal(payload.acknowledged, true);
+	// An explicit pre_ack override still refuses the completed control:
+	// the phase default is what tolerates the runtime-synced control.
+	assert.equal(buildNativeGoalCompletion(synced, { ackOptions: { phase: "pre_ack" } }), null, "an explicit pre_ack phase still blocks on the completed control");
+	// Real staleness still blocks even in post_ack: drift the evidence.
+	const driftedEvidence = { ...synced, versions: { ...synced.versions, evidenceVersion: synced.versions.evidenceVersion + 1 } };
+	assert.equal(buildNativeGoalCompletion(driftedEvidence), null, "post-ack still blocks when the verification basis moved");
 });
 
 test("A3: recovery ack on a state with drifted evidence invalidates instead of acking", () => {
@@ -340,11 +350,11 @@ test("A3: liveGuards rejection invalidates a waiting ack; clean guards do not", 
 	assert.equal(clean.staleAckInvalidated, undefined);
 	assert.equal(clean.state.completion.summaryState, "acked");
 
-	// Recovery carries the guards through too.
+	// Recovery carries the guards through via ackOptions too.
 	const recovered = recoverSummaryAttempt(accepted, {
 		attemptId: "a1", hostStatus: "completed",
 		finalMessage: finalText({ runId: "run-1", completionId: accepted.completion.completionId, attemptId: "a1" }),
-		liveGuards: () => ["queued inputs remain unjudged"],
+		ackOptions: { liveGuards: () => ["queued inputs remain unjudged"] },
 	});
 	assert.equal(recovered.action, "ack");
 	assert.equal(recovered.state.completion.summaryState, "none");
