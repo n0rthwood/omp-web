@@ -469,6 +469,89 @@ test("case 0c: review is required before propose; changes_requested cycles; fail
 	assert.equal(answered.draft.status, "draft_planning");
 });
 
+test("case 0c-skip: skipReview requires an explicit skip-review intent bound to the current draft (Review6 BLOCKER 3)", () => {
+	const plan = { vision: { successCriteria: ["s1"], constraints: [] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s1" }] };
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdS" }, ownerCtx(1, "in-1", "把这个文档作为 goal 启动 smart todo")).draft;
+	d = P.goalGround(d, { facts: [FACT] }, agentCtx(2, "t2")).draft;
+	d = P.goalPlan(d, plan, agentCtx(3, "t3")).draft;
+	const args = { proposalId: "pS", messageId: "mS", proposalSeq: 4, sessionId: S1, branchId: B1, skipReview: true };
+
+	// Reusing the original goal-start message as skip authority is rejected:
+	// it is an applied owner event, but it requests a start, not a skip.
+	const reused = P.goalPropose(d, args, ownerCtx(1, "in-1", "把这个文档作为 goal 启动 smart todo"));
+	assert.equal(reused.ok, false);
+	assert.equal(reused.blocked, true);
+	assert.equal(reused.draft.status, "draft_planning", "rejected op leaves the draft untouched");
+
+	// Reusing an earlier answer/confirmation message is rejected too.
+	const reusedAnswer = P.goalPropose(d, args, ownerCtx(2, "in-2", "不包含 UI"));
+	assert.equal(reusedAnswer.ok, false);
+	assert.equal(reusedAnswer.blocked, true);
+
+	// An agent-origin call can never skip, however the text reads.
+	const agentSkip = P.goalPropose(d, args, agentCtx(4, "t4"));
+	assert.equal(agentSkip.ok, false);
+	assert.equal(agentSkip.blocked, true);
+
+	// An explicit skip-review instruction is accepted (message events).
+	for (const text of ["不用审查，直接开始", "跳过计划审查", "skip the plan review", "直接发送"]) {
+		const r = P.goalPropose(d, { ...args, proposalId: `pS-${text.length}` }, ownerCtx(5, `in-5-${text.length}`, text));
+		assert.ok(r.ok, `${text}: ${r.error}`);
+		assert.equal(r.draft.status, "draft_publishing");
+	}
+
+	// Negated skip words and questions are not skip authority.
+	for (const text of ["不要跳过审查", "先不跳过，等 review 过了再说", "要跳过审查吗？", "确认这个计划"]) {
+		const r = P.goalPropose(d, args, ownerCtx(6, `in-6-${text.length}`, text));
+		assert.equal(r.ok, false, text);
+		assert.equal(r.blocked, true, text);
+	}
+
+	// A UI event authorizes only its own operation: goal_start (or any other
+	// op) never skips the review, even with skip-like recorded text.
+	const uiWrongOp = P.goalPropose(d, args, ownerCtx(7, "in-7", "跳过审查直接开始", { kind: "ui", uiOp: "goal_start", draftId: "gdS", draftVersion: d.draftVersion }));
+	assert.equal(uiWrongOp.ok, false);
+	assert.equal(uiWrongOp.blocked, true);
+	const uiConfirmOp = P.goalPropose(d, args, ownerCtx(8, "in-8", undefined, { kind: "ui", uiOp: "goal_confirm", draftId: "gdS", draftVersion: d.draftVersion }));
+	assert.equal(uiConfirmOp.ok, false);
+	assert.equal(uiConfirmOp.blocked, true);
+
+	// The skip-review UI op must bind to the CURRENT draftId/draftVersion.
+	const uiStaleDraft = P.goalPropose(d, args, ownerCtx(9, "in-9", undefined, { kind: "ui", uiOp: P.SKIP_REVIEW_UI_OP, draftId: "gdOther", draftVersion: d.draftVersion }));
+	assert.equal(uiStaleDraft.ok, false);
+	assert.equal(uiStaleDraft.blocked, true);
+	const uiStaleVersion = P.goalPropose(d, args, ownerCtx(10, "in-10", undefined, { kind: "ui", uiOp: P.SKIP_REVIEW_UI_OP, draftId: "gdS", draftVersion: d.draftVersion + 1 }));
+	assert.equal(uiStaleVersion.ok, false);
+	assert.equal(uiStaleVersion.blocked, true);
+	const uiNoBinding = P.goalPropose(d, args, ownerCtx(11, "in-11", undefined, { kind: "ui", uiOp: P.SKIP_REVIEW_UI_OP }));
+	assert.equal(uiNoBinding.ok, false, "UI skip events must carry the draft binding");
+
+	// Correct op + correct binding is accepted.
+	const uiOk = P.goalPropose(d, { ...args, proposalId: "pS-ui" }, ownerCtx(12, "in-12", undefined, { kind: "ui", uiOp: P.SKIP_REVIEW_UI_OP, draftId: "gdS", draftVersion: d.draftVersion }));
+	assert.ok(uiOk.ok, uiOk.error);
+	assert.equal(uiOk.draft.status, "draft_publishing");
+
+	// Message events carrying a stale draftId/draftVersion binding are stale.
+	const msgStaleVersion = P.goalPropose(d, args, ownerCtx(13, "in-13", "不用审查，直接开始", { draftId: "gdS", draftVersion: d.draftVersion - 1 }));
+	assert.equal(msgStaleVersion.ok, false);
+	assert.equal(msgStaleVersion.blocked, true);
+	const msgStaleDraft = P.goalPropose(d, args, ownerCtx(14, "in-14", "不用审查，直接开始", { draftId: "gdOther", draftVersion: d.draftVersion }));
+	assert.equal(msgStaleDraft.ok, false);
+	assert.equal(msgStaleDraft.blocked, true);
+	// Current binding is accepted.
+	const msgBound = P.goalPropose(d, { ...args, proposalId: "pS-bound" }, ownerCtx(15, "in-15", "不用审查，直接开始", { draftId: "gdS", draftVersion: d.draftVersion }));
+	assert.ok(msgBound.ok, msgBound.error);
+});
+
+test("case 0c-skip: isSkipReviewIntent unit — markers need affirmative, non-question skip wording", () => {
+	for (const text of ["跳过计划审查", "跳过 review", "不用审查", "无需评审", "直接开始", "直接发送", "马上执行", "skip the plan review", "Skip Review", "without the independent review", "no review needed", "不用 review，直接发"]) {
+		assert.equal(P.isSkipReviewIntent(text), true, text);
+	}
+	for (const text of ["", "把这个文档作为 goal 启动 smart todo", "确认这个计划", "不包含 UI", "不要跳过审查", "别跳过审查", "先不跳过，等 review 过了再说", "要跳过审查吗？", "要不要跳过审查", "跳过审查了吗", "do not skip the review", "not skip review", "启动 smart todo"]) {
+		assert.equal(P.isSkipReviewIntent(text), false, text);
+	}
+});
+
 test("case 0c: unanswered clarifying questions block into draft_blocked, not planning; cancel works from any phase", () => {
 	let d = P.goalStart(null, { goalText: "g", draftId: "gdG" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	d = P.goalGround(d, { facts: [FACT], unresolved: ["q?"] }, agentCtx(2, "t2")).draft;

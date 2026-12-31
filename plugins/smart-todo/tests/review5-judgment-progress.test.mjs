@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fixture, ownerInput, started, tick } from "./fixture.mjs";
+import { ownerInput, started, tick } from "./fixture.mjs";
 import { mutateInternal } from "../src/state.ts";
-import { scripted, questionOf } from "./legacy-judge.mjs";
+import { scripted } from "./legacy-judge.mjs";
 
 // FifthReview required acceptance coverage, group 5:
 //  (a) provisional and final judgments with identical gaps promote findings

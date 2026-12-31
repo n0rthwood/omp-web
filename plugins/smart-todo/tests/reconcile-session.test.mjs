@@ -6,14 +6,20 @@
 // real `smart_todo` tool calls. Proves owner rules R4/R5 end to end:
 //   - child completions auto-close the parent via the commit-time reconcile,
 //     with no model `done` call on the parent;
-//   - adding new work under the closed parent reopens it (R5).
+//   - adding new work under the closed parent reopens it (R5);
+//   - a report harvested from a closed node reopens the closed source chain
+//     and invalidates the stale verification/ack basis (R5, t9.1);
+//   - a judge verdict gap from a report on a closed node lands under the
+//     reopened source instead of bubbling past its closure (R5, t9.1);
+//   - a bare report (nothing to harvest) on a closed node keeps it closed
+//     and enqueues no judge on it (R5, t9.1).
 import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import { setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { assertIsolatedAgentDir, buildIsolatedHome } from "../../../lib/live-verification/harness-support.mjs";
-import { mutate, mutateInternal, syncGoal } from "../src/state.ts";
+import { completionBlockers, goalVerificationForState, mutate, mutateInternal, syncGoal } from "../src/state.ts";
 
 const home = buildIsolatedHome("smart-todo-reconcile-session");
 const agentDir = join(home.home, ".omp", "agent");
@@ -88,6 +94,28 @@ function seededState() {
 			{ title: "Close the second child", parentId: "reconcile" },
 		],
 	}, LIMITS, "judge");
+	return state;
+}
+
+/** Same tree, but driven to a fully closed chain with a satisfied goal
+ *  verification and an ACKED completion summary (all through reducer ops,
+ *  deterministic): the exact stale basis a harvest report must invalidate. */
+function seededVerifiedAckedState() {
+	let state = seededState();
+	state = mutate(state, { op: "done", id: "t1.1", evidence: "first child closed" }, LIMITS, "agent");
+	state = mutate(state, { op: "done", id: "t1.2", evidence: "second child closed" }, LIMITS, "agent");
+	state = mutate(state, { op: "req_met", id: "R1", evidence: "measured", nodes: ["t1.1"] }, LIMITS, "agent");
+	state = mutateInternal(state, {
+		op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence",
+		verifiedAt: "2026-12-31T00:00:00Z",
+		validForGoalVersion: state.versions.goalVersion,
+		validForEvidenceVersion: state.versions.evidenceVersion,
+		requirementVersion: state.versions.requirementVersion,
+		evidenceRefs: [{ id: "bench", kind: "artifact", locator: "bench.log" }],
+	}, LIMITS, "judge");
+	state = mutateInternal(state, { op: "completion", action: "request", now: "2026-12-31T00:00:00Z" }, LIMITS, "judge");
+	state = mutateInternal(state, { op: "completion", action: "host_accepted", attemptId: "a1", runId: "run-1" }, LIMITS, "judge");
+	state = mutateInternal(state, { op: "completion", action: "ack", completionId: state.completion.completionId, attemptId: "a1", runId: "run-1", summaryMessageId: "s1" }, LIMITS, "judge");
 	return state;
 }
 
@@ -189,6 +217,139 @@ test("a judge acceptance conclusion closes the node and cascades to the parent o
 		assert.equal(nodeOf(state, "t1").status, "completed", "the parent auto-closes on its last open child");
 		assert.match(nodeOf(state, "t1").evidence, /all children closed/);
 		assert.ok(state.verdicts.at(-1), "the verdict is recorded");
+	} finally {
+		judgeScript = null;
+		await session.dispose();
+	}
+});
+
+test("a harvest report on a closed node reopens the chain and invalidates the stale verification/ack on the real tool path", { timeout: 60000 }, async () => {
+	// The judge stays off (no budget): this test is about the reducer-backed
+	// tool path only.
+	writeFileSync(configFile, JSON.stringify({ enabled: true }));
+	const session = await start();
+	try {
+		session.sessionManager.appendCustomEntry("smart-todo-state", seededVerifiedAckedState());
+		await session.extensionRunner.emit({ type: "session_switch" });
+		const before = stateOf(session);
+		assert.ok(before, "the seeded state must load through the rebuild");
+		// Sanity: the chain is closed and the basis is satisfied and acked.
+		assert.equal(nodeOf(before, "t1.1").status, "completed");
+		assert.equal(nodeOf(before, "t1").status, "completed");
+		assert.equal(before.completion.summaryState, "acked");
+		assert.equal(before.control.mode, "completed");
+		assert.equal(goalVerificationForState(before).state, "satisfied");
+
+		// R5 (t9.1): a report with caveats/discoveries filed on the completed
+		// node harvests new work: the closed source chain reopens (root
+		// excluded), the candidates land under the reopened source, and the
+		// stale verification/ack basis is invalidated.
+		await tool(session, { op: "report", id: "t1.1", result: "late finding", evidence: "bench.log", method: "rerun", caveats: ["stability not re-measured"], discoveries: ["a second surprise"] });
+		const after = stateOf(session);
+		assert.equal(nodeOf(after, "t1.1").status, "pending", "the completed source reopens");
+		assert.equal(nodeOf(after, "t1").status, "pending", "the closed ancestor chain reopens too");
+		const harvested = after.nodes.filter((n) => n.origin === "report" && n.status === "candidate");
+		assert.equal(harvested.length, 2, "the caveat and the discovery become candidates");
+		assert.ok(harvested.every((n) => n.parentId === "t1.1"), "the candidates land under the reopened source");
+		assert.ok(after.versions.evidenceVersion > before.versions.evidenceVersion, "the harvest stales the evidence basis");
+		assert.ok(after.verifications.every((v) => v.validForEvidenceVersion < after.versions.evidenceVersion), "no verification is bound to the current evidence version");
+		assert.notEqual(goalVerificationForState(after).state, "satisfied", "the satisfied goal verification is invalidated");
+		assert.notEqual(after.completion.summaryState, "acked", "the stale ack is cleared");
+		assert.equal(after.completion.acknowledged, false);
+		assert.equal(after.control.mode, "active", "the completed control reopens");
+	} finally {
+		await session.dispose();
+	}
+});
+
+test("a judge verdict gap from a report on a closed node lands under the reopened source on the real path", { timeout: 60000 }, async () => {
+	// The verdict leg needs the judge queue: enable it with a budget.
+	writeFileSync(configFile, JSON.stringify({ enabled: true, judgeTokenBudget: 100000 }));
+	const judged = [];
+	judgeScript = legacyJudge((kind) => {
+		judged.push(kind);
+		return kind === "acceptance"
+			? { achieved: false, reasoning: "late audit found drift", gaps: [{ title: "Re-measure with a warm cache", purpose: "Cold-start numbers mislead" }] }
+			: { reasoning: "Nothing further." };
+	});
+	const session = await start();
+	try {
+		await seed(session);
+		// Close the whole chain first: the report below is filed on a
+		// completed node.
+		await tool(session, { op: "done", id: "t1.1", evidence: "first child closed" });
+		await tool(session, { op: "done", id: "t1.2", evidence: "second child closed" });
+		let state = stateOf(session);
+		assert.equal(nodeOf(state, "t1.1").status, "completed");
+		assert.equal(nodeOf(state, "t1").status, "completed", "the whole chain is closed");
+
+		// On the real event path the judge queue only applies a verdict whose
+		// subject is still open (the freshness gate in enqueueReportJudges),
+		// and a decomposed judge never emits a judge-named parentId: work
+		// produced against a closed subject therefore reaches the map through
+		// the harvest of the very report that reopens the closed source. The
+		// verdict gap must land UNDER the reopened source, never past its
+		// closure. (The completed-subject reopen inside applyAcceptance is
+		// the reducer-level contract, covered in reconcile.test.mjs.)
+		await tool(session, {
+			op: "report", id: "t1.1",
+			result: "late finding",
+			evidence: "bench.log",
+			method: "rerun",
+			caveats: ["stability not re-measured"],
+		});
+		await until(() => {
+			const current = stateOf(session);
+			return current.verdicts.some((v) => v.kind === "acceptance");
+		}, "the acceptance verdict to land");
+
+		state = stateOf(session);
+		assert.ok(judged.includes("acceptance"), "the acceptance judge ran");
+		assert.equal(nodeOf(state, "t1.1").status, "pending", "the completed source reopens");
+		assert.equal(nodeOf(state, "t1").status, "pending", "the closed ancestor chain reopens too");
+		const gap = state.nodes.find((n) => n.origin === "judge" && n.status === "proposed");
+		assert.ok(gap, "the verdict gap is proposed");
+		assert.equal(gap.parentId, "t1.1", "the gap lands under the reopened source");
+		assert.equal(gap.title, "Re-measure with a warm cache");
+		const verdict = state.verdicts.find((v) => v.kind === "acceptance");
+		assert.equal(verdict.subject, "t1.1");
+		assert.match(verdict.conclusion, /not achieved/);
+		assert.match(verdict.conclusion, /gap/);
+	} finally {
+		judgeScript = null;
+		await session.dispose();
+	}
+});
+
+test("a bare report on a closed node keeps it closed and enqueues no judge on the real path", { timeout: 60000 }, async () => {
+	// The judge is ON here: the point includes that a report on a closed node
+	// never reaches the judge queue.
+	writeFileSync(configFile, JSON.stringify({ enabled: true, judgeTokenBudget: 100000 }));
+	const judged = [];
+	judgeScript = legacyJudge((kind) => {
+		judged.push(kind);
+		return { reasoning: "Nothing further." };
+	});
+	const session = await start();
+	try {
+		await seed(session);
+		await tool(session, { op: "done", id: "t1.1", evidence: "first child closed" });
+		await tool(session, { op: "done", id: "t1.2", evidence: "second child closed" });
+		const closed = stateOf(session);
+		assert.equal(nodeOf(closed, "t1").status, "completed");
+		const nodeCount = closed.nodes.length;
+
+		// R5 (t9.1): a bare report (nothing to harvest) leaves the closure
+		// intact and stays flagged as an unhandled report on the closed node.
+		await tool(session, { op: "report", id: "t1.1", result: "new finding", evidence: "rerun.log", method: "reran" });
+		await Bun.sleep(300); // give any wrongly enqueued judge a chance to run
+		const after = stateOf(session);
+		assert.deepEqual(judged, [], "no judge runs on a report to a closed node");
+		assert.equal(nodeOf(after, "t1.1").status, "completed", "nothing to harvest: the closure stays");
+		assert.equal(nodeOf(after, "t1").status, "completed", "the ancestor stays closed too");
+		assert.equal(after.nodes.length, nodeCount, "no candidate was created");
+		assert.equal(nodeOf(after, "t1.1").report?.result, "new finding", "the report is still stored");
+		assert.ok(completionBlockers(after).some((line) => line.includes("arrived after the node was completed")), "the late report stays an unhandled-report blocker");
 	} finally {
 		judgeScript = null;
 		await session.dispose();

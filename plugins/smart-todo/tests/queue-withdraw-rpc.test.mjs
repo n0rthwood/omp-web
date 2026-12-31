@@ -25,6 +25,8 @@ writeFileSync(join(agentDir, "omp-web-smart-todo.json"), JSON.stringify({ enable
 
 const { SessionManager, Settings, createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
 const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+const { extensionEventFromSessionEvent } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/lifecycle-mirror");
+const { readQueuedMessageQueueId } = await import("@oh-my-pi/pi-coding-agent/session/queued-messages");
 const { createSmartTodo } = await import("../src/index.ts");
 
 const usage = { input: 40, output: 9, cacheRead: 0, cacheWrite: 0, totalTokens: 49, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -146,6 +148,46 @@ test("real SDK: removing the second of two identical steers by queueId keeps the
 		const restored = session.clearQueue({ forInterrupt: true });
 		assert.deepEqual(restored.steering.map(e => e.queueId), [q1], "abort-restore result names the surviving admission");
 		assert.equal(session.agent.peekSteeringQueue().length, 0, "clearQueue emptied the steering queue");
+	} finally {
+		session.agent.state.isStreaming = false;
+		await session.dispose();
+	}
+});
+
+// Review6 BLOCKER 11: the consumption event must carry the admission's
+// queueId. The queued message is stamped at admission (non-enumerable, so
+// the journal stays clean) and the real session→extension mapping lifts
+// the identity onto the `message_end` event the plugin consumes — two
+// identical queued messages stay distinguishable at consumption time,
+// where text FIFO matching cannot tell them apart.
+test("real SDK: a consumed queued message's message_end event carries the original queueId", { timeout: 60000 }, async () => {
+	const session = await start();
+	try {
+		holdStreaming(session);
+		const text = "queued identity consumption";
+		const qx = "host-queue-0123456789ab-7";
+		// The real patched admission path: steer with a queueId.
+		await session.steer(text, undefined, { queueId: qx });
+		const queued = session.agent.peekSteeringQueue();
+		assert.equal(queued.length, 1, "the steer queued on the real patched SDK path");
+		const message = queued[0];
+		// Admission stamped the non-enumerable identity onto the queued message.
+		assert.equal(readQueuedMessageQueueId(message), qx, "the queued message carries its admission identity");
+		// The stamp never leaks into serialized (persisted/wire) content.
+		assert.equal(JSON.parse(JSON.stringify(message)).queueId, undefined, "no enumerable queueId leaks into serialization");
+		// The real session→extension mapping lifts it onto the message_end event.
+		const mapped = extensionEventFromSessionEvent({ type: "message_end", message }, 0);
+		assert.equal(mapped.type, "message_end");
+		assert.equal(mapped.queueId, qx, "the consumption event names the exact admission");
+		// The detached message clone stays clean: identity rides the event.
+		assert.equal(readQueuedMessageQueueId(mapped.message), undefined, "the cloned payload carries no stamp");
+		// An unstamped message maps without a queueId — no guessing.
+		const plain = { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
+		const plainMapped = extensionEventFromSessionEvent({ type: "message_end", message: plain }, 0);
+		assert.ok(!("queueId" in plainMapped), "plain messages carry no queue identity");
+		// Removal identity still flows through the real take path.
+		const removed = session.takeQueuedMessage(text, "steering", qx);
+		assert.equal(removed?.queueId, qx, "takeQueuedMessage still names the admission");
 	} finally {
 		session.agent.state.isStreaming = false;
 		await session.dispose();

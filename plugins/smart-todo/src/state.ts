@@ -732,21 +732,29 @@ function retireInputProjections(state: SmartTodoState, atCeiling = false): void 
 
 /** Shrink the oldest decision thread/answer mirrors against the
  *  remaining overall budget. Authoritative text stays in the durable
- *  input record; the mirror keeps only a reference + truncated flag. */
+ *  input record; the mirror keeps only a reference + truncated flag.
+ *  Review6 #15: clip() counts Unicode code points, so the >1200 trigger
+ *  must use the same metric — a UTF-16 `.length` check re-triggers
+ *  forever on surrogate-heavy text (700 emoji = 1400 units, 700 code
+ *  points) that clip leaves untouched. Progress is only claimed when
+ *  the serialized state actually got smaller, so ensureFits can never
+ *  spin on a no-op clip (e.g. a cut whose marker costs more bytes than
+ *  the removed text saved). */
 function shrinkDecisionProjections(state: SmartTodoState): boolean {
+	const before = stateBytes(state);
 	for (const d of state.decisions) {
 		for (const m of d.thread) {
-			if (m.role === "owner" && m.text.length > 1200) {
+			if (m.role === "owner" && charLen(m.text) > 1200) {
 				const ref = m.inputEventId ?? m.evidence;
 				m.text = clip(m.text, 1200);
 				m.truncated = true;
 				if (ref) m.fullTextRef = ref;
-				return true;
+				if (stateBytes(state) < before) return true;
 			}
 		}
-		if (typeof d.answer === "string" && d.answer.length > 1200) {
+		if (typeof d.answer === "string" && charLen(d.answer) > 1200) {
 			d.answer = clip(d.answer, 1200);
-			return true;
+			if (stateBytes(state) < before) return true;
 		}
 	}
 	return false;
@@ -766,12 +774,19 @@ function ensureFits(state: SmartTodoState, limits?: Limits): void {
 	// Retire inputs, then shrink decision mirrors, then verdicts —
 	// never reject a transaction whose authoritative text is archived.
 	while (stateBytes(state) > MAX_STATE_BYTES) {
+		// Review6 #15: every iteration must actually reduce the serialized
+		// size; the guard turns any future non-shrinking step into a clear
+		// error instead of a hang.
+		const bytesBefore = stateBytes(state);
 		const before = state.inputs.length;
 		retireInputProjections(state);
-		if (state.inputs.length < before) continue;
-		if (shrinkDecisionProjections(state)) continue;
-		if (state.verdicts.length <= 1) fail(`map is full (state would exceed ${MAX_STATE_BYTES} bytes): drop finished branches or shorten text`);
-		state.verdicts.shift();
+		if (state.inputs.length >= before) {
+			if (!shrinkDecisionProjections(state)) {
+				if (state.verdicts.length <= 1) fail(`map is full (state would exceed ${MAX_STATE_BYTES} bytes): drop finished branches or shorten text`);
+				state.verdicts.shift();
+			}
+		}
+		if (stateBytes(state) >= bytesBefore) fail(`map is full (state would exceed ${MAX_STATE_BYTES} bytes): drop finished branches or shorten text`);
 	}
 }
 /** Re-establish derived invariants, bump seq/revision, enforce the byte cap. */
@@ -899,6 +914,12 @@ export function reconcileNodeStates(prev: SmartTodoState, limits?: Limits): Smar
 	return commit(next, limits);
 }
 
+/** Persist a state through commit + reconcile. Exported so async paths
+ *  (thread-judge resolution, obligation settlement in index.ts) can run the
+ *  same R4 reconcile as the sync reducers instead of raw save(). */
+export function commitReconciled(next: SmartTodoState, limits?: Limits): SmartTodoState {
+	return commit(next, limits);
+}
 function commit(next: SmartTodoState, limits?: Limits): SmartTodoState {
 	unblockAnsweredOwnerNodes(next);
 	// R4/R5: every state-mutating event re-validates node statuses
@@ -1072,10 +1093,14 @@ function appendBatch(next: SmartTodoState, items: readonly NodeSpec[], origin: S
 			// R5: adding under a closed parent reopens the parent chain
 			// (root excluded) instead of rejecting the new work.
 			if (reopenChain(next, parentId, seq)) invalidateForReopen(next, seq);
-		} else {
-			const error = parentError(next, parentId, limits);
-			if (error) fail(error);
 		}
+		// Review6 #17: the reopened chain faces the same admission limits as
+		// an open parent — depth included — and the reopened ancestors count
+		// toward the open-node cap (the batch pre-check above ran before the
+		// reopen and could not see them).
+		const error = parentError(next, parentId, limits);
+		if (error) fail(error);
+		if (openCount(next) >= limits.maxNodes) fail(`map is full (${limits.maxNodes} open nodes)`);
 		// Root placement is required by the plan review, not the reducer:
 		// root nodes without `whyHere` are flagged by `rootPlanGaps` and the
 		// plan judge revises until they explain themselves.
@@ -1821,7 +1846,7 @@ function runMutate(
 		case "reopen":
 		case "focus":
 		case "note":
-			return mutateNodeOp(state, params, op, nodeOrigin);
+			return mutateNodeOp(state, params, op, nodeOrigin, limits);
 		case "report": {
 			rejectUnknown(params, ["op", "id", "result", "evidence", "method", "caveats", "discoveries"]);
 			const node = requireNode(state, params.id);
@@ -2096,7 +2121,7 @@ function requireNode(state: SmartTodoState, id: unknown): SmartTodoNode {
 	return node;
 }
 
-function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op: string, origin: "agent" | "user"): SmartTodoState {
+function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op: string, origin: "agent" | "user", limits: Limits): SmartTodoState {
 	const fields: Record<string, string[]> = {
 		done: ["evidence", "ownerEnded", "ownerEventId"], drop: ["rationale", "evidence"], block: ["rationale"],
 		start: [], reopen: [], focus: [], note: ["text"],
@@ -2207,8 +2232,11 @@ function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op:
 				target.status = "in_progress";
 				delete target.completedSeq;
 				invalidateForReopen(next, seq);
+				// Review6 #17: a reopened node counts as open work — the cap applies.
+				if (openCount(next) > limits.maxNodes) fail(`map is full (${limits.maxNodes} open nodes)`);
 			} else if (reopenChain(next, node.id, seq)) {
 				invalidateForReopen(next, seq);
+				if (openCount(next) > limits.maxNodes) fail(`map is full (${limits.maxNodes} open nodes)`);
 			}
 			break;
 		}
@@ -3090,7 +3118,7 @@ function normalizeReport(raw: Record<string, unknown>): SmartTodoReport {
 }
 
 function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoReport, limits: Limits): { state: SmartTodoState; candidates: string[]; skipped: number } {
-	const draft = clone(prev);
+	let draft = clone(prev);
 	// A new report changes the evidence basis: dependent verifications and
 	// judgments go stale (A.3).
 	draft.versions = bumpVersion(draft.versions, "evidenceVersion");
@@ -3098,6 +3126,9 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 	const node = findNode(draft, nodeId) as SmartTodoNode;
 	node.report = report;
 	node.updatedSeq = seq;
+	// The report-only draft: the fallback if the harvest is later shed or
+	// never adopted (Review6 #16). Captured before any harvest mutation.
+	const reportOnly = draft;
 	const created: string[] = [];
 	let skipped = 0;
 	// An incomplete (head-only) report is stored as it is: its follow-up work
@@ -3111,30 +3142,40 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 	// bubbling past its closure. A bare report (nothing to harvest) leaves the
 	// closure intact and stays flagged as an unhandled report on the closed
 	// node. A closed goal takes no new work: no reopen, candidates skipped.
-	const hasHarvest = harvest && report.caveats.length + report.discoveries.length > 0;
-	const parentId = hasHarvest ? followUpParentReopen(draft, nodeId, limits, seq) : undefined;
-	if (parentId === undefined && hasHarvest) skipped = report.caveats.length + report.discoveries.length;
-	if (parentId !== undefined && harvest) {
-		const titles = new Set(draft.nodes.map((n) => normalizeKey(n.title)));
-		const items = [
-			...report.caveats.map((text) => ({ text, label: "caveat" })),
-			...report.discoveries.map((text) => ({ text, label: "discovery" })),
-		];
-		let open = openCount(draft);
-		for (const item of items) {
-			const title = clip(item.text, MAX_TITLE_CHARS);
-			if (titles.has(normalizeKey(title))) continue;
-			if (open >= limits.maxNodes) {
-				skipped += 1;
-				continue;
+	// Review6 #16: the harvest runs on a scratch clone and the reopen is only
+	// adopted when it actually creates at least one candidate — a
+	// duplicate-only or capacity-full harvest stores the report but leaves
+	// the closed chain and its verification basis untouched.
+	if (harvest && report.caveats.length + report.discoveries.length > 0) {
+		const scratch = clone(draft);
+		const parentId = followUpParentReopen(scratch, nodeId, limits, seq);
+		if (parentId === undefined) skipped = report.caveats.length + report.discoveries.length;
+		else {
+			const titles = new Set(scratch.nodes.map((n) => normalizeKey(n.title)));
+			const items = [
+				...report.caveats.map((text) => ({ text, label: "caveat" })),
+				...report.discoveries.map((text) => ({ text, label: "discovery" })),
+			];
+			let open = openCount(scratch);
+			for (const item of items) {
+				const title = clip(item.text, MAX_TITLE_CHARS);
+				if (titles.has(normalizeKey(title))) continue;
+				if (open >= limits.maxNodes) {
+					skipped += 1;
+					continue;
+				}
+				open += 1;
+				titles.add(normalizeKey(title));
+				const spec: NodeSpec = { title, kind: "task", purpose: clip(`${item.label} reported by ${nodeId}: ${item.text}`, MAX_PURPOSE_CHARS) };
+				created.push(createNode(scratch, parentId, spec, "candidate", "report", seq, { sourceNodeId: nodeId }).id);
 			}
-			open += 1;
-			titles.add(normalizeKey(title));
-			const spec: NodeSpec = { title, kind: "task", purpose: clip(`${item.label} reported by ${nodeId}: ${item.text}`, MAX_PURPOSE_CHARS) };
-			created.push(createNode(draft, parentId, spec, "candidate", "report", seq, { sourceNodeId: nodeId }).id);
+			if (created.length > 0) draft = scratch;
 		}
 	}
 	// Under byte pressure the report outranks its candidates: shed the newest.
+	// If every candidate is shed, the harvest reopen goes with them
+	// (Review6 #16): fall back to the report-only draft so no closed chain
+	// stays reopened without the work that justified it.
 	for (;;) {
 		try {
 			return { state: commit(clone(draft), limits), candidates: created, skipped };
@@ -3142,6 +3183,7 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 			const last = created.pop();
 			if (last === undefined) throw error;
 			skipped += 1;
+			if (created.length === 0 && draft !== reportOnly) draft = reportOnly;
 			draft.nodes = draft.nodes.filter((n) => n.id !== last);
 		}
 	}
@@ -3234,9 +3276,9 @@ function clearProvisionalForJudgement(ctx: VerdictContext): void {
 function overallReasoning(output: Record<string, unknown>): string {
 	return typeof output.reasoning === "string" ? clip(output.reasoning, MAX_VERDICT_REASONING_CHARS) : "";
 }
-function roomForNode(ctx: VerdictContext): void {
+function roomForNode(ctx: VerdictContext, state: SmartTodoState = ctx.next): void {
 	if (!ctx.allowCreate) fail("map is full (state byte cap)");
-	if (openCount(ctx.next) >= ctx.limits.maxNodes) fail(`map is full (maxNodes ${ctx.limits.maxNodes} open nodes)`);
+	if (openCount(state) >= ctx.limits.maxNodes) fail(`map is full (maxNodes ${ctx.limits.maxNodes} open nodes)`);
 }
 
 function fileDecision(ctx: VerdictContext, raw: unknown, label: string, nodeId?: string, fallback: { question?: string; why?: string } = {}): string | undefined {
@@ -3287,13 +3329,19 @@ function applyGap(ctx: VerdictContext, raw: unknown, label: string, defaultParen
 		// the same way an explicit add under a closed parent does. The default
 		// parent was already reopened by its caller; this covers a judge-named
 		// closed parent. A closed goal takes no new work.
-		if (!isTerminal(ctx.next.nodes[0].status) && reopenChain(ctx.next, parentId, ctx.seq)) invalidateForReopen(ctx.next, ctx.seq);
-		const error = parentError(ctx.next, parentId, ctx.limits, true);
+		// Review6 #16: the reopen and every admission check run on a scratch
+		// clone first, so a gap that is duplicate, over capacity or otherwise
+		// rejected leaves the live draft — and its verification basis —
+		// untouched. Only a gap that will actually create a node mutates.
+		const probe = clone(ctx.next);
+		if (!isTerminal(probe.nodes[0].status) && reopenChain(probe, parentId, ctx.seq)) invalidateForReopen(probe, ctx.seq);
+		const error = parentError(probe, parentId, ctx.limits, true);
 		if (error) fail(error);
 		const key = normalizeKey(spec.title);
-		const duplicate = ctx.next.nodes.find((n) => isOpen(n.status) && normalizeKey(n.title) === key);
+		const duplicate = probe.nodes.find((n) => isOpen(n.status) && normalizeKey(n.title) === key);
 		if (duplicate) fail(`duplicate of open node ${duplicate.id}`);
-		roomForNode(ctx);
+		roomForNode(ctx, probe);
+		if (!isTerminal(ctx.next.nodes[0].status) && reopenChain(ctx.next, parentId, ctx.seq)) invalidateForReopen(ctx.next, ctx.seq);
 		const node = createNode(ctx.next, parentId, spec, "proposed", "judge", ctx.seq, { verdictId: ctx.verdictId });
 		if (spec.ref) ctx.refs.set(spec.ref, node.id);
 		ctx.applied.push(`${label}: proposed ${node.id} under ${parentId}`);
@@ -3507,11 +3555,36 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 	// chain (root excluded) and invalidate the stale verification/completion
 	// basis, so the proposed work lands under the reopened subject instead of
 	// silently bubbling past its closure. A closed goal takes no new work.
-	const parentId = gaps.length > 0 ? followUpParentReopen(next, node.id, ctx.limits, seq) : undefined;
+	// Review6 #16: the eager reopen is transactional — when no gap ends up
+	// creating a node, the reopened chain, the invalidated verification
+	// basis and the reopened completion/control are rolled back.
+	let parentId: string | undefined;
+	let rollbackReopen: (() => void) | undefined;
+	if (gaps.length > 0) {
+		const snap = {
+			nodes: next.nodes.map((n) => ({ n, status: n.status, completedSeq: n.completedSeq, updatedSeq: n.updatedSeq })),
+			versions: { ...next.versions },
+			completion: structuredClone(next.completion),
+			control: structuredClone(next.control),
+		};
+		parentId = followUpParentReopen(next, node.id, ctx.limits, seq);
+		rollbackReopen = () => {
+			for (const s of snap.nodes) {
+				s.n.status = s.status;
+				if (s.completedSeq === undefined) delete s.n.completedSeq;
+				else s.n.completedSeq = s.completedSeq;
+				s.n.updatedSeq = s.updatedSeq;
+			}
+			next.versions = snap.versions;
+			next.completion = snap.completion;
+			next.control = snap.control;
+		};
+	}
 	let created = 0;
 	gaps.forEach((gap, index) => {
 		if (applyGap(ctx, gap, `${label} gap ${index + 1}`, parentId)) created += 1;
 	});
+	if (created === 0 && rollbackReopen !== undefined) rollbackReopen();
 	// File every owner obligation: structured owners[] when present;
 	// the legacy single `owner` only when owners[] is absent (one
 	// question must never become two decisions).

@@ -16,7 +16,7 @@ import test, { after } from "node:test";
 import { setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { assertIsolatedAgentDir, buildIsolatedHome } from "../../../lib/live-verification/harness-support.mjs";
 import { readNewestSmartTodo } from "../../../lib/smart-todo-journal.ts";
-import { mutate, mutateInternal, syncGoal } from "../src/state.ts";
+import { mutate, syncGoal } from "../src/state.ts";
 
 const home = buildIsolatedHome("smart-todo-review5-native-reset");
 const agentDir = join(home.home, ".omp", "agent");
@@ -68,7 +68,7 @@ async function offline(session) {
 		models: [{ id: "fixture", name: "Fixture", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 1024,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
 	});
-	session.agent.streamFn = (model, context) => {
+	session.agent.streamFn = (model) => {
 		const stream = createAssistantMessageEventStream();
 		const message = {
 			role: "assistant", content: [{ type: "text", text: "Inspection noted." }], api: model.api, provider: model.provider, model: model.id,

@@ -689,6 +689,107 @@ test("abort_and_restore_queue withdraws every restored admission through the plu
   await Bun.sleep(10);
   assert.equal(calls.length, 3, "failed abort restores nothing and withdraws nothing");
 });
+
+// ---- Review6 BLOCKER 10/12: size-independent queue withdrawal + restart-unique ids ----
+
+/** A REAL session transport whose outbound tap feeds a live web-compat:
+ *  this is the exact size-gated decode path (TAP_PREFIX_BYTES /
+ *  OUTBOUND_FULL_FRAME_TYPES / QUEUE_RESPONSE_COMMANDS) under test. The
+ *  web-compat's own forwardToSdk stays a capture stub — the SDK side is
+ *  simulated by writing response lines into the transport's stdout adapter. */
+let tapCounter = 0;
+async function makeTap(t, compat, onDecoded) {
+  const { createSessionTransport } = await import("./transport.ts");
+  const transport = await createSessionTransport({
+    sessionId: `tap-review6-${Date.now()}-${++tapCounter}`,
+    helloSessionId: `real-tap-review6-${Date.now()}-${tapCounter}`,
+    sessionFile: "",
+    cwd: process.env.OMP_WEB_HOST_RUN_DIR,
+    onFrame: () => {},
+    onOutboundFrame: (frame) => { onDecoded?.(frame); compat.handleOutboundFrame(frame); },
+  });
+  t.after(async () => { try { await transport.close(); } catch { /* run dir already gone */ } });
+  return transport;
+}
+
+const sdkLine = (frame) => `${JSON.stringify(frame)}\n`;
+
+test("BLOCKER 10: a >1KiB removal response through the real transport tap still withdraws the admission", async (t) => {
+  const calls = [];
+  const { compat, frames, forwarded } = makeCompat(t, {
+    commands: { "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } } },
+  });
+  const decoded = [];
+  const transport = await makeTap(t, compat, (frame) => decoded.push(frame));
+  const bigText = "x".repeat(1200);
+  compat.handleInboundFrame({ type: "steer", id: "q1", message: bigText });
+  await until(() => forwarded.length === 1, "steer forwarded");
+  const queueId = forwarded[0].queueId;
+  assert.equal(transport.stdoutAdapter.write(sdkLine({ id: "q1", type: "response", command: "steer", success: true, data: null })), true);
+  compat.handleInboundFrame({ type: "remove_queued_message", id: "rm1", message: bigText, queue: "steering", queueId });
+  await until(() => forwarded.length === 2, "removal forwarded");
+  // The SDK's fitted removal response for a >1KiB message exceeds the 1 KiB
+  // tap prefix: before the QUEUE_RESPONSE_COMMANDS exemption the host never
+  // observed it and the plugin withdrawal was skipped.
+  const line = sdkLine({ id: "rm1", type: "response", command: "remove_queued_message", success: true, data: { removed: true, queueId, text: bigText } });
+  assert.ok(Buffer.byteLength(line) > 1024, "fixture must exceed the 1 KiB tap prefix");
+  assert.equal(transport.stdoutAdapter.write(line), true);
+  await until(() => calls.length === 1, "plugin withdrawal invoked through the tap");
+  assert.deepEqual(calls, [`withdraw ${queueId}`], "the exact admission is withdrawn");
+  const status = frames.filter((f) => f.type === "queued_message_status").at(-1);
+  assert.equal(status.status, "removed");
+  assert.equal(status.queueId, queueId);
+  // A large NON-queue response stays out of the decode path (narrow gate).
+  const other = sdkLine({ id: "g1", type: "response", command: "get_state", success: true, data: { blob: "y".repeat(1200) } });
+  assert.ok(Buffer.byteLength(other) > 1024);
+  assert.equal(transport.stdoutAdapter.write(other), true);
+  await Bun.sleep(10);
+  assert.equal(decoded.filter((f) => f && f.command === "get_state").length, 0, "unrelated large responses stay undecoded");
+  assert.equal(calls.length, 1, "no withdrawal from the unrelated response");
+});
+
+test("BLOCKER 10: a >1KiB abort_and_restore_queue response through the real tap withdraws every restored entry", async (t) => {
+  const calls = [];
+  const { compat, frames, forwarded } = makeCompat(t, {
+    commands: { "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } } },
+  });
+  const transport = await makeTap(t, compat);
+  const bigText = "z".repeat(1200);
+  compat.handleInboundFrame({ type: "steer", id: "a1", message: bigText });
+  compat.handleInboundFrame({ type: "follow_up", id: "a2", message: "later" });
+  await until(() => forwarded.length === 2, "admissions forwarded");
+  const [q1, q2] = forwarded.map((f) => f.queueId);
+  assert.equal(transport.stdoutAdapter.write(sdkLine({ id: "a1", type: "response", command: "steer", success: true, data: null })), true);
+  assert.equal(transport.stdoutAdapter.write(sdkLine({ id: "a2", type: "response", command: "follow_up", success: true, data: null })), true);
+  compat.handleInboundFrame({ type: "abort_and_restore_queue", id: "ar1" });
+  await until(() => forwarded.some((f) => f.type === "abort_and_restore_queue"), "abort forwarded");
+  const line = sdkLine({ id: "ar1", type: "response", command: "abort_and_restore_queue", success: true, data: {
+    steering: [{ text: bigText, queueId: q1 }],
+    followUp: [{ text: "later", queueId: q2 }],
+  } });
+  assert.ok(Buffer.byteLength(line) > 1024, "fixture must exceed the 1 KiB tap prefix");
+  assert.equal(transport.stdoutAdapter.write(line), true);
+  await until(() => calls.length === 2, "both restored admissions withdrawn through the tap");
+  assert.deepEqual(calls, [`withdraw ${q1}`, `withdraw ${q2}`], "steering then follow-up, by exact identity");
+  const restored = frames.filter((f) => f.type === "queued_message_status" && f.status === "restored");
+  assert.deepEqual(restored.map((f) => [f.kind, f.queueId]), [["steer", q1], ["follow_up", q2]]);
+});
+
+test("BLOCKER 12: queue ids are unique across host restarts and deterministic within one instance", async (t) => {
+  const first = makeCompat(t);
+  const restarted = makeCompat(t);
+  first.compat.handleInboundFrame({ type: "steer", id: "s1", message: "same text" });
+  restarted.compat.handleInboundFrame({ type: "steer", id: "s1", message: "same text" });
+  await until(() => first.forwarded.length === 1 && restarted.forwarded.length === 1, "both steers forwarded");
+  assert.notEqual(first.forwarded[0].queueId, restarted.forwarded[0].queueId,
+    "a restarted host must never reuse the previous instance's queue id");
+  assert.match(first.forwarded[0].queueId, /^host-queue-[0-9a-f]{10}-1$/, "instance-prefixed, deterministic serial");
+  first.compat.handleInboundFrame({ type: "steer", id: "s2", message: "other" });
+  await until(() => first.forwarded.length === 2, "second steer forwarded");
+  assert.notEqual(first.forwarded[0].queueId, first.forwarded[1].queueId, "distinct admissions within one instance");
+  assert.match(first.forwarded[1].queueId, /^host-queue-[0-9a-f]{10}-2$/, "serial increments within one instance");
+});
+
 test("interrupted attempt: accepted receipt with no live run and no terminal evidence is failed, not running", () => {
   const entries = [stateEntry(waitingAck()), dispatchEntry(), acceptedReceipt()];
   assert.equal(smartTodoAttemptStatusFromEntries(entries, "att-1", "run-1", true), "running");

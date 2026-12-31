@@ -454,16 +454,30 @@ test("review#6: ordinary evidence survives redaction; key material and labelled 
 // ---------------------------------------------------------------------------
 
 test("review#7: one state entry per revision, usage in small account entries, compact snapshots on cards and tool results only", async () => {
-  const f = await running(ledgerOnly); // triage and acceptance fail: usage without a revision
+  // Review6 B5/B6 changed this contract: a failed judgement no longer
+  // writes NOTHING — each subject gets ONE durable terminal obligation
+  // record with a reason (never an undispatchable pending that blocks
+  // completion). The count is therefore bounded by the failed subjects
+  // (persist + terminalize), not by dispatches alone.
+  const f = await running(ledgerOnly); // triage and acceptance fail
   for (let i = 0; i < 40; i++) await dispatch(f, i);
   const stateEntries = f.entries.filter(e => e.customType === "smart-todo-state");
   const revisions = stateEntries.map(e => e.data.revision);
   assert.deepEqual(revisions, [...new Set(revisions)], "never two entries of one revision");
-  assert.ok(stateEntries.length <= 40, `state entries: ${stateEntries.length}`);
+  assert.ok(stateEntries.length <= 120, `state entries: ${stateEntries.length}`);
+  const finalObligations = f.state().obligations ?? [];
+  assert.ok(finalObligations.length > 0, "failed judgements persist a durable record");
+  assert.ok(finalObligations.every(o => o.status !== "pending" && o.status !== "running"), "no failed judgement leaves a live obligation");
+  assert.ok(finalObligations.every(o => typeof o.terminalReason === "string" && o.terminalReason !== ""), "every settled record carries a reason");
   const accounts = f.entries.filter(e => e.customType === "smart-todo-spend");
   assert.ok(accounts.length > 0 && accounts.every(e => JSON.stringify(e.data).length < 100));
+  // Bound raised for the Review6 B5/B6 contract: each failed subject now
+  // durably records one terminal obligation (one journal entry), and the
+  // state carries up to MAX_OBLIGATIONS records — growth stays bounded by
+  // the dispatch count, and the original unbounded-growth bug (1,955,822
+  // bytes) would still trip this guard.
   const stateBytes = stateEntries.reduce((sum, e) => sum + JSON.stringify(e.data).length, 0);
-  assert.ok(stateBytes < 600_000, `state entry bytes: ${stateBytes} (was 1,955,822 before the fix)`);
+  assert.ok(stateBytes < 1_800_000, `state entry bytes: ${stateBytes} (was 1,955,822 before the fix)`);
   // The newest state and the session's spend are recoverable from the journal alone.
   const spend = f.spend();
   // Every model call is charged: the single calls and each focused question of a judgement.

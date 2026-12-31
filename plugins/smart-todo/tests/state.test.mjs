@@ -16,6 +16,7 @@ import {
 	authorizationTargetMatches,
 	chargeSpend,
 	completionBlockers,
+	commitReconciled,
 	escapeData,
 	isState,
 	lineage,
@@ -1448,4 +1449,83 @@ test("decision classification: objective questions are agent-resolvable, approva
 	state = agent(state, { op: "owner", question: "Approve the release?", why: "gate", whoMustAct: "owner", resolutionType: "explicit_authorization" });
 	assert.equal(decision(state, "d2").resolutionType, "explicit_authorization");
 	assert.throws(() => agent(state, { op: "owner", question: "Bad?", why: "w", resolutionType: "bogus" }), /resolutionType/);
+});
+
+test("Review6 #15: a surrogate-heavy answer does not wedge ensureFits (UTF-16 vs code-point metric)", () => {
+	const wide = { maxNodes: 250, maxDepth: 5 };
+	let state = agent(tree(), { op: "owner", question: "Ship the emoji build?", why: "gate" });
+	// 700 rocket emoji = 1400 UTF-16 code units but only 700 code points. The old
+	// shrink trigger compared `.length` (UTF-16) while clip() counts code points,
+	// so it re-clipped forever and ensureFits spun without ever shrinking.
+	const emoji = "🚀".repeat(700);
+	state = JSON.parse(snapshot(state));
+	const planted = decision(state, "d1");
+	planted.answer = emoji;
+	planted.thread = [{ seq: 1, role: "owner", text: emoji, createdAt: "" }];
+	// Shedding material so ensureFits can relieve pressure by trimming verdicts.
+	for (let i = 0; i < 8; i += 1) state = verdict(state, "stop", { verdict: "done", reasoning: "r".repeat(1500) }).state;
+	const filler = { purpose: "目".repeat(300), acceptance: "验".repeat(300) };
+	let error;
+	let last = state;
+	for (let i = 0; i < 200 && !error; i += 1) {
+		try {
+			last = agent(state, { op: "add", title: `filler ${i}`, ...filler }, wide);
+			state = last;
+		} catch (caught) {
+			error = caught;
+		}
+	}
+	// The fill loop must TERMINATE (the bug hung here). The 700-code-point answer
+	// is within the 1200-code-point budget, so it is never mis-clipped.
+	const kept = decision(last, "d1");
+	assert.ok(kept === undefined || [...kept.answer].length === 700, "the 700-code-point answer survives intact");
+	if (!error) {
+		assert.ok(bytes(snapshot(last)) <= MAX_STATE_BYTES, "state stays within the 48 KiB cap");
+	} else {
+		assert.match(error.message, /map is full/);
+	}
+	checked(last);
+});
+
+test("Review6 #17: adding under a closed parent still enforces maxDepth after the reopen", () => {
+	let state = tree();
+	state = agent(state, { op: "drop", id: "t1.1", rationale: "n/a" });
+	assert.equal(node(state, "t1.1").status, "dropped");
+	// t1.1 sits at depth 2; a child under it would be depth 3. The reopen-on-add
+	// path used to skip parentError entirely, slipping past the depth limit.
+	assert.throws(
+		() => agent(state, { op: "add", title: "deep", parentId: "t1.1" }, { maxNodes: 96, maxDepth: 2 }),
+		/maxDepth/,
+		"adding under a closed max-depth parent is rejected, not reopened past the limit",
+	);
+});
+
+test("Review6 #17: reopen-on-add counts reopened ancestors toward the open-node cap", () => {
+	let state = tree();
+	state = agent(state, { op: "done", id: "t1.1", evidence: "e" });
+	state = agent(state, { op: "done", id: "t1.2", evidence: "e" });
+	// t1 auto-closed (all children terminal). Open nodes are now t0 and t2 only.
+	assert.equal(node(state, "t1").status, "completed");
+	// Adding under the closed t1.1 reopens t1.1 + t1 (2 ancestors) before the new
+	// node would be created. The batch pre-check ran before the reopen and could
+	// not see them, so the reopened ancestors must be counted here.
+	assert.throws(
+		() => agent(state, { op: "add", title: "x", parentId: "t1.1" }, { maxNodes: 4, maxDepth: 5 }),
+		/map is full/,
+		"the reopened ancestors plus the new node exceed the cap and are rejected",
+	);
+});
+
+test("commitReconciled is exported and persists through commit + reconcile", () => {
+	const committed = commitReconciled(tree(), LIMITS);
+	assert.equal(isState(committed), true, "commitReconciled returns a valid state");
+	assert.ok(committed.revision > 0 && committed.seq > 0, "commitReconciled advances the sequence counters");
+	// It runs the R5 reconcile: a parent force-closed while a child stays open is
+	// reopened on commit, which is exactly what async index.ts paths need.
+	const broken = JSON.parse(snapshot(tree()));
+	node(broken, "t1").status = "completed";
+	node(broken, "t1").completedSeq = broken.seq;
+	const repaired = commitReconciled(broken, LIMITS);
+	assert.equal(node(repaired, "t1").status, "pending", "reconcile reopens a parent with open children");
+	assert.equal(isState(repaired), true);
 });

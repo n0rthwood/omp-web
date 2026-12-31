@@ -78,6 +78,17 @@ const OUTBOUND_FULL_FRAME_TYPES: Record<string, true> = {
   message_end: true,
 };
 
+/**
+ * Queue-edit / queue-restore RESPONSE frames are decoded in full at ANY size
+ * (BLOCKER 10): the SDK fits them to the transport limit, but a 2 KiB queued
+ * message already exceeds the 1 KiB tap prefix — without this exemption the
+ * host never observes the removal/restore proof, so the plugin withdrawal
+ * (`/smart-todo withdraw <queueId>`) is skipped and queued records go stale.
+ * The `command` field leads the response JSON, so the bounded prefix scan is
+ * enough to decide; other large response bodies stay out of the decode path.
+ */
+const QUEUE_RESPONSE_COMMANDS = /"command":"(?:abort_and_restore_queue|remove_queued_message|promote_queued_message|steer|follow_up)"/;
+
 /** Ring buffer ceiling for gap replay on reconnect (bytes of encoded frames). */
 const RING_BUFFER_BYTES = 32 * 1024 * 1024;
 /** Per-connection outbound queue ceiling; a slower client is detached past it. */
@@ -461,7 +472,9 @@ export async function createSessionTransport(options: SessionTransportOptions): 
       if (options.onOutboundFrame) {
         const whole = bytes.length <= TAP_PREFIX_BYTES
           ? line
-          : OUTBOUND_FULL_FRAME_TYPES[type] ? TEXT_DECODER.decode(bytes).replace(/\n$/, "") : undefined;
+          : OUTBOUND_FULL_FRAME_TYPES[type] || (type === "response" && QUEUE_RESPONSE_COMMANDS.test(line))
+            ? TEXT_DECODER.decode(bytes).replace(/\n$/, "")
+            : undefined;
         if (whole && whole.length > 1 && whole.endsWith("}")) {
           try {
             options.onOutboundFrame(JSON.parse(whole));

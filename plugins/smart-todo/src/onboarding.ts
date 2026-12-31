@@ -190,7 +190,10 @@ function baseAudit(op: OnboardingOp, ctx: OpContext, detail: string, extra?: Par
 /** Owner-evidence ops (goal_start/answer/revise/cancel/confirm, propose skip)
  *  must carry an authoritative owner event: applied, not queued/withdrawn,
  *  with a stable inputEventId and a positive authority seq. An agent-origin
- *  call can never satisfy this. */
+ *  call can never satisfy this. Owner evidence alone is NOT enough for the
+ *  propose skipReview path: it additionally requires an explicit
+ *  skip-review intent bound to the current draft (ownerSkipReviewRejection,
+ *  Review6 BLOCKER 3). */
 export function hasOwnerEvidence(ctx: OpContext): boolean {
 	const ev = ctx.ownerEvent;
 	return ctx.origin === "owner" && !!ev && ev.state === "applied" && nonEmpty(ev.inputEventId) && Number.isFinite(ev.seq) && ev.seq > 0;
@@ -589,6 +592,69 @@ export function reviewCurrentAndPassed(draft: SmartTodoGoalDraft): boolean {
 	return !!draft.review && draft.review.status === "passed" && draft.review.draftId === draft.draftId && draft.review.draftVersion === draft.draftVersion;
 }
 
+// ---------------------------------------------------------------------------
+// Skip-review authority (Review6 BLOCKER 3)
+// ---------------------------------------------------------------------------
+
+/** The authenticated UI operation that means "the owner skips the plan
+ *  review". A UI event is authority only for its own operation: goal_start,
+ *  goal_confirm, goal_cancel, goal_revise, promote and off never authorize
+ *  skipping the review, whatever their recorded text says. The host must
+ *  record skip-review UI events with this uiOp plus the draftId/draftVersion
+ *  they were captured for. */
+export const SKIP_REVIEW_UI_OP = "goal_skip_review";
+
+// Explicit "skip the plan review" markers. Mirrors isGoalStartIntent: an
+// applied owner event is skip-review authority only if its text actually
+// requests skipping the review; the original goal-start message, answers,
+// confirmations and unrelated applied events never do (Review6 BLOCKER 3:
+// the agent must not reuse the start message to skip review).
+const SKIP_REVIEW_MARKER_RE = /(跳过|略过|绕过).{0,10}(审查|审核|评审|review)|(不用|不需要|无需|不必|免).{0,6}(审查|审核|评审|review)|skip.{0,14}review|without.{0,18}review|\bno\b.{0,10}review|(直接|马上|立即)(开始|发送|发出|发|执行)/i;
+// A skip word negated in the preceding window ("不要跳过审查") is a refusal.
+const SKIP_REVIEW_NEGATION_RE = /(?:不要|别|先不|暂缓|不|没|未|never|do\s*not|don['’]?t|not)\s*[^，。,;；]{0,4}$/i;
+
+export function isSkipReviewIntent(text: string | undefined): boolean {
+	const trimmed = (text ?? "").trim();
+	if (!trimmed) return false;
+	// A question asks whether to skip; it is not a skip instruction.
+	if (/[?？]\s*$/.test(trimmed) || /吗\s*$/.test(trimmed)) return false;
+	if (/^(是否|是不是|要不要|能不能|可不可以|需要|应该|shall|should)/i.test(trimmed)) return false;
+	const match = SKIP_REVIEW_MARKER_RE.exec(trimmed);
+	if (!match) return false;
+	if (SKIP_REVIEW_NEGATION_RE.test(trimmed.slice(0, match.index))) return false;
+	// Trailing negation after the marker ("跳过审查不用了") also negates.
+	if (/(?:不了|不要|不|no|not|never)/i.test(trimmed.slice(match.index + match[0].length, match.index + match[0].length + 6))) return false;
+	return true;
+}
+
+/** Review6 BLOCKER 3: the skip-review authority must be an explicit owner
+ *  instruction bound to the CURRENT draft. Returns the rejection reason, or
+ *  null when the cited owner event authorizes the skip. Any other applied
+ *  owner event (the original goal-start message, an answer, a
+ *  confirm/cancel/start UI event) is authority for nothing here.
+ *
+ *  Limitation: the pure draft shape carries no creation-event seq, so
+ *  "recorded strictly after draft creation" ordering cannot be enforced
+ *  inside this module; the draftId/draftVersion bindings below are the
+ *  available anchor, and the host records skip events bound to the current
+ *  draft so a stale event pins to nothing. */
+export function ownerSkipReviewRejection(prev: SmartTodoGoalDraft, ctx: OpContext): string | null {
+	const ev = ctx.ownerEvent;
+	if (!hasOwnerEvidence(ctx) || !ev) return "显式跳过 review 需要 owner 的明确跳过指令（applied owner 事件）";
+	if (ev.kind === "ui") {
+		// A UI event is authority only for its own operation: only the
+		// authenticated skip-review op counts, bound to this exact
+		// draftId/draftVersion. goal_start & co never skip review.
+		if (ev.uiOp !== SKIP_REVIEW_UI_OP) return `跳过 review 的 UI 事件必须是 ${SKIP_REVIEW_UI_OP} 操作，而不是 ${ev.uiOp ?? "未声明操作"}`;
+		if (ev.draftId !== prev.draftId || ev.draftVersion !== prev.draftVersion) return `跳过 review 的 UI 事件必须绑定当前草案（${prev.draftId} v${prev.draftVersion}）`;
+		return null;
+	}
+	if (!isSkipReviewIntent(ev.text)) return "跳过 review 需要 owner 文本中的明确跳过意图；启动消息/回答/无关消息不能授权跳过审查";
+	if (ev.draftId !== undefined && ev.draftId !== prev.draftId) return `owner 跳过事件绑定的是其他草案（${ev.draftId} ≠ ${prev.draftId}）`;
+	if (ev.draftVersion !== undefined && ev.draftVersion !== prev.draftVersion) return `owner 跳过事件绑定的是旧版本（v${ev.draftVersion} ≠ v${prev.draftVersion}）`;
+	return null;
+}
+
 export function goalPropose(prev: SmartTodoGoalDraft, params: OnboardingOpParams, ctx: OpContext): OnboardingOpResult {
 	if (prev.status === "draft_proposed") {
 		return failOp("goal_propose", ctx, prev, `已发送 proposal ${prev.proposal?.proposalId}；rephrase 只发一次，修改请 goal_revise`, true);
@@ -605,10 +671,14 @@ export function goalPropose(prev: SmartTodoGoalDraft, params: OnboardingOpParams
 	}
 	const skip = params.skipReview === true;
 	if (!skip && !reviewCurrentAndPassed(prev)) {
-		return failOp("goal_propose", ctx, prev, "propose 前 review 必须通过当前 draftVersion；除非 owner 明确跳过（skipReview + owner 证据）", true);
+		return failOp("goal_propose", ctx, prev, "propose 前 review 必须通过当前 draftVersion；除非 owner 明确跳过（skipReview + 绑定当前草案的跳过指令）", true);
 	}
-	if (skip && !hasOwnerEvidence(ctx)) {
-		return failOp("goal_propose", ctx, prev, "显式跳过 review 需要 owner 明确指令（owner 证据）", true);
+	if (skip) {
+		// Review6 BLOCKER 3: any applied owner event is NOT enough — the
+		// cited event must carry an explicit skip-review intent bound to
+		// the current draft (a UI event only via the skip-review op).
+		const skipRejection = ownerSkipReviewRejection(prev, ctx);
+		if (skipRejection) return failOp("goal_propose", ctx, prev, skipRejection, true);
 	}
 	if (!nonEmpty(params.proposalId) || !nonEmpty(params.messageId) || !nonEmpty(params.sessionId) || !nonEmpty(params.branchId)) {
 		return failOp("goal_propose", ctx, prev, "proposalId/messageId/sessionId/branchId 必填（发送前持久化发送意图）");

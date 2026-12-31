@@ -1,5 +1,33 @@
+diff --git a/src/extensibility/extensions/lifecycle-mirror.ts b/src/extensibility/extensions/lifecycle-mirror.ts
+index 6b25696..94dab16 100644
+--- a/src/extensibility/extensions/lifecycle-mirror.ts
++++ b/src/extensibility/extensions/lifecycle-mirror.ts
+@@ -26,6 +26,7 @@
+ import { logger } from "@oh-my-pi/pi-utils";
+ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+ import type { AgentSessionEvent } from "../../session/agent-session";
++import { readQueuedMessageQueueId } from "../../session/queued-messages";
+ import type { ExtensionRunner } from "./runner";
+ import type {
+ 	AgentEndEvent,
+@@ -144,10 +145,14 @@ export function extensionEventFromSessionEvent(
+ 			// payload so an async observer that mutates the event after an `await`
+ 			// cannot race the owner's use of the same reference — locally that is
+ 			// mid-run maintenance, on a collab guest it is the transcript the same
+-			// object is rendered from.
++			// object is rendered from. The clone drops the non-enumerable queue-id
++			// stamp, so lift the admission identity onto the event itself: a
++			// consumed queued message then names its exact admission.
++			const queuedQueueId = readQueuedMessageQueueId(event.message);
+ 			const messageEnd: MessageEndEvent = {
+ 				type: "message_end",
+ 				message: cloneMessageNotification(event.message),
++				...(queuedQueueId ? { queueId: queuedQueueId } : {}),
+ 			};
+ 			return messageEnd;
+ 		}
 diff --git a/src/extensibility/extensions/runner.ts b/src/extensibility/extensions/runner.ts
-index da90ad4b173faa73ef1878bb287268f2acc2c4ef..39546add5d4c06650bfb4ac7cada83898252ce3b 100644
+index da90ad4..39546ad 100644
 --- a/src/extensibility/extensions/runner.ts
 +++ b/src/extensibility/extensions/runner.ts
 @@ -2932,6 +2932,7 @@ export class ExtensionRunner {
@@ -20,10 +48,19 @@ index da90ad4b173faa73ef1878bb287268f2acc2c4ef..39546add5d4c06650bfb4ac7cada8389
  					| InputEventResult
  					| undefined;
 diff --git a/src/extensibility/extensions/types.ts b/src/extensibility/extensions/types.ts
-index ba989d6b23d279b643e2884b824d255791409d2a..aa7b41cb6094e5806e30128a0f6fdb95548ed4de 100644
+index ba989d6..4095e96 100644
 --- a/src/extensibility/extensions/types.ts
 +++ b/src/extensibility/extensions/types.ts
-@@ -1711,6 +1711,8 @@ export interface InputEvent {
+@@ -1550,6 +1550,8 @@ export interface MessageUpdateEvent {
+ export interface MessageEndEvent {
+ 	type: "message_end";
+ 	message: AgentMessage;
++	/** Stable queue identity of a consumed queued user message, when its admission carried one. */
++	queueId?: string;
+ }
+ 
+ /**
+@@ -1711,6 +1713,8 @@ export interface InputEvent {
  	text: string;
  	images?: ImageContent[];
  	source: "interactive" | "rpc" | "extension";
@@ -33,10 +70,10 @@ index ba989d6b23d279b643e2884b824d255791409d2a..aa7b41cb6094e5806e30128a0f6fdb95
  
  // ============================================================================
 diff --git a/src/modes/rpc/rpc-mode.ts b/src/modes/rpc/rpc-mode.ts
-index 35faa07c5d5a68bd203a8255095d8ab24b5d5201..f5d3093eb0e6e4169c35551a4feb2e2710d3af3d 100644
+index 35faa07..f74f591 100644
 --- a/src/modes/rpc/rpc-mode.ts
 +++ b/src/modes/rpc/rpc-mode.ts
-@@ -770,9 +770,11 @@ export function fitRemoveQueuedMessageResponse(
+@@ -770,9 +770,22 @@ export function fitRemoveQueuedMessageResponse(
  		success: true,
  		data,
  	});
@@ -44,14 +81,64 @@ index 35faa07c5d5a68bd203a8255095d8ab24b5d5201..f5d3093eb0e6e4169c35551a4feb2e27
 -	const full = response({ removed: true, images: removed.images });
 -	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
 +	if (!removed) return response({ removed: false });
-+	const base = { removed: true, ...(removed.queueId ? { queueId: removed.queueId } : {}), text: removed.text, ...(removed.richText !== undefined ? { richText: removed.richText } : {}) };
-+	if (!removed.images) return response(base);
++	const identity = removed.queueId ? { queueId: removed.queueId } : {};
++	const base = { removed: true, ...identity, text: removed.text, ...(removed.richText !== undefined ? { richText: removed.richText } : {}) };
++	// Even the identity must survive an oversized response (BLOCKER 10): a
++	// message past the transport limit still names its exact admission — the
++	// host falls back to the text it sent itself — so queue withdrawal never
++	// depends on the response fitting whole.
++	const identityOnly = { removed: true, ...identity };
++	if (!removed.images) {
++		const noImages = response(base);
++		return encodedBytes(noImages) <= maxBytes ? noImages : response(identityOnly);
++	}
 +	const full = response({ ...base, images: removed.images });
-+	return encodedBytes(full) <= maxBytes ? full : response({ ...base, imagesDropped: true });
++	if (encodedBytes(full) <= maxBytes) return full;
++	const withoutImages = response({ ...base, imagesDropped: true });
++	return encodedBytes(withoutImages) <= maxBytes ? withoutImages : response(identityOnly);
  }
  
  /**
-@@ -2278,7 +2280,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -797,9 +810,12 @@ export function fitAbortAndRestoreQueueResponse(
+ 	if (encodedBytes(full) <= maxBytes) return full;
+ 	const imagesDropped = [...restored.steering, ...restored.followUp].some(entry => entry.images?.length);
+ 	const flags = imagesDropped ? { imagesDropped: true as const } : {};
++	// Keep every entry's queueId through every fitting stage (BLOCKER 10):
++	// the host withdraws each restored admission by identity, so dropping
++	// the id here would force FIFO text guessing (or miss it entirely).
+ 	const textOnly = {
+-		steering: restored.steering.map(({ text }) => ({ text })),
+-		followUp: restored.followUp.map(({ text }) => ({ text })),
++		steering: restored.steering.map(({ text, queueId }) => ({ text, ...(queueId ? { queueId } : {}) })),
++		followUp: restored.followUp.map(({ text, queueId }) => ({ text, ...(queueId ? { queueId } : {}) })),
+ 	};
+ 	if (imagesDropped) {
+ 		const withoutImages = response({ ...textOnly, ...flags });
+@@ -811,9 +827,20 @@ export function fitAbortAndRestoreQueueResponse(
+ 	for (const queue of ["steering", "followUp"] as const) {
+ 		for (const entry of textOnly[queue]) {
+ 			const cost = encodedBytes(entry) + (fitted[queue].length > 0 ? 1 : 0);
+-			if (cost > remaining) return response(fitted);
+-			fitted[queue].push(entry);
+-			remaining -= cost;
++			if (cost <= remaining) {
++				fitted[queue].push(entry);
++				remaining -= cost;
++				continue;
++			}
++			// Oversized text (BLOCKER 10): keep the admission's identity
++			// even when its text cannot fit, so every withdrawn entry is
++			// still named exactly; only an identity-less overflow entry
++			// ends the listing.
++			if (!entry.queueId) return response(fitted);
++			const identityCost = encodedBytes({ text: "", queueId: entry.queueId }) + (fitted[queue].length > 0 ? 1 : 0);
++			if (identityCost > remaining) return response(fitted);
++			fitted[queue].push({ text: "", queueId: entry.queueId });
++			remaining -= identityCost;
+ 		}
+ 	}
+ 	return response(fitted);
+@@ -2278,7 +2305,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
  			const runner = session.extensionRunner;
  			if (runner?.hasHandlers("input")) {
@@ -60,7 +147,7 @@ index 35faa07c5d5a68bd203a8255095d8ab24b5d5201..f5d3093eb0e6e4169c35551a4feb2e27
  				if (!(await isCurrent())) return "cancelled";
  				if (result.handled) return "local";
  				if (result.text !== undefined) text = result.text;
-@@ -2287,11 +2289,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2287,11 +2314,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  			if (!(await isCurrent())) return "cancelled";
  			if (!text.trim() && !images?.length) return "local";
  			if (command.type === "steer") {
@@ -74,7 +161,7 @@ index 35faa07c5d5a68bd203a8255095d8ab24b5d5201..f5d3093eb0e6e4169c35551a4feb2e27
  				return "admitted";
  			}
  			if (command.type === "prompt") {
-@@ -2458,7 +2460,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2458,7 +2485,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  				}
  				return fitRemoveQueuedMessageResponse(
  					id,
@@ -83,7 +170,7 @@ index 35faa07c5d5a68bd203a8255095d8ab24b5d5201..f5d3093eb0e6e4169c35551a4feb2e27
  					frameEncoder.maxIntactFrameBytes,
  				);
  			}
-@@ -2467,7 +2469,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
+@@ -2467,7 +2494,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions
  				if (typeof command.message !== "string") {
  					return error(id, "promote_queued_message", "message must be a string");
  				}
@@ -93,7 +180,7 @@ index 35faa07c5d5a68bd203a8255095d8ab24b5d5201..f5d3093eb0e6e4169c35551a4feb2e27
  
  			case "abort": {
 diff --git a/src/modes/rpc/rpc-types.ts b/src/modes/rpc/rpc-types.ts
-index b428b3388cb375f9092e6163e00a3003f72af6a4..0c27d99863eea9669816427f8f4efd47fc3a6dee 100644
+index b428b33..0c27d99 100644
 --- a/src/modes/rpc/rpc-types.ts
 +++ b/src/modes/rpc/rpc-types.ts
 @@ -22,6 +22,7 @@ import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from
@@ -133,7 +220,7 @@ index b428b3388cb375f9092e6163e00a3003f72af6a4..0c27d99863eea9669816427f8f4efd47
  
  /** `abort_and_restore_queue` result: the user-authored queued input withdrawn before the abort, oldest first. */
 diff --git a/src/session/agent-session-types.ts b/src/session/agent-session-types.ts
-index 10e04abab440ddd372e29f7c8e9332c3a2aaf353..2b28dd4fa5eefbbe00c0003bd873edee0fcb979c 100644
+index 10e04ab..2b28dd4 100644
 --- a/src/session/agent-session-types.ts
 +++ b/src/session/agent-session-types.ts
 @@ -625,6 +625,8 @@ export interface FollowUpOptions {
@@ -164,10 +251,18 @@ index 10e04abab440ddd372e29f7c8e9332c3a2aaf353..2b28dd4fa5eefbbe00c0003bd873edee
  
  /** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */
 diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
-index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c152c098b 100644
+index 91ea466..d4f00af 100644
 --- a/src/session/agent-session.ts
 +++ b/src/session/agent-session.ts
-@@ -1379,6 +1379,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -579,6 +579,7 @@ import {
+ 	queueChipText,
+ 	queuedSubmissionQuery,
+ 	readMessageRichText,
++	stampQueuedMessageQueueId,
+ 	toRestoredQueuedMessage,
+ } from "./queued-messages";
+ import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
+@@ -1379,6 +1380,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * command.
  	 */
  	readonly #queuedMessageRawText = new WeakMap<AgentMessage, string>();
@@ -176,7 +271,7 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  
  	// Event subscription state
  	#unsubscribeAgent?: () => void;
-@@ -12785,6 +12787,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12785,6 +12788,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			audios: options?.audios,
  			rawText: text,
  			onPromptQueued: options?.onPromptQueued,
@@ -184,7 +279,7 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  		});
  		const tracked = preparing.then(
  			() => {},
-@@ -12852,6 +12855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12852,6 +12856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  				audios: options?.audios,
  				rawText: text,
  				onPromptQueued: options?.onPromptQueued,
@@ -192,7 +287,7 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  			});
  			return;
  		}
-@@ -13015,6 +13019,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13015,6 +13020,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			onPromptAdmitted?: () => void;
  			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
  			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
@@ -201,7 +296,7 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  			/**
  			 * `joinActiveTurn` admission: the caller treats "not admitted" as "keep
  			 * your content". A run that settled while image normalization
-@@ -13143,6 +13149,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13143,6 +13150,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			timestamp ?? Date.now(),
  			rawText,
  			richText,
@@ -209,7 +304,7 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  		);
  		options?.onPromptQueued?.(queued);
  		options?.onPromptAdmitted?.();
-@@ -13167,6 +13174,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13167,6 +13175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		timestamp: number,
  		rawText: string,
  		richText?: readonly RichTextPart[],
@@ -217,15 +312,21 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  	): AgentMessage[] {
  		this.#allowQueuedMessageDrainRetry();
  		const userMessage: AgentMessage = {
-@@ -13179,6 +13187,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13179,6 +13188,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		};
  		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
  		this.#queuedMessageRawText.set(userMessage, rawText);
-+		if (queueId) this.#queuedMessageQueueId.set(userMessage, queueId);
++		if (queueId) {
++			this.#queuedMessageQueueId.set(userMessage, queueId);
++			// Non-enumerable stamp so the message_end mapping can lift the
++			// admission identity onto the event without it leaking into
++			// persisted session entries.
++			stampQueuedMessageQueueId(userMessage, queueId);
++		}
  		const group = [...companions, userMessage];
  		if (mode === "followUp") {
  			for (const message of group) this.agent.followUp(message);
-@@ -13685,6 +13694,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13685,6 +13701,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			onPromptAdmitted?: () => void;
  			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
  			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
@@ -234,7 +335,22 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  		},
  	): Promise<boolean> {
  		// Captured before the normalization await below — see #sessionGeneration's doc comment.
-@@ -14221,8 +14232,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14091,8 +14109,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		const withdrawn = options?.forInterrupt ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
+ 		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
+ 		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
+-		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
+-		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
++		const withQueueId = (m: AgentMessage): RestoredQueuedMessage => {
++			const queueId = this.#queuedMessageQueueId.get(m);
++			return { ...toRestoredQueuedMessage(m), ...(queueId ? { queueId } : {}) };
++		};
++		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(withQueueId);
++		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(withQueueId);
+ 		const recordable = (m: AgentMessage): boolean =>
+ 			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
+ 		const recordedOnInterrupt = new Set<AgentMessage>();
+@@ -14221,8 +14243,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * already delivered target changes nothing; repeated calls may remove further
  	 * duplicates.
  	 */
@@ -245,7 +361,7 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  	}
  
  	/**
-@@ -14243,15 +14254,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14243,15 +14265,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * {@link removeQueuedMessage}, returning the removed message as editor-restorable
  	 * content (its chip text and images); undefined when nothing matched.
  	 */
@@ -266,7 +382,7 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  	}
  
  	/**
-@@ -14260,9 +14273,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14260,9 +14284,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * {@link removeQueuedMessage}; agent-attributed handoffs are never promoted. A missing
  	 * or already delivered target changes nothing; repeated calls may promote duplicates.
  	 */
@@ -278,15 +394,36 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  		if (index < 0) return false;
  
  		const promoted = followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1);
-@@ -14098,5 +14109,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
- 		const withdrawn = options?.forInterrupt ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
- 		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
- 		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
--		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
--		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
-+		const withQueueId = (m: AgentMessage): RestoredQueuedMessage => {
-+			const queueId = this.#queuedMessageQueueId.get(m);
-+			return { ...toRestoredQueuedMessage(m), ...(queueId ? { queueId } : {}) };
-+		};
-+		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(withQueueId);
-+		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(withQueueId);
+diff --git a/src/session/queued-messages.ts b/src/session/queued-messages.ts
+index 3d9583e..6b35ea4 100644
+--- a/src/session/queued-messages.ts
++++ b/src/session/queued-messages.ts
+@@ -73,6 +73,28 @@ export function isUserAuthoredQueuedMessage(message: AgentMessage): boolean {
+ 	return isUserQueuedMessage(message) && !("attribution" in message && message.attribution === "agent");
+ }
+ 
++/**
++ * Non-enumerable stamp carrying a queued user message's admission queueId
++ * (the RPC `queueId` the host forwarded). `Symbol.for` keeps the identity
++ * stable across module copies; the property is deliberately non-enumerable
++ * so it never leaks into persisted session entries or structured clones.
++ * The session→extension `message_end` mapping lifts it onto the event, so
++ * consumers can match a consumed queued message to its exact admission
++ * instead of guessing by FIFO text.
++ */
++export const QUEUED_MESSAGE_QUEUE_ID = Symbol.for("omp.queuedMessageQueueId");
++
++/** Stamp a queued message with its admission queueId (non-enumerable). */
++export function stampQueuedMessageQueueId(message: AgentMessage, queueId: string): void {
++	Object.defineProperty(message, QUEUED_MESSAGE_QUEUE_ID, { value: queueId, enumerable: false, configurable: true, writable: false });
++}
++
++/** The admission queueId stamped on a message, when its admission carried one. */
++export function readQueuedMessageQueueId(message: AgentMessage): string | undefined {
++	const value = (message as unknown as Record<symbol, unknown>)[QUEUED_MESSAGE_QUEUE_ID];
++	return typeof value === "string" && value ? value : undefined;
++}
++
+ /**
+  * Query text of the user's own submission in a queued batch about to be delivered: its prompts' text, joined.
+  * `""` when the submission carries no text (an image alone); `undefined` when the batch holds no user-authored

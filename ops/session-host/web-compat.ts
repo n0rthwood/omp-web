@@ -31,6 +31,7 @@ import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-
 import type { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { randomBytes } from "crypto";
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { getOmpSetting } from "../../lib/omp-setting-access";
@@ -950,6 +951,14 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   const promptMeta = new Map<string, PromptMeta>();
   // #212 steer / follow_up admissions, keyed by wire request id.
   const queuedAdmissions = new Map<string, QueuedAdmission>();
+  // Queue identity is unique across host restarts (BLOCKER 12): the plugin
+  // persists owner-input records (journal state.inputs) across restarts, so
+  // a restarted host reusing `host-queue-1` would collide with the previous
+  // instance's withdrawn/applied id — the new admission would be skipped at
+  // registration and applied as the old record. A per-instance random prefix
+  // keeps every id distinct for good; the serial stays deterministic within
+  // one instance.
+  const queueIdPrefix = `host-queue-${randomBytes(5).toString("hex")}`;
   let queueSerial = 0;
   // Queue edits forwarded to the SDK, keyed by wire request id. The
   // host publishes NO response/status for these until the SDK's own
@@ -2177,7 +2186,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           }
           case "steer":
           case "follow_up": {
-            const queueId = `host-queue-${++queueSerial}`;
+            const queueId = `${queueIdPrefix}-${++queueSerial}`;
             if (typeof id === "string") {
               queuedAdmissions.set(id, {
                 kind: type,
