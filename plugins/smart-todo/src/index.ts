@@ -1200,6 +1200,22 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// re-terminalize is the one it rearms — no intermediate status
 			// write for the same record.
 			const existing = newestSubjectObligation(ctx, kind, subject?.subjectKey, subjectId);
+			// #218-4 (B1b): a late callback for a closed/missing subject
+			// must not re-arm the record — rearm would flip the terminal
+			// record back to pending and strand it. Terminalise instead
+			// (the acceptance settle paths usually reach
+			// settleClosedNodeAcceptance first; this is the guard for the
+			// paths that do not, triage above all).
+			if (kind === "acceptance" || kind === "triage") {
+				const node = state?.nodes.find((n) => n.id === subjectId);
+				if (node === undefined || !isOpen(node)) {
+					if (obligationId && obligationId !== existing?.id) finishObligation(ctx, obligationId, outcome ?? "stale");
+					const closed = existing?.id ?? obligationId;
+					if (closed) terminalizeObligation(ctx, closed, kind, "subject_closed");
+					endAcceptanceRunMarkers(ctx, subjectId);
+					return;
+				}
+			}
 			if (obligationId && obligationId !== existing?.id) finishObligation(ctx, obligationId, outcome ?? "stale");
 			if (retryCount > 2) {
 				const id = existing?.id ?? persistObligation(ctx, kind, subjectId, subject?.reportId, subject?.reportVersion, false, { ...subject, retryCount });
@@ -1231,6 +1247,33 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (obligationId && obligationId !== existing?.id) finishObligation(ctx, obligationId, outcome ?? "stale");
 			const id = existing?.id ?? obligationId;
 			if (id) terminalizeObligation(ctx, id, "acceptance", "node_closed");
+			return true;
+		}
+		/** #218-4 (B1b): end every acceptance-dispatch marker targeting
+		 *  `nodeId` (every marker when `nodeId` is undefined). The
+		 *  reducer's acceptance end FAILS on an unknown run id, so each
+		 *  end is try/caught on its own — a double end (settle after a
+		 *  cleanup pass already ended it) is normal. */
+		function endAcceptanceRunMarkers(ctx: ExtensionContext, nodeId?: string): void {
+			if (!state) return;
+			const targets = (state.acceptanceRuns ?? []).filter((r) => nodeId === undefined || r.nodeId === nodeId);
+			for (const { runId } of targets) {
+				try { save(ctx, mutateInternal(state, { op: "acceptance", action: "end", runId }, limits(), "judge")); } catch { /* already ended */ }
+			}
+		}
+		/** #218-4 (B1b): a pending record whose subject node is closed or
+		 *  gone is stranded work: its judgement is a no-op (a closed node
+		 *  is never rejudged — the enqueue paths bail on it), so the
+		 *  record would block the completion gate forever. Terminalise it
+		 *  with an explicit reason — independent of judge availability —
+		 *  and clear any dispatch markers the dead run left on the node.
+		 *  Returns true when the record was retired here. */
+		function retireClosedSubjectObligation(ctx: ExtensionContext, ob: SchedulerObligation): boolean {
+			if (ob.kind !== "acceptance" && ob.kind !== "triage") return false;
+			const node = state?.nodes.find((n) => n.id === ob.subjectId);
+			if (node !== undefined && isOpen(node)) return false;
+			terminalizeObligation(ctx, ob.id, ob.kind, "subject_closed");
+			endAcceptanceRunMarkers(ctx, ob.subjectId);
 			return true;
 		}
 		/** #218-2 (B1a): rebind a persisted obligation's report identity to
@@ -2518,6 +2561,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  records stay for the stop hook; thread records for answers. */
 		function dispatchObligation(ctx: ExtensionContext, ob: SchedulerObligation): void {
 			const extra = ob as unknown as ObligationSubject;
+			// #218-4 (B1b): a closed/missing subject is retired here —
+			// the retry-limit terminal below would mislabel the reason,
+			// and every enqueue below is a no-op for a closed node (the
+			// record would stay pending forever).
+			if (retireClosedSubjectObligation(ctx, ob)) return;
 			if ((extra.retryCount ?? 0) >= 2) {
 				// Review6 B6: the plugin retry bound is reached — settle
 				// the record into an explicit terminal state with a reason
@@ -2559,7 +2607,15 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  the refill did not already enqueue — a persisted replacement
 		 *  from before a restart is live work, not audit history. */
 		function dispatchPendingObligations(ctx: ExtensionContext) {
-			if (!state || !enabled() || !judgeOn()) return;
+			if (!state || !enabled()) return;
+			// #218-4 (B1b): retire closed-subject records BEFORE the judge
+			// gate — a stranded pending blocks completion regardless of
+			// judge budget, and a refill must not see it as live work.
+			for (const ob of [...state.obligations]) {
+				if (ob.status !== "pending") continue;
+				try { retireClosedSubjectObligation(ctx, ob as unknown as SchedulerObligation); } catch { /* the next refill retires it */ }
+			}
+			if (!judgeOn()) return;
 			for (const ob of [...state.obligations]) {
 				if (ob.status !== "pending") continue;
 				try { dispatchObligation(ctx, ob as unknown as SchedulerObligation); } catch { /* stays pending for the next refill */ }
