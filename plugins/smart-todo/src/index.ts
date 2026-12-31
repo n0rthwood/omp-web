@@ -786,6 +786,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  delivery finds no binding and is ignored. */
 		function isolateGoalReplacement(ctx: ExtensionContext) {
 			judging.queue.cancel();
+			// #218-10 (B1e): the replacement advances the dispatch epoch:
+			// every judgement dispatched under the old goal captured
+			// `born === epoch` and is voided by the settle guards instead
+			// of re-arming into the new goal. The rebuild's own epoch
+			// bumps stay independent — this is the replacement's
+			// generation boundary (epochBranch reads the journal's
+			// reset_boundary, never this variable).
+			epoch++;
 			// #218-5 (B1c): the old goal's markers reference node ids the
 			// new goal re-mints — a stale marker would fence the new
 			// goal's auto-close scan. End them all: the dispatches that
@@ -1404,6 +1412,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				save(ctx, { ...state, obligations: state.obligations.map((o) => o.id === id ? terminalRecord(o, kind, reason) : o), revision: state.revision + 1 });
 			} catch { /* record stays pending; refill retires it */ }
 		}
+		/** #218-10 (B1e): journal ONE voided judgement — a result that
+		 *  reached its settle against a state that is no longer the one
+		 *  it was dispatched for (the goal was replaced: the epoch
+		 *  advanced, the goal key changed, or the state is gone).
+		 *  Audit-only: the old generation's record is terminalized in
+		 *  place, and NO verdict, requirement or obligation is ever
+		 *  written into the new state. */
+		function auditVoidedJudgement(kind: string, subjectKey: string | undefined, outcome: string): void {
+			try { pi.appendEntry("smart-todo-voided-judgement", { kind, subjectKey, outcome, goalId: state?.goalId, at: nowIso() }); } catch { /* audit is advisory */ }
+		}
+		/** #218-10 (B1e): the dispatch generation a closure captured is
+		 *  gone — the goal was replaced (the epoch advanced or the goal
+		 *  key changed) or the state is gone. The settle guards void the
+		 *  judgement with this instead of re-arming or landing it. */
+		const generationLost = (bornAt: number, bornGoal: string) => state === undefined || bornAt !== epoch || goalKey(state) !== bornGoal;
 		function ledgerJob(ctx: ExtensionContext, owner: Parameters<typeof ledgerMaterials>[1] & { ownerInputEventId?: string; ownerMessageId?: string }): JudgeJob & { source: { kind: "goal" | "owner_message" }; tag(result: JudgeResult): JudgeResult } {
 			const born = epoch;
 			const key = state ? goalKey(state) : "";
@@ -1502,10 +1525,22 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// re-arms that record and retries the exact subject; a
 				// `skipped` job (no materials at dispatch) persisted
 				// nothing, and its settle early-returns.
-				settle: (outcome: JudgeOutcome) => {
-					if (outcome.status === "ok" || outcome.status === "skipped") return;
-					preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, outcome, subject);
-				},
+			settle: (outcome: JudgeOutcome) => {
+				if (outcome.status === "ok" || outcome.status === "skipped") return;
+				// #218-10 (B1e): the goal this judgement was dispatched
+				// for is gone (replaced / epoch advanced): void it — the
+				// old record is terminalized, the void is journalled, and
+				// nothing is re-armed or redispatched into the new state
+				// (pre-fix this re-armed and redispatched the OLD owner
+				// message's ledger judgement, whose requirement leaked
+				// into the new goal's requirements).
+				if (generationLost(born, key)) {
+					terminalizeObligation(ctx, obligationId, "ledger", "goal_replaced");
+					auditVoidedJudgement("ledger", subject.subjectKey, outcome.status);
+					return;
+				}
+				preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, outcome, subject);
+			},
 			};
 			return job;
 		}
@@ -1538,6 +1573,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const held = state.nodes.find((n) => n.id === nodeId)?.report;
 			if (held?.incomplete || held?.failed) return;
 			const born = epoch;
+			// #218-10 (B1e): the goal identity at creation — both the
+			// triage and the acceptance settle guards void against it.
+			const bornGoal = state ? goalKey(state) : "";
 			const full = () => fullReports.get(nodeId);
 			// The delay before the main model can see the judgement of this report.
 			const capturedAt = now();
@@ -1602,10 +1640,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// Review6 B5: first-round failures persist the replacement
 				// obligation even without a pre-existing record; only a
 				// skipped job carries nothing.
-				settle: (outcome: JudgeOutcome) => {
-					if (outcome.status === "ok" || outcome.status === "skipped") return;
-					preserveStaleJudgement(ctx, "triage", nodeId, obligationId, () => enqueueReportJudges(ctx, nodeId, candidates, "triage"), outcome, triageSubject);
-				},
+			settle: (outcome: JudgeOutcome) => {
+				if (outcome.status === "ok" || outcome.status === "skipped") return;
+				// #218-10 (B1e): void a judgement of the replaced goal —
+				// terminalize the old record, journal the void, never
+				// re-arm into the new state.
+				if (generationLost(born, bornGoal)) {
+					terminalizeObligation(ctx, obligationId, "triage", "goal_replaced");
+					auditVoidedJudgement("triage", triageSubject.subjectKey, outcome.status);
+					return;
+				}
+				preserveStaleJudgement(ctx, "triage", nodeId, obligationId, () => enqueueReportJudges(ctx, nodeId, candidates, "triage"), outcome, triageSubject);
+			},
 			});
 			}
 			if (only === "triage") return;
@@ -1690,9 +1736,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// stale, cancelled and skipped alike; a skipped job
 					// never minted one, and a waiting job cancelled
 					// without settlement never ran, so never minted one).
-					if (runId) endAcceptanceRun(ctx, runId);
-					if (outcome.status === "ok" || outcome.status === "skipped") return;
-					// Seventh review 6: a node closed while the judgement
+				if (runId) endAcceptanceRun(ctx, runId);
+				if (outcome.status === "ok" || outcome.status === "skipped") return;
+				// #218-10 (B1e): void a judgement of the replaced goal —
+				// AFTER the marker end (the marker dies with the dispatch
+				// for EVERY outcome): terminalize the old record, journal
+				// the void, never re-arm into the new state.
+				if (generationLost(born, bornGoal)) {
+					terminalizeObligation(ctx, obligationId, "acceptance", "goal_replaced");
+					auditVoidedJudgement("acceptance", acceptanceSubject.subjectKey, outcome.status);
+					return;
+				}
+				// Seventh review 6: a node closed while the judgement
 					// was in flight settles the obligation here — a
 					// pending record for a closed node is never requeued
 					// (the requeue is a no-op) and would block completion.
@@ -3186,10 +3241,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						const next = mutateInternal(base, { op: "onboarding", action: "confirm", confirmation, ownerEvent: ev, ...(trustedForDraft ? { nativeGoalId: trustedForDraft.nativeGoalId } : {}) }, limits(), "user");
 						// Seventh review 12: a confirm replacing a committed
 						// goal isolates the dispatch epoch (old children and
-						// judgements belong to the old goal).
+						// judgements belong to the old goal). #218-10 (B1e):
+						// goal IDENTITY too — a confirm mints a new goalId
+						// even when the goal text is unchanged, and the
+						// text gate alone cannot see that replacement.
 						const previousGoalKey = state ? goalKey(state) : undefined;
+						const previousGoalId = state?.goalId;
 						save(ctx, next);
-						if (previousGoalKey !== undefined && goalKey(next) !== previousGoalKey) isolateGoalReplacement(ctx);
+						if (previousGoalKey !== undefined && (goalKey(next) !== previousGoalKey || (previousGoalId !== undefined && next.goalId !== undefined && previousGoalId !== next.goalId))) isolateGoalReplacement(ctx);
 						// Journal the confirmed draft status, then stop tracking it
 						// locally (state.onboarding now carries the confirmed draft).
 						pi.appendEntry("smart-todo-onboarding", { draft: { ...d, status: "draft_confirmed", confirmation } });
@@ -3290,7 +3349,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (next !== old) {
 				// Seventh review 12: a goal change through a public op
 				// isolates the dispatch epoch exactly like goal_confirm.
-				if (old && goalKey(old) !== goalKey(next)) isolateGoalReplacement(ctx);
+				// #218-10 (B1e): goal identity too — a native init
+				// preserving prev.goalId can never regress (its ids are
+				// equal), while a replacement minting a new id isolates
+				// even when the goal text is unchanged.
+				if (old && (goalKey(old) !== goalKey(next) || (old.goalId !== undefined && next.goalId !== undefined && old.goalId !== next.goalId))) isolateGoalReplacement(ctx);
 				backoff = 1;
 				nextReminder = turn;
 				save(ctx, { ...next, pendingContext: origin === "user" || !old });
@@ -3497,6 +3560,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (!decision || !decisionOpen(decision)) return;
 			if (!judgeOn()) { threadJudgeBounded(ctx, decisionId, "judge disabled or budget exhausted"); return; }
 			const born = epoch;
+			// #218-10 (B1e): the goal identity at creation — the cancel
+			// callback below voids a judgement of a replaced goal.
+			const bornGoal = state ? goalKey(state) : "";
 			const obligationId = reuseObligationId ?? persistObligation(ctx, "thread", decisionId);
 			const enqueued = judging.queue.enqueue({
 				kind: "thread", tier: "fast", timeoutMs: settings.judgeTimeoutMs,
@@ -3588,6 +3654,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			void enqueued.then((outcome) => {
 				if (outcome.status === "ok") return;
 				finishObligation(ctx, obligationId, outcome);
+				// #218-10 (B1e): a cancelled/timed-out thread judgement
+				// of a REPLACED goal never re-bounds the new goal's
+				// thread: the obligation is settled above, the void is
+				// journalled, and the bounded retry (which would
+				// redispatch against the new state) is skipped.
+				if (generationLost(born, bornGoal)) { auditVoidedJudgement("thread", `thread:${decisionId}`, outcome.status); return; }
 				if (outcome.status === "timeout" || outcome.status === "cancelled") threadJudgeBounded(ctx, decisionId, `thread judge ${outcome.status}`);
 			}, () => {});
 		}
@@ -5519,6 +5591,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 			if (!judgeOn()) return deterministic(ctx, "judge off", last);
 			const born = epoch;
+			// #218-10 (B1e): the goal identity at dispatch — the late
+			// callback below voids a stop judgement of a replaced goal.
+			const bornGoal = state ? goalKey(state) : "";
 			const at: StopMark = { stop: ++stopSerial, human: humanSerial, continued: false, activeAtDispatch: active && !ctx.isIdle(), runSerialAtDispatch: runSerial };
 			/** The session settles and the owner is who it waits for. */
 			const ownerWaits = () => state !== undefined && (ownerPending(state) || ownerQuestion(last) !== undefined);
@@ -5641,6 +5716,15 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				}
 				void pending.then((outcome) => {
 					try {
+						// #218-10 (B1e): a late result of the REPLACED
+						// goal's stop judgement never lands or continues
+						// the new goal's session — settle the record
+						// stale and journal the void.
+						if (generationLost(born, bornGoal)) {
+							finishObligation(cx ?? ctx, obligationId, "stale");
+							auditVoidedJudgement("stop", "stop", outcome.status);
+							return;
+						}
 						lateStop(cx ?? ctx, outcome, at, obligationId);
 					} catch {
 						// A late judgement that cannot be applied is dropped.
