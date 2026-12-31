@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createWebCompat, buildSmartTodoAnswerText, buildSmartTodoStartText, parseSmartTodoAnswerText, createSmartTodoAttemptQuery, smartTodoAttemptStatusFromEntries, smartTodoAllowsNativeContinuation } from "./web-compat.ts";
+import { createWebCompat, buildSmartTodoAnswerText, buildSmartTodoStartText, parseSmartTodoAnswerText, createSmartTodoAttemptQuery, smartTodoAttemptStatusFromEntries, smartTodoAllowsNativeContinuation, createSmartTodoProposalDeliveryQuery } from "./web-compat.ts";
 
 function makeCompat(t, { commands = {}, goalState = null, goalRuntime, entries = [] } = {}) {
   const savedRunDir = process.env.OMP_WEB_HOST_RUN_DIR;
@@ -608,7 +608,6 @@ test("E3 queue: admission queueId survives the SDK response; removal by queueId 
 });
 
 test("E3 proposal delivery query reads details (SDK field), not data", () => {
-  const { createSmartTodoProposalDeliveryQuery } = require("./web-compat.ts");
   const query = createSmartTodoProposalDeliveryQuery({
     getEntries: () => [
       { type: "custom_message", customType: "smart-todo:goal-proposal", details: { proposalId: "prop-1", deliveredSeq: 42, deliveredAt: "2026-12-31T00:00:00Z" }, timestamp: "ignored" },

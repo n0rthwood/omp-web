@@ -835,7 +835,7 @@ test("E3 proposal: delivery identity rides in details with a send-time seq below
 	assert.equal(draft.proposal.proposalId, msg.details.proposalId);
 	assert.equal(draft.proposal.deliveredSeq, msg.details.deliveredSeq);
 	// The owner reply recorded after the send must carry a higher seq.
-	const replyId = await ownerInput(f, "确认，按这个计划开始");
+	await ownerInput(f, "确认，按这个计划开始");
 	const reply = f.entries.filter((e) => e.customType === "smart-todo-owner-input").at(-1)?.data.event;
 	assert.ok(reply.seq > msg.details.deliveredSeq, `owner seq ${reply.seq} > deliveredSeq ${msg.details.deliveredSeq}`);
 	await f.slash("confirm 确认，按这个计划开始");

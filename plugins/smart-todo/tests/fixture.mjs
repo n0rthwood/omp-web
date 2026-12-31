@@ -63,7 +63,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   const entries = [], events = {}, sent = [], widgets = [], statuses = [], notices = [], timers = new Map(), calls = [], questions = [];
   const answer = raw ? judge : legacyJudge(judge, { onJudgement: call => calls.push(call), onQuestion: q => questions.push(q) });
   const clock = { t: 1_000_000 };
-  const toolsByName = new Map(); let tool, command, id = 0, active = ["todo"], idle = true, registrations = 0;
+  const toolsByName = new Map(); let command, id = 0, active = ["todo"], idle = true, registrations = 0;
   const session = sessionId ?? `fixture-${++serial}`;
   let sessionName;
   const ctx = {
@@ -85,7 +85,7 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
   };
   const pi = reuse ?? {
     on(name, fn) { registrations++; events[name] = fn; },
-    registerTool(t) { registrations++; toolsByName.set(t.name, t); tool = t; if (!t.defaultInactive && !active.includes(t.name)) active.push(t.name); }, registerCommand(_, c) { registrations++; command = c; },
+    registerTool(t) { registrations++; toolsByName.set(t.name, t); if (!t.defaultInactive && !active.includes(t.name)) active.push(t.name); }, registerCommand(_, c) { registrations++; command = c; },
     getActiveTools: () => active, setActiveTools: async names => { active = names; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
     // Host acceptance simulation: a goal-proposal send is journalled as
