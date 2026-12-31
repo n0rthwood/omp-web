@@ -4838,12 +4838,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// final message is the durable id the receipt names.
 					if (fromHost && hostRunId && state.completion.summaryState === "requested") {
 						const accepted = hostAccepted(state, { attemptId: pendingCompletion.attemptId, runId: hostRunId, inputWatermark: state.versions.inputWatermark });
-						if (accepted.ok) { save(ctx, { ...accepted.state, revision: accepted.state.revision + 1 }); state = accepted.state; pendingCompletion = { ...pendingCompletion, runId: hostRunId }; }
+						// Round-4 P1 (#218): save() installs the state it
+						// persisted — keep it. Re-assigning the pre-save
+						// snapshot would put the OLD revision back in
+						// memory while the journal sits one higher, and
+						// the next ordinary mutation would dedupe against
+						// the binding entry and be lost on restart.
+						if (accepted.ok) { save(ctx, { ...accepted.state, revision: accepted.state.revision + 1 }); pendingCompletion = { ...pendingCompletion, runId: hostRunId }; }
 					} else if (fromHost && hostRunId && state.completion.summaryState === "waiting_ack" && !state.completion.runId) {
 						// Legacy binding without a persisted run identity:
 						// adopt the host's receipt identity before ack checks.
+						// Round-4 P1 (#218): save() installs the bound
+						// state (same content, revision bumped) — no
+						// re-assignment of the pre-save snapshot (see the
+						// hostAccepted binding above).
 						save(ctx, { ...state, completion: { ...state.completion, runId: hostRunId }, revision: state.revision + 1 });
-						state = { ...state, completion: { ...state.completion, runId: hostRunId } };
 						pendingCompletion = { ...pendingCompletion, runId: hostRunId };
 					}
 					let finalMessage: SummaryAckCandidate | undefined;
@@ -4888,8 +4897,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 							: recovered.action === "resend"
 								? { ...recovered.state, completion: { ...recovered.state.completion, deferredResend: true } }
 								: recovered.state;
+						// Round-4 P1 (#218): keep the state save()
+						// installs (the F6 pattern, 6d2dc60) — the
+						// journal entry sits at the bumped revision;
+						// re-assigning the pre-save `recoveredState`
+						// would restore the old revision and the next
+						// ordinary mutation would dedupe against this
+						// entry and be lost on restart.
 						save(ctx, { ...recoveredState, revision: Math.max(recoveredState.revision, persistedRevision ?? 0) + 1 });
-						state = recoveredState;
 						// Execute the recovery action through the live paths:
 						// an ack finalizes (native payload + t0 close); a resend
 						// actually re-dispatches the summary request. Saving a
@@ -6550,8 +6565,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 							const settled = bounded
 								? { ...terminated.state, completion: { ...terminated.state.completion, deferredResend: true } }
 								: terminated.state;
+							// Round-4 P1 (#218): keep the state save()
+							// installs (the F6 pattern, 6d2dc60) — do NOT
+							// re-assign the pre-save snapshot: the journal
+							// entry sits at revision N+1 while a restored
+							// `state = settled` would put revision N back in
+							// memory, and the next ordinary mutation (at
+							// N+1) would dedupe against the termination
+							// entry and be lost on restart — withdrawal
+							// could then dispatch a summary over unjudged
+							// work.
 							save(ctx, { ...settled, revision: settled.revision + 1 });
-							state = settled;
 							if (!bounded) pendingCompletion = undefined;
 							else {
 								currentRunId = undefined;
