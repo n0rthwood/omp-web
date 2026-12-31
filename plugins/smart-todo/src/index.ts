@@ -488,10 +488,34 @@ function targetsOf(text: string): TargetScan {
 			&& ((/[A-Za-z0-9._-]/.test(lower[beforeStart - 1]) && /[A-Za-z0-9._-]/.test(lower[beforeStart]))
 				|| (/[\u4e00-\u9fff]/.test(lower[beforeStart - 1]) && /[\u4e00-\u9fff]/.test(lower[beforeStart])));
 		const considered = cutInsideRun ? beforeRuns.slice(1) : beforeRuns;
-		for (const run of considered) {
-			// Round-3 P1 (#218): the run immediately before the cue is the
-			// name slot; it is classified with the adjacency rule.
-			if (preCueRunIsIdentifier(run[0], run === considered[considered.length - 1])) { classifiable = true; addRun(run[0], true); }
+		// Round-4 P1 (#218): name-slot acceptance spans the WHOLE
+		// enumeration group adjacent to the cue, not just the final run.
+		// Every run reachable from the final pre-cue run through an
+		// enumeration join — a pure junction (whitespace, 、 ， , or /)
+		// with separator words (和/与/及/或/and/or) acting as joins,
+		// never as members — is classified with the adjacency rule.
+		// "批准部署到 red、blue 环境" names TWO environments; classifying
+		// only the last run silently dropped "red", so the shared-verb
+		// gate matched a reply naming only "blue" against a two-env
+		// question. Runs before the group keep the non-adjacent
+		// classification; the both-unresolved fall-through is untouched.
+		const enumSepWord = /^(?:和|与|及|或|and|or)$/i;
+		let groupFrom = considered.length;
+		{
+			let nameSlot = considered.length - 1;
+			// Trailing separator words bridge the name to the cue.
+			while (nameSlot >= 0 && enumSepWord.test(considered[nameSlot][0])) nameSlot--;
+			groupFrom = nameSlot;
+			for (let i = nameSlot - 1; i >= 0; i--) {
+				const junction = before.slice(considered[i].index + considered[i][0].length, considered[i + 1].index);
+				if (!/^[\s、，,/]*$/.test(junction)) break;
+				if (enumSepWord.test(considered[i][0])) continue;
+				groupFrom = i;
+			}
+		}
+		for (let i = 0; i < considered.length; i++) {
+			const member = i >= groupFrom && !enumSepWord.test(considered[i][0]);
+			if (preCueRunIsIdentifier(considered[i][0], member)) { classifiable = true; addRun(considered[i][0], true); }
 		}
 		for (const run of after.matchAll(TARGET_RUN)) {
 			// The after window stays the permissive adder: a Latin run is
