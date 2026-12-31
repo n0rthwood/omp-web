@@ -360,6 +360,14 @@ export interface CompletionActionResult {
 	ok: boolean;
 	state: SmartTodoState;
 	reason?: string;
+	/** True when an ack was rejected as stale and the old summary was
+	 *  invalidated in its place (BLOCKER 8): `state.completion.
+	 *  summaryState` is then `none` with a fresh `completionVersion`,
+	 *  never `acked`. `ok: true` together with this flag means the ack
+	 *  path reached a terminal decision WITHOUT acknowledging — consumers
+	 *  must check `summaryState === "acked"` (or this flag) before acting
+	 *  on the result. */
+	staleAckInvalidated?: boolean;
 }
 
 /** Host confirmed the run/message was accepted (A.1 `requested ->
@@ -479,13 +487,56 @@ export function isSummaryAckFor(state: SmartTodoState, candidate: SummaryAckCand
 	return true;
 }
 
+/**
+ * Why an ack arriving NOW is stale (BLOCKER 8): the verification basis
+ * the summary was built on no longer holds. A met requirement whose
+ * verified record is no longer CURRENT — because `evidenceVersion` moved
+ * while the summary was in flight (a bare report bumps the evidence
+ * basis), or `goalVersion` / `requirementVersion` moved — means the
+ * summary text describes evidence the ledger no longer accepts, so the
+ * ack is stale. An OPEN (never-met) requirement is NOT staleness: the
+ * strict readiness gate in `requestSummary` never lets such a ledger
+ * reach `waiting_ack`, so only the evidence-currency dimension is
+ * revalidated here.
+ */
+function ackStalenessReason(state: SmartTodoState): string | undefined {
+	const verification = goalVerificationForState(state);
+	if (verification.unverifiedClaims.length > 0) {
+		return `verification basis is stale (${verification.unverifiedClaims.join(", ")}: a met requirement has no verified record current for goalVersion ${state.versions.goalVersion} / evidenceVersion ${state.versions.evidenceVersion})`;
+	}
+	return undefined;
+}
+
 /** Apply a validated ack (A.1 `waiting_ack -> acked`): clears the
  *  pending/failed exclusivity (`summaryFailed` false, `acknowledged` true)
  *  and records `summaryMessageId`. Refuses anything `isSummaryAckFor`
- *  rejects, so control remains untouched on refusal. */
+ *  rejects, so control remains untouched on refusal.
+ *
+ *  BLOCKER 8 — `isSummaryAckFor` is identity-only by design; this is
+ *  where the evidence is revalidated at ack time (see
+ *  `ackStalenessReason`). While the summary was in flight,
+ *  `evidenceVersion` can move or a bare report can invalidate the
+ *  verification the summary was built on. A stale ack is NOT applied:
+ *  the old summary is invalidated (summaryState back to `none` with a
+ *  fresh `completionVersion`, `staleAckInvalidated: true`) and the caller
+ *  must re-check the completion conditions before requesting a new
+ *  summary. The attempt is not counted against the budget — it delivered
+ *  its final text; the conditions changed, the attempt did not fail.
+ *  `ok: true` here means the ack path reached a terminal decision, NOT
+ *  that the completion is acked. */
 export function applySummaryAck(state: SmartTodoState, candidate: SummaryAckCandidate): CompletionActionResult {
 	if (!isSummaryAckFor(state, candidate)) {
 		return { ok: false, state, reason: "message is not the ack for the bound summary attempt" };
+	}
+	const stale = ackStalenessReason(state);
+	if (stale !== undefined) {
+		const invalidated = invalidateCompletion(state);
+		return {
+			ok: true,
+			state: invalidated.ok ? invalidated.state : state,
+			reason: `stale ack: ${stale}; the old summary is invalidated and the completion conditions must be re-checked`,
+			staleAckInvalidated: true,
+		};
 	}
 	const next = bind(state, {
 		type: "ack",
@@ -553,7 +604,14 @@ export function recoverSummaryAttempt(state: SmartTodoState, args: SummaryRecove
 			if (finalMessage && isSummaryAckFor(state, finalMessage)) {
 				const applied = applySummaryAck(state, finalMessage);
 				if (applied.ok) {
-					return { action: "ack", state: applied.state, reason: `host delivered the final text of attempt ${completion.attemptId}; acked after recovery`, ...identity };
+					return {
+						action: "ack",
+						state: applied.state,
+						reason: applied.staleAckInvalidated
+							? `stale ack during recovery: ${applied.reason}`
+							: `host delivered the final text of attempt ${completion.attemptId}; acked after recovery`,
+						...identity,
+					};
 				}
 			}
 			// Completed run without a valid final text: the attempt produced
@@ -655,6 +713,12 @@ export function buildNativeGoalCompletion(state: SmartTodoState, args: NativeGoa
 	const completion = state.completion;
 	if (completion.summaryState !== "acked" || completion.acknowledged !== true) return null;
 	if (!completion.completionId) return null;
+	// BLOCKER 8 safety net: never request native completion on a completion
+	// whose verification basis no longer holds. A stale ack is invalidated
+	// at apply time; this gate also catches an acked state whose evidence
+	// moved afterwards without an invalidation having landed (e.g. a missed
+	// counter-evidence path).
+	if (ackStalenessReason(state) !== undefined) return null;
 	const goalId = state.goal?.nativeGoalId ?? (state.goal?.source === "native" ? state.goalId : undefined);
 	if (!goalId) return null;
 	if ((args.alreadyCompleted ?? []).includes(completion.completionId)) return null;

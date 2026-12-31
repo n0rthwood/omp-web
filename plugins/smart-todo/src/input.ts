@@ -10,6 +10,9 @@
 // marks one event `withdrawn` and re-derives control from the remaining
 // applied+queued sequence — never by restoring a snapshot, and never by
 // touching budget/cycle counters, which are carried through verbatim.
+// A QUEUED resume is the one exception to queue-time effect (BLOCKER 11):
+// it lifts nothing until the host actually applies it, so withdrawing an
+// unrelated queued input can never resume early.
 
 import {
 	classifyInputControl,
@@ -530,12 +533,21 @@ function controlFromClassification(control: SmartTodoControl, classification: In
  * Re-derive control by replaying every non-withdrawn event (applied or
  * queued) in seq order from `baseControl`. Queued control inputs already
  * impose their barrier; normal inputs never change the mode.
+ *
+ * BLOCKER 11: a QUEUED resume is the exception — it is replayed only once
+ * the host has actually applied it. Replaying a queued resume would let
+ * the withdrawal of an unrelated queued input lift a pause early (the
+ * resume was never consumed, yet control flipped to active). Applied
+ * events and queued barrier inputs (pause / scope_uncertain / abort, and
+ * a queued goal change that pauses for onboarding) replay in both
+ * directions exactly as before.
  */
 export function deriveControl(state: InputLedgerState, events: readonly InputEvent[]): SmartTodoControl {
 	let control = state.baseControl ?? defaultActiveControl();
 	for (const event of bySeq(events)) {
 		if (event.state === "withdrawn") continue;
 		const classification = classifyInput(event.text, classificationContext(state, control));
+		if (event.state === "queued" && classification.kind === "resume") continue;
 		control = controlFromClassification(control, classification, event);
 	}
 	return control;

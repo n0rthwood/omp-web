@@ -27,6 +27,10 @@ import {
   RpcSubagentRegistry,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
+// The native-continuation arbiter must enforce the SAME auto-advance/cycle
+// budget the plugin scheduler enforces (BLOCKER 10), so the exhaustion
+// predicate comes from the plugin's own pure protocol module — no drift.
+import { cycleExhausted, type AutoAdvanceCycle } from "../../plugins/smart-todo/src/protocol";
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import type { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -728,10 +732,11 @@ export function smartTodoAttemptStatusFromEntries(entries: readonly unknown[], a
  *  from the native goal's enabled/active state — it has no Smart TODO
  *  view. The host therefore arbitrates at the only reachable seam: when
  *  the latest journalled Smart TODO state blocks execution (active
- *  onboarding draft, non-active control, disabled, terminal root, or a
- *  failed summary), the host pauses the native goal, which flips
- *  `enabled`/`status` so the SDK's own `continuationWanted()` gate
- *  suppresses the next continuation. No journalled state = no arbiter. */
+ *  onboarding draft, non-active control, disabled, terminal root, a
+ *  failed summary, or an exhausted auto-advance/cycle budget), the host
+ *  pauses the native goal, which flips `enabled`/`status` so the SDK's own
+ *  `continuationWanted()` gate suppresses the next continuation. No
+ *  journalled state = no arbiter. */
 const SMART_TODO_ACTIVE_DRAFT_STATUSES: Record<string, true> = {
   draft_grounding: true, draft_clarifying: true, draft_planning: true,
   draft_review: true, draft_publishing: true, draft_proposed: true, draft_blocked: true,
@@ -757,11 +762,18 @@ export function smartTodoAllowsNativeContinuation(entries: readonly unknown[]): 
     }
   }
   if (!state || typeof state !== "object") return true;
-  const st = state as { disabled?: unknown; onboarding?: { status?: unknown } | null; control?: { mode?: unknown }; nodes?: Array<{ id?: unknown; status?: unknown }>; completion?: { summaryFailed?: unknown } };
+  const st = state as { disabled?: unknown; onboarding?: { status?: unknown } | null; control?: { mode?: unknown }; nodes?: Array<{ id?: unknown; status?: unknown }>; completion?: { summaryFailed?: unknown }; cycle?: unknown };
   if (st.disabled === true) return false;
   if (st.onboarding && typeof st.onboarding.status === "string" && SMART_TODO_ACTIVE_DRAFT_STATUSES[st.onboarding.status]) return false;
   if (st.control && typeof st.control.mode === "string" && st.control.mode !== "active") return false;
   if (st.completion?.summaryFailed === true) return false;
+  // BLOCKER 10: the plugin scheduler refuses to auto-advance once the cycle
+  // budget is exhausted (evaluateGates / cycleExhausted). Native
+  // continuation is the host's own auto-advance and must obey the same
+  // budget, or an exhausted plugin budget would still wake the goal. The
+  // journal is untyped: only a real cycle object participates, and a
+  // missing/garbage cycle never blocks.
+  if (st.cycle && typeof st.cycle === "object" && cycleExhausted(st.cycle as AutoAdvanceCycle)) return false;
   const root = (st.nodes ?? []).find((n) => n.id === "t0");
   if (root && (root.status === "completed" || root.status === "dropped")) return false;
   return true;
