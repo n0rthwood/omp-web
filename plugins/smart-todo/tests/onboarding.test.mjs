@@ -428,7 +428,7 @@ test("case 0c: review is required before propose; changes_requested cycles; fail
 	const skipNoOwner = P.goalPropose(d, { proposalId: "p", messageId: "m", proposalSeq: 4, sessionId: S1, branchId: B1, skipReview: true }, agentCtx(5, "t5"));
 	assert.equal(skipNoOwner.ok, false);
 	assert.equal(skipNoOwner.blocked, true);
-	const skip = P.goalPropose(d, { proposalId: "p5", messageId: "m5", proposalSeq: 4, sessionId: S1, branchId: B1, skipReview: true }, ownerCtx(5, "in-5", "不用 review，直接发"));
+	const skip = P.goalPropose(d, { proposalId: "p5", messageId: "m5", proposalSeq: 4, sessionId: S1, branchId: B1, skipReview: true }, ownerCtx(5, "in-5", "不用 review，直接发", { draftId: "gdV", draftVersion: d.draftVersion }));
 	assert.ok(skip.ok, skip.error);
 	assert.equal(skip.draft.status, "draft_publishing");
 	// changes_requested -> planning; the old verdict does not authorize propose
@@ -493,9 +493,12 @@ test("case 0c-skip: skipReview requires an explicit skip-review intent bound to 
 	assert.equal(agentSkip.ok, false);
 	assert.equal(agentSkip.blocked, true);
 
-	// An explicit skip-review instruction is accepted (message events).
+	// An explicit skip-review instruction is accepted (message events) —
+	// but only when the event carries the full current-draft binding
+	// (Seventh BLOCKER 2: the host records that binding when the owner
+	// event is captured).
 	for (const text of ["不用审查，直接开始", "跳过计划审查", "skip the plan review", "直接发送"]) {
-		const r = P.goalPropose(d, { ...args, proposalId: `pS-${text.length}` }, ownerCtx(5, `in-5-${text.length}`, text));
+		const r = P.goalPropose(d, { ...args, proposalId: `pS-${text.length}` }, ownerCtx(5, `in-5-${text.length}`, text, { draftId: d.draftId, draftVersion: d.draftVersion }));
 		assert.ok(r.ok, `${text}: ${r.error}`);
 		assert.equal(r.draft.status, "draft_publishing");
 	}
@@ -541,6 +544,22 @@ test("case 0c-skip: skipReview requires an explicit skip-review intent bound to 
 	// Current binding is accepted.
 	const msgBound = P.goalPropose(d, { ...args, proposalId: "pS-bound" }, ownerCtx(15, "in-15", "不用审查，直接开始", { draftId: "gdS", draftVersion: d.draftVersion }));
 	assert.ok(msgBound.ok, msgBound.error);
+
+	// Seventh BLOCKER 2: an UNBOUND natural-language skip event pins
+	// nothing — absence rejects instead of authorizing the skip.
+	const msgUnbound = P.goalPropose(d, { ...args, proposalId: "pS-unbound" }, ownerCtx(16, "in-16", "跳过审查，直接开始"));
+	assert.equal(msgUnbound.ok, false, "an unbound skip event must reject");
+	assert.equal(msgUnbound.blocked, true);
+	assert.match(msgUnbound.error, /绑定当前草案/);
+	// A partial binding (only one of the two fields) is equally inert.
+	const msgPartialId = P.goalPropose(d, { ...args, proposalId: "pS-partial" }, ownerCtx(17, "in-17", "跳过审查", { draftId: "gdS" }));
+	assert.equal(msgPartialId.ok, false);
+	assert.equal(msgPartialId.blocked, true);
+	assert.match(msgPartialId.error, /绑定当前草案/);
+	const msgPartialVersion = P.goalPropose(d, { ...args, proposalId: "pS-partial-v" }, ownerCtx(18, "in-18", "跳过审查", { draftVersion: d.draftVersion }));
+	assert.equal(msgPartialVersion.ok, false);
+	assert.equal(msgPartialVersion.blocked, true);
+	assert.match(msgPartialVersion.error, /绑定当前草案/);
 });
 
 test("case 0c-skip: isSkipReviewIntent unit — markers need affirmative, non-question skip wording", () => {

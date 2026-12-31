@@ -192,8 +192,9 @@ function baseAudit(op: OnboardingOp, ctx: OpContext, detail: string, extra?: Par
  *  with a stable inputEventId and a positive authority seq. An agent-origin
  *  call can never satisfy this. Owner evidence alone is NOT enough for the
  *  propose skipReview path: it additionally requires an explicit
- *  skip-review intent bound to the current draft (ownerSkipReviewRejection,
- *  Review6 BLOCKER 3). */
+ *  skip-review intent bound to the current draft on EVERY path, UI and
+ *  natural language alike (ownerSkipReviewRejection, Review6 BLOCKER 3 /
+ *  Seventh BLOCKER 2: an unbound event rejects). */
 export function hasOwnerEvidence(ctx: OpContext): boolean {
 	const ev = ctx.ownerEvent;
 	return ctx.origin === "owner" && !!ev && ev.state === "applied" && nonEmpty(ev.inputEventId) && Number.isFinite(ev.seq) && ev.seq > 0;
@@ -601,7 +602,9 @@ export function reviewCurrentAndPassed(draft: SmartTodoGoalDraft): boolean {
  *  goal_confirm, goal_cancel, goal_revise, promote and off never authorize
  *  skipping the review, whatever their recorded text says. The host must
  *  record skip-review UI events with this uiOp plus the draftId/draftVersion
- *  they were captured for. */
+ *  they were captured for. Natural-language owner events need the same
+ *  draftId/draftVersion binding to authorize a skip (Seventh BLOCKER 2: an
+ *  unbound natural-language skip event rejects). */
 export const SKIP_REVIEW_UI_OP = "goal_skip_review";
 
 // Explicit "skip the plan review" markers. Mirrors isGoalStartIntent: an
@@ -627,17 +630,18 @@ export function isSkipReviewIntent(text: string | undefined): boolean {
 	return true;
 }
 
-/** Review6 BLOCKER 3: the skip-review authority must be an explicit owner
- *  instruction bound to the CURRENT draft. Returns the rejection reason, or
- *  null when the cited owner event authorizes the skip. Any other applied
- *  owner event (the original goal-start message, an answer, a
- *  confirm/cancel/start UI event) is authority for nothing here.
- *
- *  Limitation: the pure draft shape carries no creation-event seq, so
- *  "recorded strictly after draft creation" ordering cannot be enforced
- *  inside this module; the draftId/draftVersion bindings below are the
- *  available anchor, and the host records skip events bound to the current
- *  draft so a stale event pins to nothing. */
+/** Review6 BLOCKER 3 + Seventh BLOCKER 2: the skip-review authority must be
+ *  an explicit owner instruction bound to the CURRENT draft — on EVERY path,
+ *  UI events and natural-language events alike. The cited owner event must
+ *  carry BOTH draftId and draftVersion matching the current draft; an absent
+ *  or partial binding pins nothing and rejects, so a natural-language
+ *  "跳过审查" recorded for draft A can never skip the review of a later
+ *  draft B. Any other applied owner event (the original goal-start message,
+ *  an answer, a confirm/cancel/start UI event) is authority for nothing
+ *  here. The host (index.ts) records every owner event with the
+ *  draftId/draftVersion it was captured for; strict "recorded strictly after
+ *  draft creation" ordering stays a host concern the pure draft shape
+ *  cannot express. */
 export function ownerSkipReviewRejection(prev: SmartTodoGoalDraft, ctx: OpContext): string | null {
 	const ev = ctx.ownerEvent;
 	if (!hasOwnerEvidence(ctx) || !ev) return "显式跳过 review 需要 owner 的明确跳过指令（applied owner 事件）";
@@ -650,8 +654,15 @@ export function ownerSkipReviewRejection(prev: SmartTodoGoalDraft, ctx: OpContex
 		return null;
 	}
 	if (!isSkipReviewIntent(ev.text)) return "跳过 review 需要 owner 文本中的明确跳过意图；启动消息/回答/无关消息不能授权跳过审查";
+	// A recorded binding pins the event to one draft revision: a binding
+	// that names another draft or an older version is stale authority.
 	if (ev.draftId !== undefined && ev.draftId !== prev.draftId) return `owner 跳过事件绑定的是其他草案（${ev.draftId} ≠ ${prev.draftId}）`;
 	if (ev.draftVersion !== undefined && ev.draftVersion !== prev.draftVersion) return `owner 跳过事件绑定的是旧版本（v${ev.draftVersion} ≠ v${prev.draftVersion}）`;
+	// Seventh BLOCKER 2: absence is a rejection, never a wildcard. Every
+	// path — natural language included — requires the full binding, so a
+	// skip instruction recorded for one draft/version authorizes nothing
+	// else. The host attaches the binding when the owner event is recorded.
+	if (ev.draftId === undefined || ev.draftVersion === undefined) return `owner 跳过事件必须绑定当前草案（${prev.draftId} v${prev.draftVersion}）；未绑定完整草案的事件不授权跳过审查`;
 	return null;
 }
 

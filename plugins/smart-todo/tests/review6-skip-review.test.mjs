@@ -8,8 +8,9 @@
 //    intent. Reusing the initial goal-start message (or any answer,
 //    confirmation or unrelated applied event) must NOT authorize the skip.
 //  - A text owner event is skip authority only when its text actually
-//    requests skipping the review (isSkipReviewIntent), and a recorded
-//    draftId/draftVersion binding must match the current draft.
+//    requests skipping the review (isSkipReviewIntent), AND it carries a
+//    full draftId+draftVersion binding matching the current draft: an
+//    absent or partial binding rejects on every path (Seventh BLOCKER 2).
 //  - A UI event is authority only for its own operation: only the
 //    authenticated `goal_skip_review` op counts, bound to the exact current
 //    draftId AND draftVersion. goal_start/goal_confirm/... UI events never
@@ -136,7 +137,9 @@ test("skipReview: an explicit owner skip instruction is accepted; the proposal b
 	];
 	for (const text of accepted) {
 		const draft = plannedDraft();
-		const r = P.goalPropose(draft, proposeParams(), ownerCtx(5, "in-5", text));
+		// Seventh BLOCKER 2: the event carries the full current-draft
+		// binding the host records when the owner instruction arrives.
+		const r = P.goalPropose(draft, proposeParams(), ownerCtx(5, "in-5", text, { draftId: draft.draftId, draftVersion: draft.draftVersion }));
 		assert.ok(r.ok, `"${text}" must authorize the skip: ${r.error}`);
 		assert.equal(r.draft.status, "draft_publishing");
 		assert.equal(r.draft.proposal.proposalId, "p-skip");
@@ -159,6 +162,19 @@ test("skipReview: text-event draft bindings must match the current draft", () =>
 	assert.equal(oldVersion.ok, false);
 	assert.match(oldVersion.error, /旧版本/);
 	assert.equal(oldVersion.draft.proposal, undefined);
+	// Seventh BLOCKER 2: absence is a rejection, never a wildcard — an
+	// unbound or partially bound text event pins nothing.
+	const unbound = P.goalPropose(draft, proposeParams(), ownerCtx(5, "in-5", skipText));
+	assert.equal(unbound.ok, false, "an unbound skip event must reject");
+	assert.equal(unbound.blocked, true);
+	assert.match(unbound.error, /绑定当前草案/);
+	assert.equal(unbound.draft.proposal, undefined);
+	const partialId = P.goalPropose(draft, proposeParams(), ownerCtx(5, "in-5", skipText, { draftId: draft.draftId }));
+	assert.equal(partialId.ok, false, "a draftId-only binding must reject");
+	assert.match(partialId.error, /绑定当前草案/);
+	const partialVersion = P.goalPropose(draft, proposeParams(), ownerCtx(5, "in-5", skipText, { draftVersion: draft.draftVersion }));
+	assert.equal(partialVersion.ok, false, "a draftVersion-only binding must reject");
+	assert.match(partialVersion.error, /绑定当前草案/);
 	// A binding that matches the current draft is accepted.
 	const current = P.goalPropose(draft, proposeParams(), ownerCtx(5, "in-5", skipText, { draftId: draft.draftId, draftVersion: draft.draftVersion }));
 	assert.ok(current.ok, current.error);
