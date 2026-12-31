@@ -1,3 +1,12 @@
+omp-web (0.5.92) jammy; urgency=medium
+
+  * Session host: recover wait-tool end identity from oversized
+    tool_execution_end frames (#222) — the tap's 1 KiB size gate skipped
+    wait ends carrying the subagent report, so every wait of a long run
+    stacked as a stuck timer in the UI.
+
+ -- JoySort Release Bot <release@joysort.cc>  Thu, 31 Dec 2026 00:00:00 +0000
+
 omp-web (0.5.91) jammy; urgency=medium
 
   * Smart TODO v2 vision guardian: protocol/state v3, session-host integration,
