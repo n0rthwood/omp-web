@@ -1110,6 +1110,19 @@ function followUpParent(state: SmartTodoState, nodeId: string, limits: Limits): 
 	return undefined;
 }
 
+/** R5 placement for follow-up work (harvested report candidates, verdict
+ *  gaps): when the source is closed (completed/dropped), reopen the closed
+ *  source chain (root excluded) and invalidate the stale verification /
+ *  completion basis instead of silently bubbling past the closure — new
+ *  work reopens its parent, mirroring an explicit add under a closed
+ *  parent. A closed goal (terminal root) takes no new work: undefined
+ *  without reopening. */
+function followUpParentReopen(next: SmartTodoState, nodeId: string, limits: Limits, seq: number): string | undefined {
+	if (isTerminal(next.nodes[0].status)) return undefined;
+	if (reopenChain(next, nodeId, seq)) invalidateForReopen(next, seq);
+	return followUpParent(next, nodeId, limits);
+}
+
 // ---------------------------------------------------------------------------
 // isState
 // ---------------------------------------------------------------------------
@@ -3085,15 +3098,22 @@ function storeReport(prev: SmartTodoState, nodeId: string, report: SmartTodoRepo
 	const node = findNode(draft, nodeId) as SmartTodoNode;
 	node.report = report;
 	node.updatedSeq = seq;
-	// Caveats and discoveries are tracked work until someone judges them away.
-	const parentId = followUpParent(draft, nodeId, limits);
 	const created: string[] = [];
 	let skipped = 0;
 	// An incomplete (head-only) report is stored as it is: its follow-up work
 	// is harvested when the full report is filed.
 	// Neither is the output of a failed or cancelled run.
 	const harvest = !report.incomplete && !report.failed;
-	if (parentId === undefined && harvest) skipped = report.caveats.length + report.discoveries.length;
+	// Caveats and discoveries are tracked work until someone judges them away.
+	// R5: work harvested from a closed source reopens the closed source chain
+	// (root excluded) and invalidates the stale verification/completion basis,
+	// so candidates land under the reopened source instead of silently
+	// bubbling past its closure. A bare report (nothing to harvest) leaves the
+	// closure intact and stays flagged as an unhandled report on the closed
+	// node. A closed goal takes no new work: no reopen, candidates skipped.
+	const hasHarvest = harvest && report.caveats.length + report.discoveries.length > 0;
+	const parentId = hasHarvest ? followUpParentReopen(draft, nodeId, limits, seq) : undefined;
+	if (parentId === undefined && hasHarvest) skipped = report.caveats.length + report.discoveries.length;
 	if (parentId !== undefined && harvest) {
 		const titles = new Set(draft.nodes.map((n) => normalizeKey(n.title)));
 		const items = [
@@ -3262,6 +3282,12 @@ function applyGap(ctx: VerdictContext, raw: unknown, label: string, defaultParen
 		// The judge's explicit parentId wins; the default is only a fallback.
 		const parentId = spec.parentId !== undefined ? (ctx.refs.get(spec.parentId) ?? spec.parentId) : defaultParentId;
 		if (parentId === undefined) fail(isTerminal(ctx.next.nodes[0].status) ? "the goal is closed" : "no open parent");
+		// R5: work landing under a closed level reopens the closed chain (root
+		// excluded) and invalidates the stale verification/completion basis —
+		// the same way an explicit add under a closed parent does. The default
+		// parent was already reopened by its caller; this covers a judge-named
+		// closed parent. A closed goal takes no new work.
+		if (!isTerminal(ctx.next.nodes[0].status) && reopenChain(ctx.next, parentId, ctx.seq)) invalidateForReopen(ctx.next, ctx.seq);
 		const error = parentError(ctx.next, parentId, ctx.limits, true);
 		if (error) fail(error);
 		const key = normalizeKey(spec.title);
@@ -3477,7 +3503,11 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 		ownerItems.forEach((item) => storeProvisional(ctx, "acceptance", node.id, "decision", decisionKey(isPlainObject(item) ? item : {}), item));
 		return `provisional: ${gaps.length} gap${gaps.length === 1 ? "" : "s"} held${method}`;
 	}
-	const parentId = followUpParent(next, node.id, ctx.limits);
+	// R5: gaps proposed against a closed subject reopen the closed source
+	// chain (root excluded) and invalidate the stale verification/completion
+	// basis, so the proposed work lands under the reopened subject instead of
+	// silently bubbling past its closure. A closed goal takes no new work.
+	const parentId = gaps.length > 0 ? followUpParentReopen(next, node.id, ctx.limits, seq) : undefined;
 	let created = 0;
 	gaps.forEach((gap, index) => {
 		if (applyGap(ctx, gap, `${label} gap ${index + 1}`, parentId)) created += 1;

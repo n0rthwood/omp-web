@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	applyReport,
 	applyVerdict,
 	completionBlockers,
 	goalVerificationForState,
@@ -185,6 +186,83 @@ test("R5: adding under a completed leaf invalidates an acked completion", () => 
 	assert.equal(added.completion.summaryState, "none");
 	assert.equal(added.completion.acknowledged, false);
 	assert.equal(added.control.mode, "active");
+});
+
+test("R5: a report harvested from a completed node reopens the chain and invalidates verification", () => {
+	let state = tree();
+	state = agent(state, { op: "done", id: "t1.1", evidence: "ran" });
+	state = agent(state, { op: "done", id: "t1.2", evidence: "ran" });
+	assert.equal(node(state, "t1").status, "completed");
+	state = agent(state, { op: "done", id: "t2", evidence: "ran" });
+	let before = agent(state, { op: "req_met", id: "R1", evidence: "measured", nodes: ["t1.1"] });
+	before = agent(before, { op: "req_met", id: "R2", evidence: "parity", nodes: ["t2"] });
+	before = agent(before, { op: "verification", ...verifiedParams(before, "R1") });
+	before = agent(before, { op: "verification", ...verifiedParams(before, "R2") });
+	assert.equal(goalVerificationForState(before).state, "satisfied");
+	const late = applyReport(before, "t1.1", { result: "late finding", evidence: "bench.log", method: "rerun", caveats: ["stability not re-measured"] }, LIMITS);
+	checked(late.state);
+	assert.equal(node(late.state, "t1.1").status, "pending", "the completed source reopens");
+	assert.equal(node(late.state, "t1").status, "pending", "the closed ancestor chain reopens too");
+	assert.equal(late.candidates.length, 1);
+	assert.equal(node(late.state, late.candidates[0]).parentId, "t1.1");
+	assert.ok(late.state.versions.evidenceVersion > before.versions.evidenceVersion, "the harvest stales the verification basis");
+	assert.ok(late.state.verifications.every((v) => v.validForEvidenceVersion < late.state.versions.evidenceVersion));
+	assert.notEqual(goalVerificationForState(late.state).state, "satisfied");
+});
+
+test("R5: a not-achieved verdict against a completed subject reopens it and proposes the gap under it", () => {
+	let state = tree();
+	state = agent(state, { op: "done", id: "t1.1", evidence: "ran" });
+	state = agent(state, { op: "done", id: "t1.2", evidence: "ran" });
+	assert.equal(node(state, "t1").status, "completed");
+	const out = verdict(state, "acceptance", {
+		achieved: false, reasoning: "late audit found drift",
+		gaps: [{ title: "Re-measure with a warm cache", purpose: "Cold-start numbers mislead" }],
+	}, { subject: "t1" });
+	checked(out.state);
+	assert.equal(node(out.state, "t1").status, "pending", "the completed subject reopens");
+	const gap = out.state.nodes.find((n) => n.status === "proposed" && n.origin === "judge");
+	assert.ok(gap, "the gap is proposed");
+	assert.equal(gap.parentId, "t1");
+	assert.match(out.applied.join("\n"), /proposed t1\.3 under t1/);
+	assert.deepEqual(out.dropped, []);
+});
+
+test("R5: a judge gap explicitly named under a closed node reopens it instead of being refused", () => {
+	let state = tree();
+	state = agent(state, { op: "done", id: "t2", evidence: "ran" });
+	const out = verdict(state, "stop", {
+		verdict: "continue", reasoning: "parity follow-up",
+		gaps: [{ title: "Re-run parity on more frames", purpose: "The sample is too small", parentId: "t2" }],
+	}, {});
+	checked(out.state);
+	assert.equal(node(out.state, "t2").status, "pending", "the explicitly named closed parent reopens");
+	const gap = out.state.nodes.find((n) => n.status === "proposed");
+	assert.ok(gap);
+	assert.equal(gap.parentId, "t2");
+	assert.deepEqual(out.dropped, [], JSON.stringify(out.dropped));
+});
+
+test("R5: a bare report on a completed node does not reopen it and stays an unhandled report", () => {
+	let state = tree();
+	state = agent(state, { op: "done", id: "t2", evidence: "ran" });
+	const bare = applyReport(state, "t2", { result: "new finding", evidence: "rerun.log", method: "reran" }, LIMITS);
+	checked(bare.state);
+	assert.equal(node(bare.state, "t2").status, "completed", "nothing to harvest: the closure stays");
+	assert.deepEqual(bare.candidates, []);
+	assert.ok(completionBlockers(bare.state).some((line) => line.includes("arrived after the node was completed")));
+});
+
+test("R5: verdict gaps against a closed goal are dropped without reopening anything", () => {
+	const base = tree();
+	const closed = syncGoal(base, { id: "goal-1", objective: base.goal.text, status: "complete" });
+	const out = verdict(closed, "acceptance", {
+		achieved: false, reasoning: "too late",
+		gaps: [{ title: "One more measurement", purpose: "The sample size is thin" }],
+	}, { subject: "t1" });
+	checked(out.state);
+	assert.deepEqual(out.dropped, ["acceptance t1 gap 1: the goal is closed"]);
+	assert.equal(node(out.state, "t1").status, "pending", "a closed goal reopens nothing");
 });
 
 test("R4/R5: the root t0 never auto-closes and still needs verification plus ack", () => {

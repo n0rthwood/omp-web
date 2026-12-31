@@ -355,17 +355,19 @@ test("invariant: requirement ids are never reused and node ids are never recycle
 test("invariant: done is rejected while any descendant is open, including candidate and proposed", () => {
 	let state = tree();
 	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.1 \(pending\), t1\.2 \(pending\)/);
-	// A caveat filed on the closed child lands under the still-open parent.
+	// A caveat filed on the closed child reopens it (R5) and lands under it.
 	state = agent(state, { op: "done", id: "t1.1", evidence: "ran" });
 	state = applyReport(state, "t1.1", { result: "ok", caveats: ["only a 60 s run"] }, LIMITS).state;
-	assert.equal(node(state, "t1.3").status, "candidate");
-	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.2 \(pending\), t1\.3 \(candidate\)/);
-	state = verdict(state, "triage", { items: [{ id: "t1.3", verdict: "required", purpose: "stability" }], reasoning: "r" }).state;
-	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.2 \(pending\), t1\.3 \(proposed\)/);
+	assert.equal(node(state, "t1.1").status, "pending", "the harvest reopens the closed child");
+	assert.equal(node(state, "t1.1.1").status, "candidate");
+	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.1 \(pending\), t1\.1\.1 \(candidate\), t1\.2 \(pending\)/);
+	state = verdict(state, "triage", { items: [{ id: "t1.1.1", verdict: "required", purpose: "stability" }], reasoning: "r" }).state;
+	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.1 \(pending\), t1\.1\.1 \(proposed\), t1\.2 \(pending\)/);
 	state = agent(state, { op: "done", id: "t1.2", evidence: "ran" });
-	state = agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: false, reason: "covered by the soak test" }] });
-	// Rejecting the last open descendant leaves every child terminal:
-	// the parent auto-closes deterministically (R4), no `done` needed.
+	state = agent(state, { op: "decide", decisions: [{ id: "t1.1.1", accept: false, reason: "covered by the soak test" }] });
+	// Rejecting the last open descendant leaves every child terminal: the
+	// reopened child and the parent auto-close deterministically (R4), no
+	// `done` needed.
 	assert.equal(node(checked(state), "t1").status, "completed");
 	assert.match(node(state, "t1").evidence, /all children closed/);
 });
@@ -566,15 +568,19 @@ test("applyReport keeps as many candidates as the node cap allows and never thro
 	assert.equal(node(full.state, "t1.1").report.caveats.length, 3, "the report itself is always kept");
 });
 
-test("applyReport on closed levels bubbles candidates up, and skips them once the goal is closed", () => {
+test("applyReport on a closed source reopens the chain for its harvest, and skips work once the goal is closed", () => {
 	let state = tree();
 	state = agent(state, { op: "drop", id: "t1", rationale: "abandoned" });
 	const late = applyReport(state, "t1.1", { result: "r", caveats: ["late finding"] }, LIMITS);
-	assert.equal(node(late.state, late.candidates[0]).parentId, "t0");
+	assert.equal(node(late.state, "t1.1").status, "pending", "the closed source reopens for its harvest");
+	assert.equal(node(late.state, "t1").status, "pending", "the closed ancestor chain reopens too");
+	assert.equal(node(late.state, late.candidates[0]).parentId, "t1.1");
+	assert.equal(node(late.state, late.candidates[0]).sourceNodeId, "t1.1");
 	const closed = syncGoal(state, { id: "goal-1", objective: state.goal.text, status: "complete" });
 	const after = applyReport(closed, "t1.1", { result: "r", caveats: ["too late"] }, LIMITS);
 	assert.deepEqual(after.candidates, []);
 	assert.equal(node(after.state, "t1.1").report.result, "r");
+	assert.equal(node(after.state, "t1.1").status, "dropped", "a closed goal takes no new work: no reopen");
 });
 
 test("registerDispatch tracks an unbound dispatch under parentId, the focus, or the root", () => {

@@ -445,7 +445,7 @@ interface SmartTodoReconcile {
 
 - **R3 verdict 结论关闭节点**：acceptance `achieved`（无 gaps/owner 问题、非 provisional）关闭 subject 节点；stop `done` 在无 gaps、无 owner 问题且带 subject 时同样关闭 subject（root、未决、open descendants、ownerCheck 未满足时拒绝）。其他 verdict 种类（triage `not_required` 丢弃、plan/ledger）无节点完成结论，不关闭节点。verdict card 仍照常通知模型。
 - **R4 子全关则父关**：非 root 节点在所有子节点均为终态（completed/dropped）、自身已决（pending/in_progress/blocked）、且自身及后代无 pending/running obligation、无 open owner decision 时，自动置 `completed` 并写入派生证据（`all children closed: …`），由深到浅级联。root `t0` 永不自动关闭：仍需逐项目标验证 + acked summary。
-- **R5 新/重开子任务重开父链**：在已关闭父节点下 `add`（含 verdict/report 报告路径之外的显式添加）或 `reopen` 一个节点时，自动重开其祖先链（root 除外），并使依赖旧证据的验证失效（`evidenceVersion` 递增）、清除 acked completion 并把 completed control 重置为 active。显式 `done` 保持可用，在已自动关闭节点上调用是幂等刷新证据。
+- **R5 新/重开子任务重开父链**：在已关闭父节点下 `add`、`reopen` 一个节点，或 verdict gap / report harvest（caveats、discoveries、gap 提案）在已关闭节点（或其祖先链）下创建新工作时，自动重开相应已关闭源节点链（root 除外），并使依赖旧证据的验证失效（`evidenceVersion` 递增）、清除 acked completion 并把 completed control 重置为 active。没有可收割内容的裸报告不重开（仍按“关闭后到达的未处理报告”计入完成门禁）；已关闭的 goal（root 关闭）不接受新工作、也不重开。显式 `done` 保持可用，在已自动关闭节点上调用是幂等刷新证据。
 
 这取代旧约定“父层需要自己的 `done` 或 acceptance 才关闭”：父层关闭是代码校验的结果，模型 `done` 只剩叶子/显式关闭与证据刷新。
 
