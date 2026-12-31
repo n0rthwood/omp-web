@@ -2234,9 +2234,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 
 		/** Plan review: an independent judge checks the initial plan's structure
 		 *  (root whyHere, follow-ups filed under their source, duplicates,
-		 *  dependencies) before execution. Records a `plan` verdict only. */
-		function enqueuePlanReview(ctx: ExtensionContext) {
-			if (!state || !judgeOn() || !enabled() || state.nodes.length <= 1) return;
+		 *  dependencies) before execution. Records a `plan` verdict only.
+		 *  Round-7 P2 (#218): returns the ENQUEUE RECEIPT — false on every
+		 *  silent bail (no state, judging off, budget exhausted, a single
+		 *  node), true only when a job entered the queue. Callers that
+		 *  record a dedupe entry for a live dispatch MUST consult it. */
+		function enqueuePlanReview(ctx: ExtensionContext): boolean {
+			if (!state || !judgeOn() || !enabled() || state.nodes.length <= 1) return false;
 			const born = epoch;
 			let bound: ReturnType<typeof bindDependencies>;
 			void judging.queue.enqueue({
@@ -2249,6 +2253,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					landAndAnnounce(cx ?? ctx, "plan", result, {});
 				},
 			});
+			return true;
 		}
 
 		/** Seventh review 13 (A.7): a draft plan review that times out,
@@ -3238,7 +3243,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// the current queue generation — a queue-preserving rebuild
 			// (compaction) must not enqueue it a second time (the queue
 			// has no dedupe). The set dies with the generation.
-			enqueuedObligationIds.add(ob.id);
+			// Round-7 P2 (#218): the entry is recorded ONLY on an actual
+			// enqueue receipt — every dispatch below can return normally
+			// without a job (judging off, budget exhausted, an
+			// undispatchable subject), and the refill path
+			// (session_stop → refillPersist → dispatchRefill) carries NO
+			// judgeOn() gate: an id recorded without a live job would
+			// strand the pending record in the set for the whole queue
+			// generation (dispatchPendingObligations skips it forever).
 			if (ob.kind === "thread") {
 				// Seventh review 5: a restored thread record is live work —
 				// the judgement that would classify the owner's reply was
@@ -3249,13 +3261,24 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// do; a waiting_owner thread with no reply waits for the
 				// owner, not for a judge.
 				const decision = state?.decisions.find((d) => d.id === ob.subjectId);
-				if (decision && decisionOpen(decision) && decision.thread.some((m) => m.role === "owner" && m.text.trim() !== "")) runThreadJudge(ctx, ob.subjectId, ob.id);
+				// runThreadJudge returning false means no job was
+				// enqueued (judging off here): threadJudgeBounded leaves
+				// the record PENDING — it rewrites the decision, never
+				// the obligation — so the id stays out of the set and
+				// dispatchPendingObligations can redispatch it once
+				// judging recovers.
+				if (decision && decisionOpen(decision) && decision.thread.some((m) => m.role === "owner" && m.text.trim() !== "") && runThreadJudge(ctx, ob.subjectId, ob.id)) enqueuedObligationIds.add(ob.id);
 				return;
 			}
-			if (ob.kind === "ledger") void judging.queue.enqueue(ledgerJob(ctx, ledgerOwnerForObligation(ob)));
-			else if (ob.kind === "plan") enqueuePlanReview(ctx);
-			else if (ob.kind === "triage") enqueueReportJudges(ctx, ob.subjectId, extra.candidates?.length ? extra.candidates : state?.nodes.filter((n) => n.status === "candidate").map((n) => n.id) ?? [], "triage");
-			else if (ob.kind === "acceptance") enqueueReportJudges(ctx, ob.subjectId, [], "acceptance");
+			if (ob.kind === "ledger") {
+				// judge-queue's enqueue() always takes the job: the call
+				// itself IS the receipt.
+				void judging.queue.enqueue(ledgerJob(ctx, ledgerOwnerForObligation(ob)));
+				enqueuedObligationIds.add(ob.id);
+			}
+			else if (ob.kind === "plan") { if (enqueuePlanReview(ctx)) enqueuedObligationIds.add(ob.id); }
+			else if (ob.kind === "triage") { if (enqueueReportJudges(ctx, ob.subjectId, extra.candidates?.length ? extra.candidates : state?.nodes.filter((n) => n.status === "candidate").map((n) => n.id) ?? [], "triage")) enqueuedObligationIds.add(ob.id); }
+			else if (ob.kind === "acceptance") { if (enqueueReportJudges(ctx, ob.subjectId, [], "acceptance")) enqueuedObligationIds.add(ob.id); }
 		}
 		/** Dispatch the obligations a refill actually enqueued (BLOCKER 10):
 		 *  a requeued record is inert until its judge runs. */
@@ -4219,11 +4242,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				try { save(ctx, mutateInternal(state, { op: "authorization", action: "revoke", id: auth.id, ownerMessageId: revokedBy, revokedBy }, limits(), "user")); } catch { /* already revoked / superseded */ }
 			}
 		}
-		function runThreadJudge(ctx: ExtensionContext, decisionId: string, reuseObligationId?: string) {
-			if (!state) return;
+		// Round-7 P2 (#218): returns true ONLY when the judgement job
+		// actually entered the queue; false for every early return
+		// (!state, missing/closed decision, judging off). The judging-off
+		// path runs threadJudgeBounded, which rewrites the DECISION
+		// (bounded needs_agent follow-up) and never terminalizes the
+		// obligation record — a reused record stays pending and must
+		// stay OUT of the redispatch-dedupe set.
+		function runThreadJudge(ctx: ExtensionContext, decisionId: string, reuseObligationId?: string): boolean {
+			if (!state) return false;
 			const decision = state.decisions.find((d) => d.id === decisionId);
-			if (!decision || !decisionOpen(decision)) return;
-			if (!judgeOn()) { threadJudgeBounded(ctx, decisionId, "judge disabled or budget exhausted"); return; }
+			if (!decision || !decisionOpen(decision)) return false;
+			if (!judgeOn()) { threadJudgeBounded(ctx, decisionId, "judge disabled or budget exhausted"); return false; }
 			const born = epoch;
 			// #218-10 (B1e): the goal identity at creation — the cancel
 			// callback below voids a judgement of a replaced goal.
@@ -4327,6 +4357,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				if (generationLost(born, bornGoal)) { auditVoidedJudgement("thread", `thread:${decisionId}`, outcome.status); return; }
 				if (outcome.status === "timeout" || outcome.status === "cancelled") threadJudgeBounded(ctx, decisionId, `thread judge ${outcome.status}`);
 			}, () => {});
+			return true;
 		}
 		/** Every owner message: stable input event, classification, control
 		 *  transition (barrier), cycle open. Paused/scope inputs persist a
