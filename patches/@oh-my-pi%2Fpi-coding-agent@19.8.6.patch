@@ -1,3 +1,22 @@
+diff --git a/dist/types/session/agent-session.d.ts b/dist/types/session/agent-session.d.ts
+index aa7420d..5723b7e 100644
+--- a/dist/types/session/agent-session.d.ts
++++ b/dist/types/session/agent-session.d.ts
+@@ -1182,6 +1182,14 @@ export declare class AgentSession implements SettingsScope, AgentViewSession {
+      * into the transcript, so a snapshot of it would miss or split that work.
+      */
+     get isBusyForSnapshot(): boolean;
++    /** Host-injected predicate the RPC goal controller consults before it
++     *  enqueues a native continuation. Returning false withholds only that
++     *  enqueue — the goal's durable state is untouched. The web host sets it
++     *  to its Smart TODO arbiter so a `goal create`/`goal resume` issued while
++     *  idle obeys the same onboarding / auto-advance-budget gates as the plugin
++     *  scheduler instead of starting an unarbitrated execution turn first.
++     *  Every other host leaves it unset (no gate). */
++    goalContinuationGate?: (() => boolean) | undefined;
+     get goalRuntime(): GoalRuntime;
+     markPlanReferenceSent(): void;
+     /** Marks a reviewed plan as approved so later prompts may reference it. */
 diff --git a/src/extensibility/extensions/lifecycle-mirror.ts b/src/extensibility/extensions/lifecycle-mirror.ts
 index 6b25696..94dab16 100644
 --- a/src/extensibility/extensions/lifecycle-mirror.ts
@@ -97,6 +116,33 @@ index ba989d6..27b7e7b 100644
  }
  
  // ============================================================================
+diff --git a/src/modes/rpc/rpc-goal.ts b/src/modes/rpc/rpc-goal.ts
+index dee61c5..b60d5f2 100644
+--- a/src/modes/rpc/rpc-goal.ts
++++ b/src/modes/rpc/rpc-goal.ts
+@@ -51,6 +51,7 @@ export type RpcGoalSession = Pick<
+ 	| "isSessionTransitioning"
+ 	| "hasAdmittedSubmission"
+ 	| "queuedMessageCount"
++	| "goalContinuationGate"
+ >;
+ 
+ export class RpcGoalController {
+@@ -422,6 +423,14 @@ export class RpcGoalController {
+ 		if (session.getPlanModeState()?.enabled) return false;
+ 		const state = session.getGoalModeState();
+ 		if (!state?.enabled || state.goal.status !== "active") return false;
++		// Host arbiter (Smart TODO, design A.5/A.6): a host-injected gate can
++		// withhold the continuation even while the native goal is active — an
++		// unconfirmed onboarding draft, a non-active control mode, a failed
++		// summary, or an exhausted auto-advance/wake budget. Only this enqueue is
++		// suppressed; the goal's durable state is untouched, so a later trigger
++		// (owner prompt, gate reopening) resumes continuation normally.
++		const continuationGate = session.goalContinuationGate;
++		if (continuationGate && !continuationGate()) return false;
+ 		return true;
+ 	}
+ 
 diff --git a/src/modes/rpc/rpc-mode.ts b/src/modes/rpc/rpc-mode.ts
 index 35faa07..f74f591 100644
 --- a/src/modes/rpc/rpc-mode.ts
@@ -279,7 +325,7 @@ index 10e04ab..2b28dd4 100644
  
  /** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */
 diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
-index 91ea466..870ba74 100644
+index 91ea466..1bb6a9e 100644
 --- a/src/session/agent-session.ts
 +++ b/src/session/agent-session.ts
 @@ -579,6 +579,8 @@ import {
@@ -300,7 +346,22 @@ index 91ea466..870ba74 100644
  
  	// Event subscription state
  	#unsubscribeAgent?: () => void;
-@@ -12105,7 +12109,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -1481,6 +1485,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	#vibeModeState: VibeModeState | undefined;
+ 	#preciseModeState: PreciseModeState | undefined;
+ 	#goalModeState: GoalModeState | undefined;
++	/** Host-injected predicate the RPC goal controller consults before it
++	 *  enqueues a native continuation. Returning false withholds only that
++	 *  enqueue — the goal's durable state is untouched. The web host sets it
++	 *  to its Smart TODO arbiter so a `goal create`/`goal resume` issued while
++	 *  idle obeys the same onboarding / auto-advance-budget gates as the plugin
++	 *  scheduler instead of starting an unarbitrated execution turn first.
++	 *  Every other host leaves it unset (no gate). */
++	goalContinuationGate?: (() => boolean) | undefined;
+ 	#goalRuntime: GoalRuntime;
+ 	readonly #advisors: SessionAdvisors;
+ 	/** Resolves once the resume-time advisor spend backfill settles. */
+@@ -12105,7 +12117,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
  			laps.lap("systemPromptMs");
  			if (!isCurrent()) return cancelled;
@@ -314,7 +375,7 @@ index 91ea466..870ba74 100644
  			laps.lap("hooksMs");
  			if (!isCurrent()) return cancelled;
  			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
-@@ -12785,6 +12794,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12785,6 +12802,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			audios: options?.audios,
  			rawText: text,
  			onPromptQueued: options?.onPromptQueued,
@@ -322,7 +383,7 @@ index 91ea466..870ba74 100644
  		});
  		const tracked = preparing.then(
  			() => {},
-@@ -12852,6 +12862,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12852,6 +12870,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  				audios: options?.audios,
  				rawText: text,
  				onPromptQueued: options?.onPromptQueued,
@@ -330,7 +391,7 @@ index 91ea466..870ba74 100644
  			});
  			return;
  		}
-@@ -13015,6 +13026,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13015,6 +13034,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			onPromptAdmitted?: () => void;
  			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
  			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
@@ -339,7 +400,7 @@ index 91ea466..870ba74 100644
  			/**
  			 * `joinActiveTurn` admission: the caller treats "not admitted" as "keep
  			 * your content". A run that settled while image normalization
-@@ -13143,6 +13156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13143,6 +13164,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			timestamp ?? Date.now(),
  			rawText,
  			richText,
@@ -347,7 +408,7 @@ index 91ea466..870ba74 100644
  		);
  		options?.onPromptQueued?.(queued);
  		options?.onPromptAdmitted?.();
-@@ -13167,6 +13181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13167,6 +13189,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		timestamp: number,
  		rawText: string,
  		richText?: readonly RichTextPart[],
@@ -355,7 +416,7 @@ index 91ea466..870ba74 100644
  	): AgentMessage[] {
  		this.#allowQueuedMessageDrainRetry();
  		const userMessage: AgentMessage = {
-@@ -13179,6 +13194,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13179,6 +13202,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		};
  		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
  		this.#queuedMessageRawText.set(userMessage, rawText);
@@ -369,7 +430,7 @@ index 91ea466..870ba74 100644
  		const group = [...companions, userMessage];
  		if (mode === "followUp") {
  			for (const message of group) this.agent.followUp(message);
-@@ -13685,6 +13707,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13685,6 +13715,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			onPromptAdmitted?: () => void;
  			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
  			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
@@ -378,7 +439,7 @@ index 91ea466..870ba74 100644
  		},
  	): Promise<boolean> {
  		// Captured before the normalization await below — see #sessionGeneration's doc comment.
-@@ -14091,8 +14115,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14091,8 +14123,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		const withdrawn = options?.forInterrupt ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
  		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
  		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
@@ -393,7 +454,7 @@ index 91ea466..870ba74 100644
  		const recordable = (m: AgentMessage): boolean =>
  			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
  		const recordedOnInterrupt = new Set<AgentMessage>();
-@@ -14221,8 +14249,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14221,8 +14257,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * already delivered target changes nothing; repeated calls may remove further
  	 * duplicates.
  	 */
@@ -404,7 +465,7 @@ index 91ea466..870ba74 100644
  	}
  
  	/**
-@@ -14243,15 +14271,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14243,15 +14279,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * {@link removeQueuedMessage}, returning the removed message as editor-restorable
  	 * content (its chip text and images); undefined when nothing matched.
  	 */
@@ -425,7 +486,7 @@ index 91ea466..870ba74 100644
  	}
  
  	/**
-@@ -14260,9 +14290,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14260,9 +14298,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * {@link removeQueuedMessage}; agent-attributed handoffs are never promoted. A missing
  	 * or already delivered target changes nothing; repeated calls may promote duplicates.
  	 */

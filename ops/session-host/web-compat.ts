@@ -954,6 +954,21 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   const webSession = session as unknown as TitleGenerationSession;
   const webPlanSession = session as unknown as WebPlanSession;
 
+  // BLOCKER 11 (native create/resume gate): the SDK's RpcGoalController gates
+  // continuation solely on the native goal's own enabled/active state, so a
+  // `goal create`/`goal resume` RPC forwarded while idle would schedule an
+  // execution turn straight from `#enter` — with no agent_end for the host's
+  // agent_end arbiter below to observe. Inject that same arbiter
+  // (smartTodoAllowsNativeContinuation) as the controller's continuation gate:
+  // the SDK consults it before EVERY continuation enqueue (create/resume,
+  // agent_end, session-change re-schedule), and it already enforces the unified
+  // auto-advance/wake budget (cycleExhausted) plus the onboarding-draft,
+  // control-mode, summaryFailed and terminal-root gates. Reading the full
+  // journal on each call keeps it in step with the latest committed state.
+  // The goal's durable state is never mutated by the gate; it only withholds
+  // the enqueue, so a later owner action resumes continuation normally.
+  session.goalContinuationGate = () => smartTodoAllowsNativeContinuation(sessionManager.getEntries());
+
   // Shadow registry: runRpcMode's own registry is a local const, unreachable
   // from here. This one subscribes to the same bus for snapshots/transcript
   // resolution only; subscription level stays "off" and output is a no-op, so
