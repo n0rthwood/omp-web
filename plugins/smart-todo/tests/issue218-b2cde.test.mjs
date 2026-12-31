@@ -109,3 +109,62 @@ test("B2c (#218-7): a legitimate completion still finalizes (acked + t0 closed) 
 	assert.equal(f.state().completion.acknowledged, true);
 	assert.equal(f.state().nodes[0].status, "completed", "t0 closes on a legitimate ack");
 });
+// ---------------------------------------------------------------------------
+// B2d (#218-9): withdrawing a queued input must preserve pause state that
+// was NOT produced by input history — a control-op pause (/smart-todo
+// goal B -> goal_change_pending, recorded only in the owner-event
+// registry, never in state.inputs) must survive an unrelated withdrawal.
+// ---------------------------------------------------------------------------
+
+/** A committed goal driven entirely through slash/tool paths (no owner
+ *  prompt input), so state.inputs starts empty. */
+async function slashCommittedGoal(f) {
+	await f.emit("session_start");
+	await f.slash("goal Ship the Jetson port");
+	await confirmDraft(f);
+}
+
+test("B2d (#218-9): an unrelated withdrawal preserves a control-op pause (goal_change_pending)", async () => {
+	const f = fixture({});
+	await slashCommittedGoal(f);
+	assert.equal(f.state().control.mode, "active");
+	// An EARLIER APPLIED resume input in the ledger (wave-1 review note
+	// #10: it must never overwrite a foreign pause during withdrawal
+	// replay). Seeded through the trusted reducer + rebuild, since the
+	// replay reads the persisted state.
+	const seeded = mutateInternal(f.state(), { op: "input", eventId: "evt-b2d-resume", text: "继续", state: "applied", arrivedAt: T0 }, LIMITS, "user");
+	f.pi.appendEntry("smart-todo-state", { ...seeded, revision: seeded.revision + 1 });
+	await f.emit("session_start");
+	// /smart-todo goal B: pauses goal A via a CONTROL op — the pause has
+	// no state.inputs event behind it (registry-only owner event).
+	await f.slash("goal Ship something else entirely");
+	assert.equal(f.state().control.mode, "paused_by_owner");
+	assert.equal(f.state().control.reason, "goal_change_pending");
+	const pauseInputId = f.state().control.inputId;
+	// An unrelated queued message, then its withdrawal.
+	f.emit("input", { type: "input", text: "an unrelated queued note", source: "rpc", queueId: "q-b2d-unrelated" });
+	assert.equal(f.state().inputs.find((e) => e.eventId === "q-b2d-unrelated")?.state, "queued");
+	await f.slash("withdraw q-b2d-unrelated");
+	assert.equal(f.state().control.mode, "paused_by_owner", "the control-op pause survives an unrelated withdrawal");
+	assert.equal(f.state().control.reason, "goal_change_pending");
+	assert.equal(f.state().control.inputId, pauseInputId, "the pause keeps its own provenance");
+});
+
+test("B2d (#218-9): withdrawing an applied resume input reverts the control to its pause", async () => {
+	const f = fixture({});
+	await slashCommittedGoal(f);
+	// Seed the input-ledger pause + applied-resume shape ingestOwnerInput
+	// produces for a "停下来" then "继续" pair: [pause applied, control
+	// paused(inputId=pause), resume applied, control active(inputId=resume)].
+	let s = mutateInternal(f.state(), { op: "input", eventId: "evt-b2d-pause", text: "停下来", state: "applied", arrivedAt: T0 }, LIMITS, "user");
+	s = mutateInternal(s, { op: "control", mode: "paused_by_owner", reason: "explicit pause by owner", inputId: "evt-b2d-pause", ownerMessageId: "evt-b2d-pause" }, LIMITS, "user");
+	s = mutateInternal(s, { op: "input", eventId: "evt-b2d-resume", text: "继续", state: "applied", arrivedAt: T0 }, LIMITS, "user");
+	s = mutateInternal(s, { op: "control", mode: "active", reason: "owner resume", inputId: "evt-b2d-resume", ownerMessageId: "evt-b2d-resume" }, LIMITS, "user");
+	f.pi.appendEntry("smart-todo-state", { ...s, revision: s.revision + 1 });
+	await f.emit("session_start");
+	assert.equal(f.state().control.mode, "active");
+	// Withdraw the resume itself: the pause it lifted must come back —
+	// the current control cites the withdrawn event (provenance rule b).
+	await f.slash("withdraw evt-b2d-resume");
+	assert.equal(f.state().control.mode, "paused_by_owner", "withdrawing the resume reverts the control to the pause");
+});

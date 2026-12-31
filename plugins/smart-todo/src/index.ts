@@ -112,6 +112,10 @@ const INPUT_MATCH_MS = 120_000;
  *  never a silent strand and never an init without review/skip. */
 const DRAFT_REVIEW_MAX_ATTEMPTS = 3;
 const DRAFT_REVIEW_RETRY_MS = 2_000;
+/** #218-9 (B2d): control-mode restriction ranks. The withdrawal
+ *  replay may only TIGHTEN a pause whose origin is not in state.inputs,
+ *  never loosen it. */
+const CONTROL_MODE_RESTRICTION: Record<string, number> = { active: 0, paused_by_owner: 1, scope_uncertain: 2, completed: 3 };
 const MAX_FULL_REPORTS = 16;
 const MAX_FULL_REPORT_CHARS = 120_000;
 const MAX_JOBS = 64;
@@ -3958,7 +3962,27 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// the pause. A `completed` control is system-set by the
 				// ack, not by any input event: the replay must not move
 				// it either.
-				if (derived.mode !== state.control.mode && state.control.mode !== "completed") {
+				// #218-9 (review 10): the replay must ALSO preserve
+				// pauses whose origin is NOT in state.inputs — a
+				// control-op pause (goal_change_pending, BTW promote)
+				// lives only in the owner-event registry / the control
+				// op itself, and replaying from a default-active
+				// baseline would silently unpause the old goal while a
+				// replacement draft is pending. Apply the derived
+				// control ONLY when the current control's provenance IS
+				// the input replay:
+				//   (a) the current mode is `active` — there is no pause
+				//       to preserve;
+				//   (b) the current control cites the withdrawn event
+				//       (inputId) — the withdrawal is the control's own
+				//       cause, so reverting is exactly right;
+				//   (c) the derived mode is MORE restrictive than the
+				//       current one — a replay may tighten a ledger,
+				//       never loosen a foreign pause.
+				const currentMode = state.control.mode;
+				const citesWithdrawn = state.control.inputId === eventId;
+				const derivedTightens = CONTROL_MODE_RESTRICTION[derived.mode] > CONTROL_MODE_RESTRICTION[currentMode];
+				if (derived.mode !== currentMode && currentMode !== "completed" && (currentMode === "active" || citesWithdrawn || derivedTightens)) {
 					save(ctx, mutateInternal(state, { op: "control", mode: derived.mode, reason: `input ${eventId} withdrawn`, inputId: eventId, ownerMessageId: eventId }, limits(), "user"));
 				}
 			} catch { /* withdrawn record stands; gates re-derive on next input */ }
