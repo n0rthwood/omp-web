@@ -14,15 +14,20 @@
 // check), and probes it on session changes; charging at the gate spends wakes
 // without dispatch — with one wake left the schedule probe would consume it
 // and the admission would then REJECT the continuation that should have run.
-// The host-observable dispatch point is `session.promptCustomMessage` with
-// customType "goal-continuation" (the controller's enqueue, rpc-goal.ts:485):
-// it resolves true only when the submission is picked up by an agent turn.
-// The host wraps that seam and charges exactly once per successful dispatch —
-// through the plugin's state owner (chargeSmartTodoWake -> recordCycleWake ->
-// save), so the plugin's in-memory state, persistedRevision and the durable
-// store move together (no revision clobber), and the plugin's epoch-scoped
-// state owns the reset rule (nothing is charged after a reset with no new
-// Smart TODO state, and no pre-reset snapshot is republished).
+// The charge fires when the continuation is actually DELIVERED to an agent
+// turn — the agent loop's message_start for the custom message — NOT when
+// session.promptCustomMessage resolves. That promise resolves only after the
+// ENTIRE run (post-prompt recovery + the session_stop hooks), so charging at
+// resolution let the plugin's own stop-continue spend the same last wake
+// first (over maxAutoWakes) or land the charge on an owner input's fresh
+// cycle. The host subscribes to the session's agent event stream and charges
+// exactly once per delivery — through the plugin's state owner
+// (chargeSmartTodoWake -> recordCycleWake -> save), so the plugin's in-memory
+// state, persistedRevision and the durable store move together (no revision
+// clobber), and the plugin's epoch-scoped state owns the reset rule (nothing
+// is charged after a reset with no new Smart TODO state, and no pre-reset
+// snapshot is republished). A blocked, dropped or refused dispatch never
+// starts a run and never emits message_start, so it stays charge-free.
 //
 // The host-level harness mirrors review8-native-continuation-gate.test.mjs's
 // makeGateCompat: the injected `session.goalContinuationGate` and the dispatch
@@ -83,12 +88,13 @@ function seedChargeOwner(t, sessionId, { book = false, entries = [] } = {}) {
 /** `dispatch` selects the enqueue outcome under test: "resolve-true"
  *  (default), "resolve-false" (a drop during turn setup), or "reject"
  *  (PromptDroppedError). Every call is recorded in `dispatches`. */
-function makeBudgetCompat(t, { entries = [], sessionId = "n220-session", dispatch = "resolve-true" } = {}) {
+function makeBudgetCompat(t, { entries = [], sessionId = "n220-session", dispatch = "resolve-true", onArbitration } = {}) {
   const savedRunDir = process.env.OMP_WEB_HOST_RUN_DIR;
   const runDir = mkdtempSync(join(tmpdir(), "omp-n220-"));
   process.env.OMP_WEB_HOST_RUN_DIR = runDir;
   const frames = [];
   const dispatches = [];
+  const agentListeners = new Set();
   const settings = {
     revision: 0,
     valueCache: [],
@@ -106,7 +112,13 @@ function makeBudgetCompat(t, { entries = [], sessionId = "n220-session", dispatc
     buildSessionContext: () => ({ messages: [] }),
   };
   const session = {
-    agent: { state: { messages: [], systemPrompt: "", thinkingLevel: "off" } },
+    agent: {
+      state: { messages: [], systemPrompt: "", thinkingLevel: "off" },
+      // The SDK's Agent event stream. The host subscribes here to observe
+      // goal-continuation delivery (message_start); the test simulates pickup
+      // by emitting to these listeners.
+      subscribe: (fn) => { agentListeners.add(fn); return () => agentListeners.delete(fn); },
+    },
     extensionRunner: {
       getRegisteredCommands: () => [],
       getCommand: () => undefined,
@@ -140,13 +152,32 @@ function makeBudgetCompat(t, { entries = [], sessionId = "n220-session", dispatc
     sessionFile: "",
     sessionManager,
     settings,
-    // The SDK controller's enqueue seam: resolves true when the submission
-    // is picked up by an agent turn, false on a turn-setup drop, rejects on
-    // PromptDroppedError. The host wraps it to observe the dispatch.
+    // The SDK controller's enqueue seam. A successful dispatch DELIVERS the
+    // submission to an agent turn (message_start reaches the host's agent
+    // subscriber, which charges synchronously), the run then completes through
+    // stop arbitration, and only after that does the promise resolve — the
+    // SDK resolves promptCustomMessage only after the entire run (post-prompt
+    // recovery + session_stop hooks). A turn-setup drop (resolve false) never
+    // starts a run: no delivery, no arbitration. PromptDroppedError rejects
+    // before any run.
     promptCustomMessage: (message) => {
       dispatches.push(message);
       if (dispatch === "reject") return Promise.reject(new Error("PromptDroppedError: dispatch refused"));
-      return Promise.resolve(dispatch === "resolve-false" ? false : true);
+      const admitted = dispatch !== "resolve-false";
+      if (admitted) {
+        // Pickup: the SDK delivers the submission as a custom message (role
+        // "custom") into the agent turn; the host's agent.subscribe listener
+        // charges synchronously here for goal continuations.
+        const delivered = message && typeof message === "object"
+          ? { role: "custom", customType: message.customType, content: message.content, display: message.display }
+          : message;
+        for (const fn of [...agentListeners]) fn({ type: "message_start", message: delivered });
+      }
+      if (!admitted) return Promise.resolve(false);
+      // The dispatch promise resolves only AFTER the simulated stop
+      // arbitration — the window in which the plugin's session_stop could
+      // otherwise spend the same wake.
+      return Promise.resolve().then(() => { onArbitration?.(message); return true; });
     },
   };
   const compat = createWebCompat({
@@ -253,7 +284,7 @@ test("#220-3: a successful dispatch charges exactly once through the plugin's st
   // The controller's enqueue — the actual dispatch — is the single charge
   // point, keyed to the session, carrying the scheduler's own source name.
   assert.equal(await session.promptCustomMessage(continuation), true, "the dispatch is admitted");
-  assert.equal(dispatches.length, 1, "the wrapper passed the enqueue through untouched");
+  assert.equal(dispatches.length, 1, "the enqueue reached the session's enqueue seam untouched");
   assert.deepEqual(charges, ["native_goal_continuation"], "exactly one charge, routed through the plugin's state owner");
   assert.equal(entries.length, 2, "the state owner booked the charge into the journal");
   assert.equal(latestWakes(entries), 1, "wakesSent drained 0 -> 1");
@@ -316,17 +347,49 @@ test("#220-3: a reset with no new Smart TODO state republishes nothing — the h
   assert.equal(entries.length, 2, "the host itself appended nothing — no pre-reset snapshot republished");
 });
 
+test("#220-3 ordering: the charge lands at DELIVERY — before stop arbitration — so the last wake is never double-spent", async (t) => {
+  // maxAutoWakes 1, wakesSent 0: exactly one wake remains. The gate allows the
+  // continuation. The SDK then DELIVERS the message to an agent turn (the host
+  // charges here, synchronously), and only after the run's stop arbitration
+  // does the dispatch promise resolve. The charge must already be in the
+  // journal when the (simulated) stop-continue reads the budget, so the wake
+  // is seen spent and the total stays <= maxAutoWakes. Under the old
+  // resolve-time charge, stop arbitration ran first, saw wakesSent 0, and
+  // spent a second wake — over budget.
+  const entries = [stateEntry({ ...baseState, cycle: cycle({ maxAutoWakes: 1, wakesSent: 0 }) })];
+  const charges = seedChargeOwner(t, "n220-session", { book: true, entries });
+  let wakesAtArbitration;
+  const { session } = makeBudgetCompat(t, {
+    entries,
+    onArbitration: () => { wakesAtArbitration = latestWakes(entries); },
+  });
+  assert.equal(session.goalContinuationGate(), true, "the one remaining wake allows the continuation");
+  const dispatched = session.promptCustomMessage(continuation);
+  // The dispatch promise is held pending (it resolves only after stop
+  // arbitration), but the charge has ALREADY landed — delivery is emitted
+  // synchronously inside the enqueue call, and the host charges on it.
+  assert.deepEqual(charges, ["native_goal_continuation"], "the charge landed at delivery, before the promise resolved");
+  assert.equal(latestWakes(entries), 1, "the journal already books the charged wake");
+  await dispatched;
+  // Stop arbitration ran while the promise was pending: it saw the wake spent.
+  assert.equal(wakesAtArbitration, 1, "the stop-continue budget read saw wakesSent 1, not 0");
+  assert.equal(session.goalContinuationGate(), false, "the arbiter gate is exhausted at arbitration — a stop-continue is suppressed");
+  assert.deepEqual(charges, ["native_goal_continuation"], "arbitration spent no further wake (total stays 1)");
+  assert.equal(latestWakes(entries), 1, "total wakes 1 <= maxAutoWakes 1");
+});
+
 // ---------------------------------------------------------------------------
 // Integration: the REAL plugin behind the same seam. The stub session shares
-// the fixture's journal and session id, so the host's dispatch wrapper
-// charges through the REAL plugin owner the fixture instance claimed in the
-// cross-copy registry.
+// the fixture's journal and session id, so the host's delivery charge (on the
+// agent event stream) lands through the REAL plugin owner the fixture
+// instance claimed in the cross-copy registry.
 // ---------------------------------------------------------------------------
 
 function makePluginCompat(t, f) {
   const savedRunDir = process.env.OMP_WEB_HOST_RUN_DIR;
   const runDir = mkdtempSync(join(tmpdir(), "omp-n220-plugin-"));
   process.env.OMP_WEB_HOST_RUN_DIR = runDir;
+  const agentListeners = new Set();
   const settings = {
     revision: 0,
     valueCache: [],
@@ -344,7 +407,13 @@ function makePluginCompat(t, f) {
     buildSessionContext: () => ({ messages: [] }),
   };
   const session = {
-    agent: { state: { messages: [], systemPrompt: "", thinkingLevel: "off" } },
+    agent: {
+      state: { messages: [], systemPrompt: "", thinkingLevel: "off" },
+      // The SDK's Agent event stream. The host subscribes here to observe
+      // goal-continuation delivery (message_start); the test simulates pickup
+      // by emitting to these listeners.
+      subscribe: (fn) => { agentListeners.add(fn); return () => agentListeners.delete(fn); },
+    },
     extensionRunner: {
       getRegisteredCommands: () => [],
       getCommand: () => undefined,
@@ -378,7 +447,17 @@ function makePluginCompat(t, f) {
     sessionFile: "",
     sessionManager,
     settings,
-    promptCustomMessage: (message) => Promise.resolve(message && typeof message === "object" && message.customType === "goal-continuation"),
+    promptCustomMessage: (message) => {
+      const isContinuation = message && typeof message === "object" && message.customType === "goal-continuation";
+      if (isContinuation) {
+        // Pickup: the SDK delivers the submission as a custom message (role
+        // "custom") into the agent turn; the host's agent.subscribe listener
+        // charges synchronously here through the REAL plugin's state owner.
+        const delivered = { role: "custom", customType: message.customType, content: message.content, display: message.display };
+        for (const fn of [...agentListeners]) fn({ type: "message_start", message: delivered });
+      }
+      return Promise.resolve(isContinuation);
+    },
   };
   const compat = createWebCompat({
     session,
