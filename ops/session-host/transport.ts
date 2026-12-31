@@ -479,6 +479,24 @@ export async function createSessionTransport(options: SessionTransportOptions): 
           try {
             options.onOutboundFrame(JSON.parse(whole));
           } catch { /* non-frame line; tap never throws */ }
+        } else if (type === "tool_execution_start" || type === "tool_execution_end") {
+          // #222: a `wait` tool's tool_execution_end carries its result (the
+          // subagent report) and routinely exceeds the tap prefix, so the
+          // size-gated decode above skips it and the host never sees the wait
+          // end — every wait of a long run then stacks as a stuck timer in
+          // the UI. The frame serializes type, toolCallId and toolName
+          // BEFORE result (SDK emit order), so those identity fields are
+          // inside the prefix even when the body is not: recover just them,
+          // undecoded. A value truncated by the prefix (no closing quote
+          // inside it) or a reordered frame matches nothing and is skipped
+          // exactly as before.
+          const idMatch = /"toolCallId":"([^"]{1,128})"/.exec(line);
+          const nameMatch = /"toolName":"([^"]{1,128})"/.exec(line);
+          if (idMatch && nameMatch) {
+            try {
+              options.onOutboundFrame({ type, toolCallId: idMatch[1], toolName: nameMatch[1] });
+            } catch { /* tap never throws */ }
+          }
         }
       }
     }
