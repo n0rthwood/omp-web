@@ -27,7 +27,7 @@ index 6b25696..94dab16 100644
  			return messageEnd;
  		}
 diff --git a/src/extensibility/extensions/runner.ts b/src/extensibility/extensions/runner.ts
-index da90ad4..39546ad 100644
+index da90ad4..3a2a058 100644
 --- a/src/extensibility/extensions/runner.ts
 +++ b/src/extensibility/extensions/runner.ts
 @@ -2932,6 +2932,7 @@ export class ExtensionRunner {
@@ -47,11 +47,39 @@ index da90ad4..39546ad 100644
  				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
  					| InputEventResult
  					| undefined;
+@@ -3157,6 +3158,7 @@ export class ExtensionRunner {
+ 		images: ImageContent[] | undefined,
+ 		systemPrompt: string[],
+ 		reason: BeforeAgentStartEvent["reason"] = "prompt",
++		queueId?: string,
+ 	): Promise<BeforeAgentStartCombinedResult | undefined> {
+ 		if (!this.hasHandlers("before_agent_start")) return undefined;
+ 		const ctx = this.createContext();
+@@ -3175,6 +3177,7 @@ export class ExtensionRunner {
+ 					prompt,
+ 					images,
+ 					systemPrompt: currentSystemPrompt,
++					...(queueId ? { queueId } : {}),
+ 				};
+ 				const handlerResult = await this.#runHandlerWithTimeout(
+ 					handler,
 diff --git a/src/extensibility/extensions/types.ts b/src/extensibility/extensions/types.ts
-index ba989d6..4095e96 100644
+index ba989d6..27b7e7b 100644
 --- a/src/extensibility/extensions/types.ts
 +++ b/src/extensibility/extensions/types.ts
-@@ -1550,6 +1550,8 @@ export interface MessageUpdateEvent {
+@@ -1499,6 +1499,11 @@ export interface BeforeAgentStartEvent {
+ 	/** Already-normalized user images in delivery order. */
+ 	images?: ImageContent[];
+ 	systemPrompt: string[];
++	/** The admission queueId when this start delivers a queued message (the
++	 *  first message of a queued batch); absent for direct prompts. Mirrors
++	 *  the queueId lifted onto message_end/input events so an extension can
++	 *  bind a run start to the exact admission it consumes. */
++	queueId?: string;
+ }
+ 
+ /** Fired in the parent session before a subagent (task tool or eval `agent()`) resolves its model. */
+@@ -1550,6 +1555,8 @@ export interface MessageUpdateEvent {
  export interface MessageEndEvent {
  	type: "message_end";
  	message: AgentMessage;
@@ -60,7 +88,7 @@ index ba989d6..4095e96 100644
  }
  
  /**
-@@ -1711,6 +1713,8 @@ export interface InputEvent {
+@@ -1711,6 +1718,8 @@ export interface InputEvent {
  	text: string;
  	images?: ImageContent[];
  	source: "interactive" | "rpc" | "extension";
@@ -251,18 +279,19 @@ index 10e04ab..2b28dd4 100644
  
  /** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */
 diff --git a/src/session/agent-session.ts b/src/session/agent-session.ts
-index 91ea466..d4f00af 100644
+index 91ea466..870ba74 100644
 --- a/src/session/agent-session.ts
 +++ b/src/session/agent-session.ts
-@@ -579,6 +579,7 @@ import {
+@@ -579,6 +579,8 @@ import {
  	queueChipText,
  	queuedSubmissionQuery,
  	readMessageRichText,
++	readQueuedMessageQueueId,
 +	stampQueuedMessageQueueId,
  	toRestoredQueuedMessage,
  } from "./queued-messages";
  import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-@@ -1379,6 +1380,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -1379,6 +1381,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * command.
  	 */
  	readonly #queuedMessageRawText = new WeakMap<AgentMessage, string>();
@@ -271,7 +300,21 @@ index 91ea466..d4f00af 100644
  
  	// Event subscription state
  	#unsubscribeAgent?: () => void;
-@@ -12785,6 +12788,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12105,7 +12109,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
+ 			laps.lap("systemPromptMs");
+ 			if (!isCurrent()) return cancelled;
+-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
++			// Lift the queued message's admission identity onto the start
++			// event (the same stamp message_end/input events carry): an
++			// extension binding a run start to a consumed queued message
++			// then names its exact admission instead of guessing by FIFO.
++			const queuedQueueId = readQueuedMessageQueueId(message);
++			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt, undefined, queuedQueueId);
+ 			laps.lap("hooksMs");
+ 			if (!isCurrent()) return cancelled;
+ 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
+@@ -12785,6 +12794,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			audios: options?.audios,
  			rawText: text,
  			onPromptQueued: options?.onPromptQueued,
@@ -279,7 +322,7 @@ index 91ea466..d4f00af 100644
  		});
  		const tracked = preparing.then(
  			() => {},
-@@ -12852,6 +12856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -12852,6 +12862,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  				audios: options?.audios,
  				rawText: text,
  				onPromptQueued: options?.onPromptQueued,
@@ -287,7 +330,7 @@ index 91ea466..d4f00af 100644
  			});
  			return;
  		}
-@@ -13015,6 +13020,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13015,6 +13026,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			onPromptAdmitted?: () => void;
  			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
  			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
@@ -296,7 +339,7 @@ index 91ea466..d4f00af 100644
  			/**
  			 * `joinActiveTurn` admission: the caller treats "not admitted" as "keep
  			 * your content". A run that settled while image normalization
-@@ -13143,6 +13150,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13143,6 +13156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			timestamp ?? Date.now(),
  			rawText,
  			richText,
@@ -304,7 +347,7 @@ index 91ea466..d4f00af 100644
  		);
  		options?.onPromptQueued?.(queued);
  		options?.onPromptAdmitted?.();
-@@ -13167,6 +13175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13167,6 +13181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		timestamp: number,
  		rawText: string,
  		richText?: readonly RichTextPart[],
@@ -312,7 +355,7 @@ index 91ea466..d4f00af 100644
  	): AgentMessage[] {
  		this.#allowQueuedMessageDrainRetry();
  		const userMessage: AgentMessage = {
-@@ -13179,6 +13188,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13179,6 +13194,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		};
  		if (this.activeVoiceCall) markDuringLiveCall(userMessage);
  		this.#queuedMessageRawText.set(userMessage, rawText);
@@ -326,7 +369,7 @@ index 91ea466..d4f00af 100644
  		const group = [...companions, userMessage];
  		if (mode === "followUp") {
  			for (const message of group) this.agent.followUp(message);
-@@ -13685,6 +13701,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -13685,6 +13707,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  			onPromptAdmitted?: () => void;
  			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
  			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
@@ -335,7 +378,7 @@ index 91ea466..d4f00af 100644
  		},
  	): Promise<boolean> {
  		// Captured before the normalization await below — see #sessionGeneration's doc comment.
-@@ -14091,8 +14109,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14091,8 +14115,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  		const withdrawn = options?.forInterrupt ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
  		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
  		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
@@ -350,7 +393,7 @@ index 91ea466..d4f00af 100644
  		const recordable = (m: AgentMessage): boolean =>
  			m.role !== "developer" && isDisplayableQueuedMessage(m) && !isUserAuthoredQueuedMessage(m);
  		const recordedOnInterrupt = new Set<AgentMessage>();
-@@ -14221,8 +14243,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14221,8 +14249,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * already delivered target changes nothing; repeated calls may remove further
  	 * duplicates.
  	 */
@@ -361,7 +404,7 @@ index 91ea466..d4f00af 100644
  	}
  
  	/**
-@@ -14243,15 +14265,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14243,15 +14271,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * {@link removeQueuedMessage}, returning the removed message as editor-restorable
  	 * content (its chip text and images); undefined when nothing matched.
  	 */
@@ -382,7 +425,7 @@ index 91ea466..d4f00af 100644
  	}
  
  	/**
-@@ -14260,9 +14284,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+@@ -14260,9 +14290,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
  	 * {@link removeQueuedMessage}; agent-attributed handoffs are never promoted. A missing
  	 * or already delivered target changes nothing; repeated calls may promote duplicates.
  	 */

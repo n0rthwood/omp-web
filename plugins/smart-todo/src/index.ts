@@ -108,6 +108,11 @@ interface Delivered {
 const MAX_WAIT_NUDGES = 4;
 const LEDGER_WAIT_MS = 20_000;
 const INPUT_MATCH_MS = 120_000;
+/** Seventh review 13 (A.7): a draft plan review that cannot run or
+ *  fails gets a bounded retry per draft version, then draft_blocked —
+ *  never a silent strand and never an init without review/skip. */
+const DRAFT_REVIEW_MAX_ATTEMPTS = 3;
+const DRAFT_REVIEW_RETRY_MS = 2_000;
 const MAX_FULL_REPORTS = 16;
 const MAX_FULL_REPORT_CHARS = 120_000;
 const MAX_JOBS = 64;
@@ -324,6 +329,21 @@ export function ownerAffirms(text: string): boolean {
  *  names its own action must match the question's action. */
 const AFFIRMATION_EDGE_WORDS = ["同意", "批准", "确认", "可以", "好的", "行", "没问题", "是的", "对的", "approve", "approved", "approves", "agree", "agreed", "agrees", "confirm", "confirmed", "confirms", "ok", "okay", "yes", "yep", "yeah", "sure", "correct", "affirm", "affirmative", "go ahead", "goahead", "right"];
 const QUESTION_EDGE_WORDS = ["是否", "是不是", "要不要", "能不能", "可不可以", "需不需要", "应不应该", "可否", "能否", "如何", "怎样", "怎么样", "吗", "呢", "do you", "do i", "should i", "should we", "would you", "can you", "will you", "shall i", "shall we", "whether"];
+/** Scope/target groups that qualify WHERE an action happens (Seventh
+ *  review 1): agreeing on the verb is not agreement on the asked
+ *  action — "同意部署到测试环境" never authorizes "批准部署到生产
+ *  环境吗？". Two texts conflict when each names a scope group and
+ *  they share none. */
+const SCOPE_GROUPS: readonly (readonly string[])[] = [
+	["生产", "正式", "线上", "production", "prod", "live"],
+	["测试", "预发", "开发", "灰度", "test", "staging", "stage", "dev", "preview", "qa", "uat"],
+];
+function scopeGroupsOf(text: string): number[] {
+	const lower = (text ?? "").toLowerCase();
+	const groups: number[] = [];
+	for (let g = 0; g < SCOPE_GROUPS.length; g++) if (SCOPE_GROUPS[g].some((token) => lower.includes(token))) groups.push(g);
+	return groups;
+}
 function stripEdgeWords(text: string, words: readonly string[]): string {
 	let rest = text.trim();
 	let changed = true;
@@ -376,6 +396,13 @@ export function ownerReplyAgreesWithQuestion(question: string, reply: string): b
 	let action = stripEdgeWords(q, QUESTION_EDGE_WORDS);
 	action = stripEdgeWords(action, AFFIRMATION_EDGE_WORDS);
 	if (action === "") return true; // the question names no specific action
+	// Seventh review 1: scope/target agreement. A reply naming a
+	// different scope than the question ("部署到测试环境" to a
+	// "部署到生产环境" question) conflicts even though it shares the
+	// verb; both sides must name no scope, or a shared scope group.
+	const qGroups = scopeGroupsOf(action);
+	const rGroups = scopeGroupsOf(rest);
+	if (qGroups.length > 0 && rGroups.length > 0 && !qGroups.some((g) => rGroups.includes(g))) return false;
 	return actionMatchesReply(action, rest);
 }
 
@@ -531,17 +558,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  without one it stays FIFO among identical texts. */
 		function takePendingInput(text: string, queueId?: string) {
 			pendingInputs = pendingInputs.filter((entry) => now() - entry.at <= INPUT_MATCH_MS);
-			const index = queueId !== undefined
-				? pendingInputs.findIndex((entry) => entry.inputEventId === queueId)
-				: pendingInputs.findIndex((entry) => squash(entry.text) === squash(text));
-			if (index < 0) {
-				// A queueId that matches no live announcement (expired or
-				// already withdrawn) falls back to the text FIFO so an
-				// older host still binds the consumed message correctly.
-				const fallback = pendingInputs.findIndex((entry) => squash(entry.text) === squash(text));
-				return fallback < 0 ? undefined : pendingInputs.splice(fallback, 1)[0];
+			if (queueId !== undefined) {
+				// Seventh review 14: the admission's queueId is the
+				// authoritative delivery identity. A queueId matching no
+				// live announcement (expired or withdrawn) binds NOTHING —
+				// a text fallback would cross-bind a stale identical
+				// announcement and record OWNER_INPUT authority for a
+				// message never delivered under this id.
+				const index = pendingInputs.findIndex((entry) => entry.inputEventId === queueId);
+				return index < 0 ? undefined : pendingInputs.splice(index, 1)[0];
 			}
-			return pendingInputs.splice(index, 1)[0];
+			// No queue identity on the event (a direct prompt, or a host
+			// carrying none): FIFO among identical texts is the only
+			// available match.
+			const index = pendingInputs.findIndex((entry) => squash(entry.text) === squash(text));
+			return index < 0 ? undefined : pendingInputs.splice(index, 1)[0];
 		}
 		/** Input id of the prompt currently being run, kept until its
 		 *  message_end so the message path reuses the same id. */
@@ -746,6 +777,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			} catch {
 				// A missing UI surface must not lose the bookkeeping.
 			}
+		}
+		/** Seventh review 12: a goal replacement isolates the dispatch
+		 *  epoch. Old-goal children still bound in jobs/captured would
+		 *  write their late reports onto the new goal's same-named nodes
+		 *  (old t1 is not new t1); in-flight judgements belong to the old
+		 *  goal. Cancel the queue and clear the map so a late old-goal
+		 *  delivery finds no binding and is ignored. */
+		function isolateGoalReplacement(ctx: ExtensionContext) {
+			judging.queue.cancel();
+			jobs = {};
+			captured = {};
+			finishedSeen.clear();
+			lostSeen.clear();
+			fullReports.clear();
+			try { persistDispatch(ctx); } catch { /* bookkeeping is advisory */ }
 		}
 
 		// The journal holds ONE full state entry per revision. What changes
@@ -1172,6 +1218,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const rec = [...state.obligations].reverse().find((o) => o.kind === kind && o.status !== "done" && (subjectKey ? (o as unknown as ObligationSubject).subjectKey === subjectKey : o.subjectId === subjectId));
 			return rec ? { id: rec.id } : undefined;
 		}
+		/** Seventh review 6: a closed node's acceptance judgement is
+		 *  settled work, not retryable — terminate its obligation instead
+		 *  of persisting a pending record no judgement will ever run for
+		 *  (a closed node's requeue is a no-op, so the pending record
+		 *  would block completion forever). Returns true when the node
+		 *  is closed and the subject was handled here. */
+		function settleClosedNodeAcceptance(ctx: ExtensionContext, nodeId: string, obligationId: string | undefined, outcome?: JudgeOutcome | "stale"): boolean {
+			const node = state?.nodes.find((n) => n.id === nodeId);
+			if (!node || isOpen(node)) return false;
+			const existing = newestSubjectObligation(ctx, "acceptance", `acceptance:${nodeId}`, nodeId);
+			if (obligationId && obligationId !== existing?.id) finishObligation(ctx, obligationId, outcome ?? "stale");
+			const id = existing?.id ?? obligationId;
+			if (id) terminalizeObligation(ctx, id, "acceptance", "node_closed");
+			return true;
+		}
 		/** Re-arm the subject's one working record for its next retry
 		 *  (Review6 B5/B6): status back to pending with the next
 		 *  retryCount, attempts charged, and dependencies rebound to
@@ -1352,7 +1413,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// this node after this point stales the judgement at apply and
 			// fresh() time instead of letting an old report's triage accept
 			// or drop candidates newer than it.
-			const sourceReport = state ? [...(state.reports ?? [])].reverse().find((r) => r.nodeId === nodeId) : undefined;
+			// Seventh review 4: the source identity comes from the DURABLE
+			// store records (state.reports is never populated by the
+			// reducer) — a report B on this node after report A stales A's
+			// pending triage instead of the binding staying vacuous.
+			const sourceReport = durableReportIdentities().byNode.get(nodeId);
 			const triageSubject: ObligationSubject = { subjectKey: `triage:${nodeId}`, ...(sourceReport ? { reportId: sourceReport.reportId, reportVersion: sourceReport.version } : {}), candidates: [...candidates] };
 			void judging.queue.enqueue({
 				kind: "triage",
@@ -1376,7 +1441,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// report: a newer report on the same node supersedes
 					// this triage (Review6 B8).
 					if (sourceReport) {
-						const latest = [...(state.reports ?? [])].reverse().find((r) => r.nodeId === nodeId);
+						const latest = durableReportIdentities().byNode.get(nodeId);
 						if (!latest || latest.reportId !== sourceReport.reportId || latest.version !== sourceReport.version) return false;
 					}
 					return candidates.some((id) => state?.nodes.find((n) => n.id === id)?.status === "candidate");
@@ -1413,7 +1478,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			let delivery: Delivery | undefined;
 			let bound: ReturnType<typeof bindDependencies>;
 			let obligationId: string | undefined;
-			const latestReport = [...(state.reports ?? [])].reverse().find((r) => r.nodeId === nodeId);
+			const latestReport = durableReportIdentities().byNode.get(nodeId);
 			const acceptanceSubject: ObligationSubject = { subjectKey: `acceptance:${nodeId}`, ...(latestReport ? { reportId: latestReport.reportId, reportVersion: latestReport.version } : {}) };
 			void judging.queue.enqueue({
 				kind: "acceptance",
@@ -1436,7 +1501,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// Dependency check BEFORE any business mutation (BLOCKER 9):
 					// stale/unbound acceptance results are audit-only, but
 					// the work is durably requeued, not discarded.
-					if (!boundFreshAtApply(ctx, "acceptance", nodeId, bound)) { preserveStaleJudgement(ctx, "acceptance", nodeId, obligationId, () => enqueueReportJudges(ctx, nodeId, [], "acceptance"), "stale", acceptanceSubject); return; }
+					if (!boundFreshAtApply(ctx, "acceptance", nodeId, bound)) { if (settleClosedNodeAcceptance(ctx, nodeId, obligationId, "stale")) return; preserveStaleJudgement(ctx, "acceptance", nodeId, obligationId, () => enqueueReportJudges(ctx, nodeId, [], "acceptance"), "stale", acceptanceSubject); return; }
 					// Review6 B5: an error-wrapped ok with no output is a
 					// failed judgement, not a done one — audit it (spend +
 					// error note) and retry the subject durably.
@@ -1461,6 +1526,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// skipped job carries nothing.
 				settle: (outcome: JudgeOutcome) => {
 					if (outcome.status === "ok" || outcome.status === "skipped") return;
+					// Seventh review 6: a node closed while the judgement
+					// was in flight settles the obligation here — a
+					// pending record for a closed node is never requeued
+					// (the requeue is a no-op) and would block completion.
+					if (settleClosedNodeAcceptance(ctx, nodeId, obligationId, outcome)) return;
 					preserveStaleJudgement(ctx, "acceptance", nodeId, obligationId, () => enqueueReportJudges(ctx, nodeId, [], "acceptance"), outcome, acceptanceSubject);
 				},
 			});
@@ -1485,6 +1555,32 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			});
 		}
 
+		/** Seventh review 13 (A.7): a draft plan review that times out,
+		 *  fails or is cancelled gets a bounded retry per draft version,
+		 *  then lands an explicit draft_blocked through the goal_review
+		 *  fail verdict — never a silent strand, never an init. */
+		const draftReviewFailures = new Map<string, number>();
+		function failDraftPlanReview(ctx: ExtensionContext, draftId: string, draftVersion: number, reason: string) {
+			const current = onboardingDraft;
+			if (!current || current.draftId !== draftId || current.draftVersion !== draftVersion || current.status !== "draft_planning") return; // the draft moved on: nothing to fail
+			const key = `${draftId}:v${draftVersion}`;
+			const attempts = (draftReviewFailures.get(key) ?? 0) + 1;
+			draftReviewFailures.set(key, attempts);
+			if (attempts < DRAFT_REVIEW_MAX_ATTEMPTS) {
+				// Bounded retry: re-enqueue the review for the same draft
+				// version after a delay, so a recovering judge gets its
+				// chance; the bound keeps a permanently unavailable judge
+				// from spinning.
+				ctx.setTimeout(() => { enqueueDraftPlanReview(ctx); }, DRAFT_REVIEW_RETRY_MS);
+				return;
+			}
+			draftReviewFailures.delete(key);
+			// Exhausted: A.7 — the goal_review fail verdict transitions
+			// the draft to draft_blocked (onboarding.ts); never init.
+			try {
+				handleGoalOp(ctx, "goal_review", { verdict: "failed", reasoning: `plan review unavailable (${reason}); ${attempts} bounded attempts exhausted`, reviewer: "agent", draftId, draftVersion }, "agent");
+			} catch { /* the draft stays planning; the owner can cancel or revise */ }
+		}
 		/** Onboarding plan review (t7.2.28.2): an independent judge checks
 		 *  a draft plan (vision, phases, requirements, risks) before the
 		 *  owner is asked to confirm. The verdict arrives as a
@@ -1523,7 +1619,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const current = onboardingDraft;
 					if (!current || current.draftId !== draftId || current.draftVersion !== draftVersion || current.status !== "draft_planning") return;
 					const output = result.output;
-					if (!output || (output.verdict !== "accept" && output.verdict !== "revise")) return;
+					if (!output || (output.verdict !== "accept" && output.verdict !== "revise")) { failDraftPlanReview(ctx, draftId, draftVersion, "judge returned no usable verdict"); return; }
+					draftReviewFailures.delete(`${draftId}:v${draftVersion}`);
 					if (result.spend) book(ctx, result.spend, true, [{ type: "plan", ...(result.model ? { model: result.model } : {}), ms: result.ms }]);
 					const evidence = `judge-plan:${draftId}:v${draftVersion}:${output.verdict}`;
 					handleGoalOp(ctx, "goal_review", {
@@ -1532,6 +1629,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						reviewer: "judge", reviewEvidence: evidence, draftId, draftVersion,
 						controlVersion: boundControlVersion, inputWatermark: boundInputWatermark,
 					}, "agent");
+				},
+				// Seventh review 13: every non-ok outcome (timeout,
+				// failure, cancellation, staleness) gets the bounded
+				// retry / draft_blocked path instead of stranding the
+				// draft in draft_planning.
+				settle: (outcome: JudgeOutcome) => {
+					if (outcome.status === "ok" || outcome.status === "skipped") return;
+					failDraftPlanReview(ctx, draftId, draftVersion, `judge ${outcome.status}`);
 				},
 			});
 		}
@@ -1684,6 +1789,15 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			inputSerial++;
 			return `host-input-${inputSerial}-${fingerprint(text).slice(0, 8)}`;
 		}
+		/** The active draft's identity for record-time binding (Seventh
+		 *  review 2): the in-memory onboarding draft when active, else the
+		 *  persisted state.onboarding while still active. Empty when no
+		 *  draft is active — an event recorded before any draft exists
+		 *  carries no binding. */
+		function currentDraftBinding(): { draftId?: string; draftVersion?: number } {
+			const draft = isDraftActive(onboardingDraft) ? onboardingDraft : isDraftActive(state?.onboarding) ? state?.onboarding : undefined;
+			return draft ? { draftId: draft.draftId, draftVersion: draft.draftVersion } : {};
+		}
 		function recordOwnerEvent(ctx: ExtensionContext, text: string, stableId?: string, kind: OwnerEvent["kind"] = "message", ui?: { uiOp: string; draftId?: string; proposalId?: string; draftVersion?: number }): OwnerEvent {
 			const eventId = stableId ?? `input-${++inputSerial}-${fingerprint(text).slice(0, 8)}`;
 			const prior = recordedOwnerInputs.get(eventId);
@@ -1693,7 +1807,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (prior) { consumedInputIds.add(eventId); return prior; }
 			const seq = nextSeq();
 			const id = branchIdOf(ctx);
-			const event: OwnerEvent = { seq, sessionId: id, branchId: id, inputEventId: eventId, state: "applied", kind, text, ...(kind === "ui" && ui ? { uiOp: ui.uiOp, ...(ui.draftId !== undefined ? { draftId: ui.draftId } : {}), ...(ui.proposalId !== undefined ? { proposalId: ui.proposalId } : {}), ...(ui.draftVersion !== undefined ? { draftVersion: ui.draftVersion } : {}) } : {}) };
+			// Seventh review 2 (BLOCKER 2): a natural-language owner event
+			// recorded while an onboarding draft is active carries the
+			// CURRENT draft binding at RECORD time — the draft it was
+			// captured for. Every skip-review authority path (not only UI
+			// events) requires the event to name the exact draft it was
+			// recorded against; a later proposal never re-binds it.
+			const draftBinding = kind !== "ui" ? currentDraftBinding() : {};
+			const event: OwnerEvent = { seq, sessionId: id, branchId: id, inputEventId: eventId, state: "applied", kind, text, ...draftBinding, ...(kind === "ui" && ui ? { uiOp: ui.uiOp, ...(ui.draftId !== undefined ? { draftId: ui.draftId } : {}), ...(ui.proposalId !== undefined ? { proposalId: ui.proposalId } : {}), ...(ui.draftVersion !== undefined ? { draftVersion: ui.draftVersion } : {}) } : {}) };
 			recordedOwnerInputs.set(eventId, event);
 			consumedInputIds.add(eventId);
 			try { pi.appendEntry(OWNER_INPUT, { event }); } catch { /* in-memory record still gates this session */ }
@@ -2182,8 +2303,47 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				goalId: state.goalId, goalVersion: state.versions.goalVersion, businessVersion: state.versions.businessVersion,
 				requirementVersion: state.versions.requirementVersion, evidenceVersion: state.versions.evidenceVersion,
 				threadVersion: state.versions.threadVersion, completionVersion: state.versions.completionVersion,
-				reports: Object.fromEntries((state.reports ?? []).map((r) => [r.reportId, r.version])),
+				// Seventh review 4: the reducer never populates state.reports
+				// — the authoritative report records are the store's
+				// snapshot reports. Merging them keeps the report-identity
+				// dependency check (obligationFresh) meaningful instead of
+				// vacuously stale.
+				reports: { ...Object.fromEntries((state.reports ?? []).map((r) => [r.reportId, r.version])), ...durableReportIdentities().byReportId },
 			};
+		}
+		/** Durable report identities (Seventh review 4): the store's
+		 *  snapshot reports for the current session+goal, keyed by node
+		 *  (newest by seq) and by report id. Memoized; every durable
+		 *  report write through this plugin invalidates the memo so a
+		 *  later report on the same node stales an earlier report's
+		 *  pending judgement instead of the binding staying vacuous. */
+		let reportIdentityMemo: { key: string; byNode: Map<string, { reportId: string; version: number; seq: number }>; byReportId: Record<string, number> } | undefined;
+		function durableReportIdentities(): { byNode: Map<string, { reportId: string; version: number; seq: number }>; byReportId: Record<string, number> } {
+			const empty = { byNode: new Map<string, { reportId: string; version: number; seq: number }>(), byReportId: {} as Record<string, number> };
+			if (!sessionId || !state) return empty;
+			const key = `${sessionId}\u0000${state.goalId ?? ""}`;
+			if (reportIdentityMemo && reportIdentityMemo.key === key) return reportIdentityMemo;
+			const byNode = new Map<string, { reportId: string; version: number; seq: number }>();
+			const byReportId: Record<string, number> = {};
+			try {
+				const stored = readStoreForBranch(sessionId, { goalId: state.goalId ?? undefined, branchId: state.branchId ?? undefined });
+				for (const record of stored?.snapshot.reports ?? []) {
+					byReportId[record.reportId] = record.version;
+					const existing = byNode.get(record.nodeId);
+					if (!existing || record.seq >= existing.seq) byNode.set(record.nodeId, { reportId: record.reportId, version: record.version, seq: record.seq });
+				}
+			} catch { /* unreadable store: no durable identity; bindings stay vacuous */ }
+			reportIdentityMemo = { key, byNode, byReportId };
+			return reportIdentityMemo;
+		}
+		/** recordCapturedReport + report-identity memo invalidation
+		 *  (Seventh review 4): every durable report write through this
+		 *  plugin must stale the memo, or a later report on the same
+		 *  node would be invisible to the binding/freshness checks. */
+		function recordCapturedReportTracked(session: Parameters<typeof recordCapturedReport>[0], captured: Parameters<typeof recordCapturedReport>[1], extra?: Parameters<typeof recordCapturedReport>[2]) {
+			const outcome = recordCapturedReport(session, captured, extra);
+			reportIdentityMemo = undefined;
+			return outcome;
 		}
 		/** Enqueue a persisted judgement obligation bound to current versions.
 		 *  A live pending obligation for the same kind/subject (e.g. a
@@ -2325,8 +2485,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				terminalizeObligation(ctx, ob.id, ob.kind, `retry_limit_reached:${extra.retryCount}`);
 				return;
 			}
-			if (ob.kind === "thread" || ob.kind === "stop") return;
-			else if (ob.kind === "ledger") void judging.queue.enqueue(ledgerJob(ctx, ledgerOwnerForObligation(ob)));
+			if (ob.kind === "stop") return;
+			if (ob.kind === "thread") {
+				// Seventh review 5: a restored thread record is live work —
+				// the judgement that would classify the owner's reply was
+				// lost to a restart and the record is never re-dispatched
+				// otherwise (the judge is normally dispatched from the
+				// answer path). Re-run it, reusing the record. Only a
+				// thread carrying an owner reply has work the judge must
+				// do; a waiting_owner thread with no reply waits for the
+				// owner, not for a judge.
+				const decision = state?.decisions.find((d) => d.id === ob.subjectId);
+				if (decision && decisionOpen(decision) && decision.thread.some((m) => m.role === "owner" && m.text.trim() !== "")) runThreadJudge(ctx, ob.subjectId, ob.id);
+				return;
+			}
+			if (ob.kind === "ledger") void judging.queue.enqueue(ledgerJob(ctx, ledgerOwnerForObligation(ob)));
 			else if (ob.kind === "plan") enqueuePlanReview(ctx);
 			else if (ob.kind === "triage") enqueueReportJudges(ctx, ob.subjectId, extra.candidates?.length ? extra.candidates : state?.nodes.filter((n) => n.status === "candidate").map((n) => n.id) ?? [], "triage");
 			else if (ob.kind === "acceptance") enqueueReportJudges(ctx, ob.subjectId, [], "acceptance");
@@ -2348,6 +2521,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			for (const ob of [...state.obligations]) {
 				if (ob.status !== "pending") continue;
 				try { dispatchObligation(ctx, ob as unknown as SchedulerObligation); } catch { /* stays pending for the next refill */ }
+			}
+			// Seventh review 5: a thread judgement lost to a restart before
+			// its record was written strands the decision forever — the
+			// owner's answer is in the thread, the decision is open, and
+			// nothing re-dispatches the judge. Re-run it for every open
+			// decision carrying an owner reply that has no live thread
+			// record (those were dispatched above).
+			for (const decision of state.decisions) {
+				if (!decisionOpen(decision)) continue;
+				if (!decision.thread.some((m) => m.role === "owner" && m.text.trim() !== "")) continue;
+				if (state.obligations.some((o) => o.kind === "thread" && o.subjectId === decision.id && (o.status === "pending" || o.status === "running"))) continue;
+				try { runThreadJudge(ctx, decision.id); } catch { /* the next rebuild retries */ }
 			}
 		}
 		/** Bounded rejudgment: persist refill transitions (failed/timeout
@@ -2449,11 +2634,33 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 			pendingCompletion = undefined;
 		}
+		/** Seventh review 9: applySummaryAck advances the summary state
+		 *  machine, but the completed-control transition lives in the
+		 *  reducer's ack action (mutateCompletion). The direct-save ACK
+		 *  paths (live agent_end, recovery ack) must apply the SAME
+		 *  transition, or a completed goal keeps `active` control and a
+		 *  later start/auto-advance can re-trigger it. */
+		function syncCompletedControl(acked: SmartTodoState): SmartTodoState {
+			if (acked.completion.summaryState !== "acked" || acked.control.mode === "completed") return acked;
+			return {
+				...acked,
+				versions: { ...acked.versions, controlVersion: acked.versions.controlVersion + 1 },
+				control: { mode: "completed", setBy: "system", inputId: acked.control.inputId, seq: acked.seq + 1, reason: "completion acked", allowedActions: [], forbiddenActions: [] },
+			};
+		}
 		/** Request the one summary when work is clear and verification is
 		 *  satisfied. Used both at stop entry and after a judge pass that
 		 *  may have just created the missing verification records. */
 		function requestCompletionIfReady(ctx: ExtensionContext): boolean {
 			if (!state || durableDegraded() || state.completion.summaryState !== "none") return false;
+			// Seventh review 7: never summarize over an unfinished ledger.
+			// A first-round ledger judgement has no durable obligation
+			// record for completionBlockers to see, and an admitted-but-
+			// unconsumed input has not been judged at all: an in-flight
+			// judgement or a queued input means requirements may still
+			// land after the summary goes out.
+			if (judging.queue.size() > 0) return false;
+			if (state.inputs.some((e) => e.state === "queued")) return false;
 			if (completionBlockers(state).length > 0) return false;
 			try {
 				if (goalVerificationForState(state, { now: nowIso() }).state !== "satisfied") return false;
@@ -2798,7 +3005,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						}
 						const trustedForDraft = trusted && (!d.baseGoalId || trusted.nativeGoalId === d.baseGoalId) ? trusted : undefined;
 						const next = mutateInternal(base, { op: "onboarding", action: "confirm", confirmation, ownerEvent: ev, ...(trustedForDraft ? { nativeGoalId: trustedForDraft.nativeGoalId } : {}) }, limits(), "user");
+						// Seventh review 12: a confirm replacing a committed
+						// goal isolates the dispatch epoch (old children and
+						// judgements belong to the old goal).
+						const previousGoalKey = state ? goalKey(state) : undefined;
 						save(ctx, next);
+						if (previousGoalKey !== undefined && goalKey(next) !== previousGoalKey) isolateGoalReplacement(ctx);
 						// Journal the confirmed draft status, then stop tracking it
 						// locally (state.onboarding now carries the confirmed draft).
 						pi.appendEntry("smart-todo-onboarding", { draft: { ...d, status: "draft_confirmed", confirmation } });
@@ -2870,7 +3082,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const rawParts = [input.result, input.evidence, input.method, ...(Array.isArray(input.caveats) ? input.caveats : []), ...(Array.isArray(input.discoveries) ? input.discoveries : [])].filter((v): v is string => typeof v === "string" && v.trim() !== "");
 					if (rawParts.length > 0) {
 						const captured = captureReport({ nodeId: input.id, output: rawParts.join("\n\n"), sourceAgentId: typeof input.agentId === "string" ? input.agentId : undefined, dispatchId: typeof input.ref === "string" ? input.ref : undefined, createdAt: nowIso() });
-						recordCapturedReport({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: old.goalId, branchId: branchIdOf(ctx) } }, captured, { nodeStatus: old.nodes.find((n) => n.id === input.id)?.status });
+						recordCapturedReportTracked({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: old.goalId, branchId: branchIdOf(ctx) } }, captured, { nodeStatus: old.nodes.find((n) => n.id === input.id)?.status });
 					}
 				} catch { /* raw capture is best-effort; the reducer record still lands */ }
 			}
@@ -2897,7 +3109,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const base = answerEventId && answerText ? registerOwnerAnswerInput(old, answerEventId, answerText) : old;
 			const next = mutate(base, input, limits(), origin, first ? human.at(-1) && redact(human.at(-1)!.slice(0, 512)).slice(0, 160) : undefined);
 			if (next !== old) {
-				if (old && goalKey(old) !== goalKey(next)) judging.queue.cancel();
+				// Seventh review 12: a goal change through a public op
+				// isolates the dispatch epoch exactly like goal_confirm.
+				if (old && goalKey(old) !== goalKey(next)) isolateGoalReplacement(ctx);
 				backoff = 1;
 				nextReminder = turn;
 				save(ctx, { ...next, pendingContext: origin === "user" || !old });
@@ -3301,7 +3515,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					baseControl: defaultActiveControl(), inputWatermark: state.versions.inputWatermark,
 					activeGoalId: state.goalId, enabled: on(),
 				} as never, state.inputs.map((e) => ({ ...e, source: "owner" as const })) as InputEvent[]);
-				if (derived.mode !== state.control.mode) {
+				// Seventh review 11: the replayed derivation defers a
+				// queued resume (input.ts) — a withdrawal must not lift
+				// the pause. A `completed` control is system-set by the
+				// ack, not by any input event: the replay must not move
+				// it either.
+				if (derived.mode !== state.control.mode && state.control.mode !== "completed") {
 					save(ctx, mutateInternal(state, { op: "control", mode: derived.mode, reason: `input ${eventId} withdrawn`, inputId: eventId, ownerMessageId: eventId }, limits(), "user"));
 				}
 			} catch { /* withdrawn record stands; gates re-derive on next input */ }
@@ -3310,6 +3529,13 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				baseControl: state.control, inputWatermark: state.versions.inputWatermark, enabled: on(),
 			} as never).map((e) => e.eventId);
 			for (const id of released) {
+				// Seventh review 11: a queued RESUME takes effect only
+				// when the host actually applies/consumes it — a
+				// withdrawal-driven release must not pre-apply it and
+				// lift the pause behind its back (deriveControl defers
+				// queued resume for exactly this).
+				const entry = state.inputs.find((e) => e.eventId === id);
+				if (entry && classifyInput(entry.text, { mode: state.control.mode, planMode: planning(ctx), summaryFailed: state.completion.summaryFailed, enabled: on(), activeGoalId: state.goalId }).kind === "resume") continue;
 				try {
 					const applied = applyInputEvent({
 						events: state.inputs.map((e) => ({ ...e, source: "owner" as const })), control: state.control,
@@ -3781,13 +4007,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						// Bump past the hostAccepted save above: recovered.state
 						// derives from it, so +1 alone would collide on revision
 						// and save() would dedupe the ack out of the journal.
-						save(ctx, { ...recovered.state, revision: Math.max(recovered.state.revision, persistedRevision ?? 0) + 1 });
-						state = recovered.state;
+						// Seventh review 9: the recovery ack gets the same
+						// completed-control sync as the live path.
+						const recoveredState = recovered.action === "ack" ? syncCompletedControl(recovered.state) : recovered.state;
+						save(ctx, { ...recoveredState, revision: Math.max(recoveredState.revision, persistedRevision ?? 0) + 1 });
+						state = recoveredState;
 						// Execute the recovery action through the live paths:
 						// an ack finalizes (native payload + t0 close); a resend
 						// actually re-dispatches the summary request. Saving a
 						// state transition alone recovers nothing.
-						if (recovered.action === "ack") finalizeAckedCompletion(ctx, recovered.state);
+						if (recovered.action === "ack") finalizeAckedCompletion(ctx, recoveredState);
 						else if (recovered.action === "resend") { currentRunId = undefined; dispatchSummary(ctx, `attempt-${nextSeq()}`); }
 						else pendingCompletion = undefined;
 					} else if (recovered.action === "failed") pendingCompletion = undefined;
@@ -3984,7 +4213,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// Review6 B11: when the consumption event carries the
 			// admission's queueId, bind by exact identity — identical
 			// queued texts never cross-bind.
-			const typed = takePendingInput(prompt, "queueId" in event && typeof event.queueId === "string" && event.queueId ? event.queueId : undefined);
+			const queueId = "queueId" in event && typeof event.queueId === "string" && event.queueId ? event.queueId : undefined;
+			// Seventh review 14 (BAS gap): a before_agent_start without
+			// the admission's queueId carries no delivery identity. With
+			// several identical announcements pending, FIFO text matching
+			// cross-binds a stale one (observed: OWNER_INPUT recorded for
+			// a message never delivered). Skip owner acceptance in that
+			// ambiguous case — the delivered message's message_end
+			// carries its queueId and binds exactly.
+			const ambiguous = queueId === undefined && pendingInputs.filter((entry) => now() - entry.at <= INPUT_MATCH_MS && squash(entry.text) === squash(prompt)).length > 1;
+			const typed = ambiguous ? undefined : takePendingInput(prompt, queueId);
 			// Our own continuation / resume, a native goal continuation and a
 			// stop-hook continuation all arrive here as a "prompt". Only a prompt
 			// that IS the announced input, word for word, is the owner's; a steer
@@ -4247,7 +4485,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					// child agent id, not the carrier/tool-call id, so a
 					// preview and the full delivery share one report id.
 					const captured = captureReport({ nodeId, output: text, preview: delivery.preview === true, status: delivery.failed ?? "completed", error: delivery.error, sourceAgentId: ids.agentId, dispatchId: ids.agentId ?? ids.ref, createdAt: nowIso() });
-					recordCapturedReport({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: state.goalId, branchId: branchIdOf(ctx) } }, captured, { nodeStatus: state.nodes.find((n) => n.id === nodeId)?.status ?? "dropped" });
+					recordCapturedReportTracked({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: state.goalId, branchId: branchIdOf(ctx) } }, captured, { nodeStatus: state.nodes.find((n) => n.id === nodeId)?.status ?? "dropped" });
 				} catch { /* store is a mirror; the reducer record below still lands */ }
 			}
 			if (!state.nodes.some((n) => n.id === nodeId)) return lost(`node ${nodeId} is no longer on the map (archived or replaced) — add a node for it first`);
@@ -4424,7 +4662,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					if (sessionId) {
 						try {
 							const capturedReport = captureReport({ nodeId, output: body, preview: delivery.preview === true, status: delivery.status === "completed" ? "completed" : delivery.status, error: delivery.error, sourceAgentId: id, dispatchId: id, createdAt: nowIso() });
-							recordCapturedReport({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: state.goalId, branchId: branchIdOf(ctx) } }, capturedReport, { nodeStatus: state.nodes.find((n) => n.id === nodeId)?.status ?? "completed" });
+							recordCapturedReportTracked({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: state.goalId, branchId: branchIdOf(ctx) } }, capturedReport, { nodeStatus: state.nodes.find((n) => n.id === nodeId)?.status ?? "completed" });
 						} catch { /* counterevidence capture is best-effort */ }
 					}
 					propagateLateCounterevidence(ctx, nodeId, id, fingerprint(`${delivery.status}\n${body}\n${delivery.error ?? ""}`));
@@ -4611,7 +4849,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						if (sessionId) {
 							try {
 								const cap = captureReport({ nodeId, output: output.text, preview: output.preview === true, status: output.failed ?? "completed", error: output.error, sourceAgentId: output.agentId, dispatchId: output.agentId ?? event.toolCallId, createdAt: nowIso() });
-								recordCapturedReport({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: state.goalId, branchId: branchIdOf(ctx) } }, cap, { nodeStatus: state.nodes.find((n) => n.id === nodeId)?.status ?? "completed" });
+								recordCapturedReportTracked({ sessionId, store: { appendReportRaw, appendReportSummary, appendReportUpgrade, appendReportUnavailable, readReport } as never, options: { goalId: state.goalId, branchId: branchIdOf(ctx) } }, cap, { nodeStatus: state.nodes.find((n) => n.id === nodeId)?.status ?? "completed" });
 							} catch { /* counterevidence capture is best-effort */ }
 						}
 						propagateLateCounterevidence(ctx, nodeId, output.agentId ?? event.toolCallId, fingerprint(`${output.failed ?? "completed"}\n${output.text.trim()}\n${output.failed ? output.error ?? "" : ""}`));
@@ -5267,8 +5505,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						if (isSummaryAckFor(state, candidate)) {
 							const applied = applySummaryAck(state, candidate);
 							if (applied.ok) {
-								save(ctx, { ...applied.state, revision: applied.state.revision + 1 });
-								finalizeAckedCompletion(ctx, applied.state);
+								// Seventh review 9: sync the completed control
+								// the reducer's ack action would have set.
+								const synced = syncCompletedControl(applied.state);
+								save(ctx, { ...synced, revision: synced.revision + 1 });
+								finalizeAckedCompletion(ctx, synced);
 							}
 						}
 					}

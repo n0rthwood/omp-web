@@ -142,7 +142,7 @@ function captureExtensionFor(captured) {
 			});
 		});
 		pi.on("before_agent_start", (event) => {
-			captured.push({ kind: "before_agent_start", reason: event.reason, prompt: typeof event.prompt === "string" ? event.prompt : undefined, hasQueueIdKey: "queueId" in event });
+			captured.push({ kind: "before_agent_start", reason: event.reason, prompt: typeof event.prompt === "string" ? event.prompt : undefined, queueId: "queueId" in event && typeof event.queueId === "string" ? event.queueId : undefined, hasQueueIdKey: "queueId" in event });
 		});
 	};
 }
@@ -346,6 +346,49 @@ test("real turn: message_end consumption matches by queueId where FIFO text orde
 		// The consumption bound q3 by identity, not by FIFO text position.
 		await until(() => stateOf(session)?.inputs.find(e => e.eventId === q3)?.state === "applied", "consumption applied the third admission");
 		assert.notEqual(stateOf(session)?.inputs.find(e => e.eventId === q2)?.state, "applied", "the stale second announcement was not bound by FIFO text order");
+	} finally {
+		if (modelState) modelState.gateOpen = true;
+		gate.resolve();
+		await session.dispose();
+	}
+});
+
+// Seventh review 14 (BAS gap): a queued message delivered as a NEW run
+// fires before_agent_start — the SDK lifts the queued message's admission
+// stamp onto that event, so the plugin binds the run start to the exact
+// admission it consumes instead of FIFO-matching identical announcements.
+test("real turn: the queued follow-up's before_agent_start carries its admission queueId", { timeout: 120000 }, async () => {
+	const captured = [];
+	const session = await start(captureExtensionFor(captured));
+	const gate = deferred();
+	let modelState;
+	try {
+		await confirmGoal(session, "Ship the BAS queue identity");
+		modelState = await gatedOffline(session, gate);
+		const TEXT = "queued follow-up for the BAS lift";
+		const qf = "host-queue-bas-f1";
+		const promptDone = session.prompt("initial instruction for the BAS lift").then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+		await until(() => modelState.calls >= 1, "the run's first model call to start");
+		// Admission exactly as the host does it (dispatchOrderedUserInput):
+		// plugin input admission first, then the queue stamp.
+		await session.extensionRunner.emitInput(TEXT, undefined, "rpc", qf);
+		await session.followUp(TEXT, undefined, { queueId: qf });
+		await until(() => stateOf(session)?.inputs.some(e => e.eventId === qf && e.state === "queued"), "the admission recorded as queued");
+		// Release the run: it settles, then the queued follow-up is
+		// delivered as a NEW run — its before_agent_start must carry the
+		// admission identity, not guess by FIFO text.
+		modelState.gateOpen = true;
+		gate.resolve();
+		const settled = await promptDone;
+		assert.ok(settled.ok, `the run settled: ${settled.error}`);
+		await session.waitForIdle();
+		const basStarts = captured.filter(e => e.kind === "before_agent_start" && e.queueId === qf);
+		assert.ok(basStarts.length >= 1, "the queued follow-up's before_agent_start carries its admission queueId");
+		assert.ok(basStarts.some(e => typeof e.prompt === "string" && e.prompt.includes(TEXT)), "the start's prompt is the delivered follow-up");
+		// The plugin bound the delivery to the exact admission.
+		await until(() => stateOf(session)?.inputs.find(e => e.eventId === qf)?.state === "applied", "the follow-up admission applied by identity");
+		const ownerInputs = branch(session).filter(e => e.customType === "smart-todo-owner-input");
+		assert.ok(ownerInputs.some(e => e.data?.event?.inputEventId === qf), "the owner-input journal names the admission");
 	} finally {
 		if (modelState) modelState.gateOpen = true;
 		gate.resolve();
