@@ -30,7 +30,14 @@ import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-sett
 // The native-continuation arbiter must enforce the SAME auto-advance/cycle
 // budget the plugin scheduler enforces (BLOCKER 10), so the exhaustion
 // predicate comes from the plugin's own pure protocol module — no drift.
+// #220-3: the charge is booked through the plugin's OWN state owner
+// (chargeSmartTodoWake -> recordCycleWake -> save), so a native continuation
+// is counted against the cycle budget exactly like the plugin's stop-continue
+// path — no second bookkeeping rule, and no journal append behind the
+// plugin's in-memory state (which its next revision-bearing save would
+// clobber).
 import { cycleExhausted, type AutoAdvanceCycle } from "../../plugins/smart-todo/src/protocol";
+import { chargeSmartTodoWake } from "../../plugins/smart-todo/src/index";
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import type { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -965,9 +972,70 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // auto-advance/wake budget (cycleExhausted) plus the onboarding-draft,
   // control-mode, summaryFailed and terminal-root gates. Reading the full
   // journal on each call keeps it in step with the latest committed state.
-  // The goal's durable state is never mutated by the gate; it only withholds
-  // the enqueue, so a later owner action resumes continuation normally.
+  // The native GOAL's durable state is never mutated by the gate; it only
+  // withholds the enqueue, so a later owner action resumes continuation
+  // normally.
+  //
+  // #220-3: a native goal continuation is charged into the unified wake
+  // budget when it is actually DELIVERED to an agent turn — not at the gate,
+  // and not when promptCustomMessage resolves. The SDK's RpcGoalController
+  // consults session.goalContinuationGate when it SCHEDULES a continuation
+  // AND when it ADMITS it (rpc-goal.ts #scheduleContinuation), and probes it
+  // on session changes; charging there spends wakes without dispatch — with
+  // one wake left the schedule probe would consume it and the admission would
+  // then REJECT the continuation that should have run. The gate therefore
+  // stays READ-ONLY. Charging at promptCustomMessage RESOLUTION is too late
+  // as well: that promise resolves only after the ENTIRE agent run —
+  // post-prompt recovery and the session_stop hooks included (agent-session.ts
+  // #promptWithMessage awaits the full run before returning true) — so the
+  // plugin's own stop-continue scheduler can spend the same last wake inside
+  // session_stop before the host's charge lands, exceeding maxAutoWakes; and
+  // an owner input opening a fresh cycle in that window would receive the
+  // previous turn's charge. The earliest host-observable pickup point is the
+  // agent loop's message_start for the custom message: the run has started
+  // and the message has reached the turn, yet the run has not ended — so the
+  // charge lands well before stop arbitration. A dispatch that is blocked,
+  // dropped or refused never starts a run and never emits message_start, so
+  // it stays charge-free. Each delivery is charged exactly once through the
+  // plugin's state owner (chargeSmartTodoWake -> recordCycleWake -> save), so
+  // the plugin's in-memory state, persistedRevision and the durable store
+  // move together: a host journal append would be clobbered by the plugin's
+  // next revision-bearing save reusing the revision number. What gets charged
+  // is owned by the plugin's epoch-scoped state, so a reset with no new Smart
+  // TODO state charges nothing and never republishes a pre-reset snapshot.
+  const chargeNativeContinuationWake = (): void => {
+    try {
+      chargeSmartTodoWake(sessionManager.getSessionId(), "native_goal_continuation");
+    } catch { /* budget bookkeeping must never block the continuation itself */ }
+  };
   session.goalContinuationGate = () => smartTodoAllowsNativeContinuation(sessionManager.getEntries());
+  // Delivery observation: subscribe to the session's agent event stream and
+  // charge when the goal-continuation custom message actually reaches an
+  // agent turn (message_start). The agent emits it synchronously to
+  // subscribers as the run loop takes the message in — after actual pickup (a
+  // blocked, dropped or refused dispatch never starts a run, so it stays
+  // charge-free) and before the run ends (so the charge lands before the
+  // session_stop arbitration that would otherwise spend the same wake). This
+  // is a read-only side subscriber: the session's own event pipeline and the
+  // controller's promptCustomMessage promise are untouched. A session whose
+  // agent exposes no subscribe (minimal test stubs) is simply not observed.
+  // session.agent is typed as the SDK's Agent; the listener reads only a few
+  // event fields, so cast to the minimal subscribe shape (test stubs may omit
+  // subscribe) and narrow the event at runtime with `in` guards.
+  const agentStream = session.agent as unknown as { subscribe?: (listener: (event: unknown) => void) => () => void } | undefined;
+  let unsubscribeDelivery: (() => void) | undefined;
+  if (agentStream && typeof agentStream.subscribe === "function") {
+    unsubscribeDelivery = agentStream.subscribe((event) => {
+      try {
+        if (event && typeof event === "object" && "type" in event && event.type === "message_start" && "message" in event) {
+          const message = event.message;
+          if (message && typeof message === "object" && "role" in message && "customType" in message && message.role === "custom" && message.customType === "goal-continuation") {
+            chargeNativeContinuationWake();
+          }
+        }
+      } catch { /* budget bookkeeping must never break the run */ }
+    });
+  }
 
   // Shadow registry: runRpcMode's own registry is a local const, unreachable
   // from here. This one subscribes to the same bus for snapshots/transcript
@@ -3041,6 +3109,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    unsubscribeDelivery?.();
     recap.dispose();
     subagents.dispose();
     subagentHistory.clear();

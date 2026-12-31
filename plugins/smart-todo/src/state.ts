@@ -33,7 +33,6 @@ import {
 	type SmartTodoGoalDraft,
 	type SmartTodoInputEvent,
 	type SmartTodoOwnerDecision as ProtocolOwnerDecision,
-	type SmartTodoReportRecord,
 	type SmartTodoThreadMessage as ProtocolThreadMessage,
 	type SmartTodoVersions,
 	type SmartTodoVision,
@@ -288,7 +287,6 @@ export interface SmartTodoState {
 	 *  by the host/judge pipeline, never by the agent tool path. */
 	acceptanceRuns?: { runId: string; nodeId: string }[];
 	inputs: SmartTodoInputEvent[];
-	reports: SmartTodoReportRecord[];
 	goalId?: string;
 	sessionId?: string;
 	branchId?: string;
@@ -419,7 +417,6 @@ const MAX_ACCEPTANCE_RUNS = 64;
  *  by bytes long before they can exhaust the 48 KiB state. Full texts
  *  stay in the durable store/journal archive. */
 export const MAX_INPUT_PROJECTION_BYTES = 28672;
-const MAX_REPORT_RECORDS = 128;
 const MAX_VERIFICATIONS = 48;
 
 const HARD_MAX_NODES = 256;
@@ -643,7 +640,6 @@ function emptyState(): SmartTodoState {
 		obligations: [],
 		acceptanceRuns: [],
 		inputs: [],
-		reports: [],
 		mainline: { text: "", seq: 0 },
 		btw: [],
 		audit: [],
@@ -969,7 +965,7 @@ function sameContent(a: SmartTodoState, b: SmartTodoState): boolean {
 		requirements: s.requirements, verdicts: s.verdicts, decisions: s.decisions, provisionalFindings: s.provisionalFindings ?? [], disabled: s.disabled ?? false,
 		vision: s.vision, verifications: s.verifications, authorizations: s.authorizations,
 		control: s.control, onboarding: s.onboarding, completion: s.completion,
-		cycle: s.cycle, obligations: s.obligations, acceptanceRuns: s.acceptanceRuns, inputs: s.inputs, reports: s.reports, goalId: s.goalId,
+		cycle: s.cycle, obligations: s.obligations, acceptanceRuns: s.acceptanceRuns, inputs: s.inputs, goalId: s.goalId,
 	}, (key, value) => (key === "updatedSeq" ? undefined : value));
 	return pick(a) === pick(b);
 }
@@ -1409,7 +1405,6 @@ function isStateV3(data: unknown): data is SmartTodoState {
 	// existed stay valid; a present field must be a bounded marker list.
 	if (data.acceptanceRuns !== undefined && (!Array.isArray(data.acceptanceRuns) || data.acceptanceRuns.length > MAX_ACCEPTANCE_RUNS || data.acceptanceRuns.some((r) => !isPlainObject(r) || !isNonEmptyString(r.runId) || !isNonEmptyString(r.nodeId)))) return false;
 	if (!Array.isArray(data.inputs) || data.inputs.length > MAX_INPUTS || data.inputs.some((e) => !isPlainObject(e) || !isNonEmptyString(e.eventId) || !counter(e.seq) || typeof e.text !== "string" || !["queued", "applied", "withdrawn"].includes(e.state as string) || typeof e.arrivedAt !== "string")) return false;
-	if (!Array.isArray(data.reports) || data.reports.length > MAX_REPORT_RECORDS || data.reports.some((r) => !isPlainObject(r) || !isNonEmptyString(r.reportId) || !isNonEmptyString(r.nodeId) || typeof r.fullAvailable !== "boolean" || typeof r.previewOnly !== "boolean" || !counter(r.version) || typeof r.createdAt !== "string")) return false;
 	if (!Array.isArray(data.decisions) || data.decisions.length > MAX_DECISIONS || !serialIds(data.decisions, /^d[1-9]\d*$/)) return false;
 	if (data.decisions.some((d) => !isV3Decision(d))) return false;
 	if (data.provisionalFindings !== undefined && (!Array.isArray(data.provisionalFindings) || data.provisionalFindings.length > 64 || data.provisionalFindings.some((f) => !isPlainObject(f) || !isNonEmptyString(f.judgementId) || (f.kind !== "acceptance" && f.kind !== "stop") || (f.type !== "gap" && f.type !== "decision") || !isNonEmptyString(f.key) || !isPlainObject(f.raw) || !isNonEmptyString(f.verdictId)))) return false;
@@ -1499,7 +1494,7 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 		branchId: sessionKey ?? `migrated-branch-${seedSuffix}`,
 		vision: typeof legacy.goal.text === "string" && legacy.goal.text ? { original: legacy.goal.text, successCriteria: legacy.requirements.map((r) => r.text as string), constraints: [] as string[], ownerMessages: [] as never[], updatedSeq: legacy.seq } : undefined,
 		control: freshControl(legacy.seq, "migrated from v2"), onboarding: null, legacyConfirmed: true,
-		completion: freshCompletion(), cycle: null, obligations: [], inputs: [], reports: [],
+		completion: freshCompletion(), cycle: null, obligations: [], inputs: [],
 		goalId: typeof (legacy.goal as Record<string, unknown>).nativeGoalId === "string" && (legacy.goal as Record<string, unknown>).nativeGoalId
 			? (legacy.goal as Record<string, unknown>).nativeGoalId as string
 			: `migrated-goal-${sessionKey ?? seedSuffix}`,
@@ -1508,18 +1503,32 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 	return migrated as unknown as SmartTodoState;
 }
 
-/** Accept a v3 snapshot as-is, or validate and migrate a v2 snapshot.
- *  Returns undefined for anything else (including v1). */
+/** #220-1: 0.5.91 persisted a `reports` array on the state that no reducer
+ *  ever populated (the authoritative report records are the durable store's
+ *  snapshot reports). Legacy snapshots still validate; strip the dead key
+ *  on load so the field never resurfaces. */
+function stripLegacyReports(state: SmartTodoState): SmartTodoState {
+	const src = state as SmartTodoState & { reports?: unknown };
+	if (src.reports === undefined) return state;
+	const { reports: _dropped, ...rest } = src;
+	return rest as SmartTodoState;
+}
+
+/** Accept a v3 snapshot as-is (stripping the dead legacy `reports` key), or
+ *  validate and migrate a v2 snapshot. Returns undefined for anything else
+ *  (including v1). */
 export function normalizeState(data: unknown): SmartTodoState | undefined {
 	if (isStateV3(data)) {
 		// #219-2: a pre-marker snapshot loads as-is; consumers read the
 		// optional field with an empty-list default. Normalize a missing
 		// field to [] only when the snapshot is otherwise accepted, so
 		// the in-memory state always carries the marker list.
-		if (data.acceptanceRuns === undefined) return { ...(data as unknown as SmartTodoState), acceptanceRuns: [] };
-		return data;
+		const accepted: SmartTodoState = data.acceptanceRuns === undefined
+			? { ...(data as unknown as SmartTodoState), acceptanceRuns: [] }
+			: data as unknown as SmartTodoState;
+		return stripLegacyReports(accepted);
 	}
-	if (isStateV2(data)) return migrateStateV2toV3(data);
+	if (isStateV2(data)) return stripLegacyReports(migrateStateV2toV3(data));
 	return undefined;
 }
 
@@ -1673,7 +1682,6 @@ export function goalVerificationForState(state: SmartTodoState, opts: {
 
 export interface StateUnhandledReport {
 	nodeId: string;
-	reportId?: string;
 	reason: string;
 }
 
@@ -1681,9 +1689,9 @@ export interface StateUnhandledReport {
  *  completion.ts `unhandledReports` — state.ts must not import
  *  completion.ts (completion imports state), so the structural check
  *  lives here and both gates share this implementation's semantics:
- *  incomplete/failed reports, reports on open nodes, reports arriving
- *  after the node closed (updatedSeq > completedSeq), and `state.reports`
- *  records whose node is open or missing. */
+ *  incomplete/failed reports, reports on open nodes, and reports arriving
+ *  after the node closed (updatedSeq > completedSeq). #220-1: the dead
+ *  `state.reports` record scan is gone — records live in the durable store. */
 export function stateUnhandledReports(state: SmartTodoState): StateUnhandledReport[] {
 	const OPEN = ["candidate", "proposed", "pending", "in_progress", "blocked"] as const;
 	const out: StateUnhandledReport[] = [];
@@ -1699,14 +1707,6 @@ export function stateUnhandledReports(state: SmartTodoState): StateUnhandledRepo
 		} else if (n.status === "completed" && typeof n.completedSeq === "number" && typeof n.updatedSeq === "number" && n.updatedSeq > n.completedSeq) {
 			seen.add(n.id);
 			out.push({ nodeId: n.id, reason: `unhandled report for node ${n.id}: the report arrived after the node was completed, so the closing evidence predates it` });
-		}
-	}
-	for (const record of state.reports ?? []) {
-		if (seen.has(record.nodeId)) continue;
-		const node = (state.nodes ?? []).find((n) => n.id === record.nodeId);
-		if (!node || (OPEN as readonly string[]).includes(node.status)) {
-			seen.add(record.nodeId);
-			out.push({ nodeId: record.nodeId, reportId: record.reportId, reason: node ? `unhandled report ${record.reportId} for node ${node.id}: node is ${node.status}` : `unhandled report ${record.reportId} for unknown node ${record.nodeId}` });
 		}
 	}
 	return out;
@@ -1766,7 +1766,7 @@ export function completionBlockers(state: SmartTodoState): string[] {
 		if (decisionOpen(d)) out.push(`owner decision ${d.id} is unanswered: ${brief(d.question, 160)}`);
 	}
 	for (const report of stateUnhandledReports(state)) {
-		out.push(`unhandled report for node ${report.nodeId}${report.reportId ? ` (${report.reportId})` : ""}: ${brief(report.reason, 240)}`);
+		out.push(`unhandled report for node ${report.nodeId}: ${brief(report.reason, 240)}`);
 	}
 	// A bare `met` claim without a current verified record blocks
 	// completion (A.2): claim status alone is not verification.
@@ -2765,7 +2765,6 @@ function obligationView(state: SmartTodoState, obligation?: JudgementObligation)
 		goalId: state.goalId, goalVersion: state.versions.goalVersion, businessVersion: state.versions.businessVersion,
 		requirementVersion: state.versions.requirementVersion, evidenceVersion: state.versions.evidenceVersion,
 		threadVersion: state.versions.threadVersion, completionVersion: state.versions.completionVersion,
-		reports: Object.fromEntries(state.reports.map((r) => [r.reportId, r.version])),
 	};
 }
 

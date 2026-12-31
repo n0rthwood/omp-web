@@ -1,5 +1,5 @@
 import type { JudgeMaterials } from "./judge";
-import { lastThreadMessage, latestReportRecordFor, readReportText, statusLabel } from "./report-capture";
+import { lastThreadMessage, statusLabel } from "./report-capture";
 import { decisionOpen, decisionResolved, decisionWaitingOwner } from "./protocol";
 import type { Delivery, DeliveryRequirement } from "./questions";
 import { escapeData, lineage, MAX_RECAP_BYTES, openWork, renderFull, type SmartTodoNode, type SmartTodoState, type SmartTodoVerdict } from "./state";
@@ -129,21 +129,15 @@ function reportText(n: SmartTodoNode | undefined, full?: string): string {
 }
 
 /**
- * The report text of one node, raw-first (§8.3): a durable report record with
- * full text replaces the bounded node summary whole; a preview record renders
- * the delivered head plus an explicit PREVIEW ONLY marker; an unavailable
- * record states why — a head is never presented as the full report.
+ * The report text of one node, raw-first (§8.3): the caller-supplied full
+ * report text (the durable store's record) replaces the bounded node summary
+ * whole. #220-1: the dead `state.reports` record fallback is gone — report
+ * records live in the durable store and reach the materials through the
+ * `full` parameter or the by-id lookup path, never through the state.
  */
 export function reportTextForNode(state: SmartTodoState, nodeId: string, full?: string): string {
 	if (full?.trim()) return full;
-	const record = latestReportRecordFor(state.reports ?? [], nodeId);
-	if (!record) return reportText(node(state, nodeId));
-	const view = readReportText(record);
-	const head = [`(report record ${record.reportId}${view.version !== undefined ? ` v${view.version}` : ""}: ${view.availability})`, ...(view.marker ? [view.marker] : [])];
-	if (view.availability === "full") return [...head, "--- raw report (full, untruncated) ---", view.text].join("\n");
-	const body = reportText(node(state, nodeId));
-	if (view.availability === "preview") return [...head, "--- delivered head (verbatim) ---", view.text, body].join("\n");
-	return [...head, body].join("\n");
+	return reportText(node(state, nodeId));
 }
 
 /** Fast side-track materials: just the question and the current mainline,

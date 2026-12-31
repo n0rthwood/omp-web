@@ -65,19 +65,17 @@ const UNDECIDED_NODE_STATUSES = ["candidate", "proposed"] as const;
 export interface UnhandledReport {
 	/** The node the stored report belongs to. */
 	nodeId: string;
-	/** The `state.reports` record id when the report came from that store. */
-	reportId?: string;
 	reason: string;
 }
 
 /**
  * Stored reports that have not been processed (4.2 / A.1): a report filed
  * on a node that is still open, an incomplete/failed (head-only) report
- * that no judgement accepted, a report that arrived after its node was
- * closed (the closing evidence predates it), or a `state.reports` record
- * whose node is still open or no longer exists. Filing a report alone
- * never closes or satisfies work — the node must move on (done/drop) or
- * the report must be reflected in the node's status/evidence.
+ * that no judgement accepted, or a report that arrived after its node was
+ * closed (the closing evidence predates it). #220-1: the dead `state.reports`
+ * record scan is gone — records live in the durable store. Filing a report
+ * alone never closes or satisfies work — the node must move on (done/drop)
+ * or the report must be reflected in the node's status/evidence.
  */
 export function unhandledReports(state: SmartTodoState): UnhandledReport[] {
 	const out: UnhandledReport[] = [];
@@ -95,14 +93,6 @@ export function unhandledReports(state: SmartTodoState): UnhandledReport[] {
 		} else if (n.status === "completed" && typeof n.completedSeq === "number" && typeof n.updatedSeq === "number" && n.updatedSeq > n.completedSeq) {
 			seen.add(n.id);
 			out.push({ nodeId: n.id, reason: `unhandled report for node ${n.id}: the report arrived after the node was completed, so the closing evidence predates it` });
-		}
-	}
-	for (const record of state.reports ?? []) {
-		if (seen.has(record.nodeId)) continue;
-		const node = (state.nodes ?? []).find((n) => n.id === record.nodeId);
-		if (!node || (OPEN_NODE_STATUSES as readonly string[]).includes(node.status)) {
-			seen.add(record.nodeId);
-			out.push({ nodeId: record.nodeId, reportId: record.reportId, reason: node ? `unhandled report ${record.reportId} for node ${node.id}: node is ${node.status}` : `unhandled report ${record.reportId} for unknown node ${record.nodeId}` });
 		}
 	}
 	return out;

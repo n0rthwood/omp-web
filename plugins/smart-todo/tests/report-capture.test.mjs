@@ -90,7 +90,7 @@ test("captureReport keeps a >48KiB raw report whole (read back unclipped)", () =
 	const captured = captureReport({ nodeId: "t1", dispatchId: "child-big", output: big });
 	assert.equal(captured.rawText, big, "capture does not clip");
 	const state = tree();
-	const rendered = renderReportById({ ...state, reports: [captured] }, captured.reportId);
+	const rendered = renderReportById(state, captured.reportId, { reportRecords: [captured] });
 	assert.ok(new TextEncoder().encode(rendered).length > 49152, "by-id read does not clip");
 	assert.match(rendered, /Availability: full/);
 	assert.ok(rendered.includes("long evidence line long evidence line"), "tail content present");
@@ -104,7 +104,7 @@ test("captureReport marks a preview head as previewOnly and never full", () => {
 	const view = readReportText(captured);
 	assert.equal(view.availability, "preview");
 	assert.match(view.marker, /PREVIEW ONLY/);
-	const rendered = renderReportById({ ...tree(), reports: [captured] }, captured.reportId);
+	const rendered = renderReportById(tree(), captured.reportId, { reportRecords: [captured] });
 	assert.match(rendered, /Availability: preview/);
 	assert.match(rendered, /PREVIEW ONLY/);
 	assert.doesNotMatch(rendered, /raw report \(full, untruncated\)/);
@@ -164,7 +164,7 @@ test("captureReport with no output is explicitly unavailable, never faked", () =
 	assert.equal(view.text, "");
 	assert.match(view.marker, /UNAVAILABLE:/);
 	assert.match(view.marker, /exited 1/);
-	const rendered = renderReportById({ ...tree(), reports: [captured] }, captured.reportId);
+	const rendered = renderReportById(tree(), captured.reportId, { reportRecords: [captured] });
 	assert.match(rendered, /Availability: unavailable/);
 	assert.match(rendered, /UNAVAILABLE:/);
 });

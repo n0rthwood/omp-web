@@ -156,9 +156,11 @@ test("BLOCKER 11: the gate is live — it re-reads the journal on each call, not
   const entries = [stateEntry({ ...baseState, cycle: cycle({ wakesSent: 0 }) })];
   const { session } = makeGateCompat(t, { entries });
   assert.equal(session.goalContinuationGate(), true, "fresh cycle: allowed");
-  // Mutate the SAME journal the session manager serves (the gate must see it).
-  entries[0] = stateEntry({ ...baseState, onboarding: { status: "draft_grounding" } });
+  // The journal is append-only and the gate reads the newest state entry, so a
+  // later state (an onboarding draft opened afterwards) is APPENDED, exactly as
+  // the plugin's own save would — the gate must see it, not a snapshot.
+  entries.push(stateEntry({ ...baseState, onboarding: { status: "draft_grounding" } }));
   assert.equal(session.goalContinuationGate(), false, "an onboarding draft opened afterwards blocks");
-  entries[0] = stateEntry(baseState);
+  entries.push(stateEntry(baseState));
   assert.equal(session.goalContinuationGate(), true, "clearing the draft re-allows continuation");
 });

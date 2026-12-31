@@ -482,7 +482,7 @@ test("blockers: synthetic gate views report obligations, decisions, onboarding a
 	const base = {
 		version: 3,
 		versions: { inputSeq: 0, inputWatermark: 0, businessVersion: 0, goalVersion: 1, requirementVersion: 1, evidenceVersion: 1, threadVersion: 0, controlVersion: 0, completionVersion: 0, projectionVersion: 0, goalDraftVersion: 0 },
-		vision: undefined, verifications: [satisfiedRecord], authorizations: [], inputs: [], reports: [], goalId: "goal-x", sessionId: "s", branchId: "b",
+		vision: undefined, verifications: [satisfiedRecord], authorizations: [], inputs: [], goalId: "goal-x", sessionId: "s", branchId: "b",
 		mainline: { text: "g", seq: 1 }, btw: [], audit: [], goal: { source: "plugin", text: "g" }, goalHistory: [], focus: null,
 		requirements: [{ id: "R0", text: "Runs", quote: "runs", source: { kind: "goal", seq: 1 }, origin: "owner", status: "met" }], nodes: [], decisions: [], verdicts: [], seq: 1, revision: 1, pendingContext: false, spend: { calls: 0, inputTokens: 0, outputTokens: 0 },
 		completion: { summaryState: "none", completionVersion: 0, attempts: 0, acknowledged: false, summaryFailed: false },
@@ -529,7 +529,7 @@ test("unhandled_report: a stored report on an open node blocks, and closing the 
 	assert.equal(completionBlockers(state).some((b) => b.kind === "unhandled_report"), false);
 });
 
-test("unhandled_report: a report filed after the node closed, an incomplete report, and a reports-store record on an open node all block", () => {
+test("unhandled_report: a report filed after the node closed and an incomplete report block", () => {
 	// Report after close: the closing evidence predates the report.
 	let late = agent(undefined, { op: "init", goal: "Late", items: [{ title: "x" }] });
 	late = agent(late, { op: "done", id: "t1", evidence: "earlier" });
@@ -541,13 +541,6 @@ test("unhandled_report: a report filed after the node closed, an incomplete repo
 	partial = agent(partial, { op: "start", id: "t1" });
 	partial = applyReport(partial, "t1", { result: "head only", evidence: "log", method: "ran", incomplete: true }, LIMITS).state;
 	assert.ok(completionBlockers(partial).some((b) => b.kind === "unhandled_report" && /incomplete/.test(b.reason)));
-	// state.reports record whose node is still open.
-	let open = agent(undefined, { op: "init", goal: "Open record", items: [{ title: "x" }] });
-	open = { ...open, reports: [{ reportId: "rep-2", nodeId: "t1", fullAvailable: true, previewOnly: false, version: 1, createdAt: "2026-12-30T00:00:00Z" }] };
-	const byRecord = completionBlockers(open).find((b) => b.kind === "unhandled_report");
-	assert.ok(byRecord, "reports-store record on an open node blocks");
-	assert.equal(byRecord.id, "t1");
-	assert.match(byRecord.reason, /rep-2/);
 	// A ready state has no reports at all and stays clear.
 	assert.deepEqual(unhandledReports(readyState()), []);
 	assert.equal(isWorkClear(readyState()), true);

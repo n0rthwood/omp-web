@@ -260,6 +260,10 @@ interface Owner {
 	tool(input: unknown, ctx: ExtensionContext): ToolText;
 	onboardingTool(input: unknown, ctx: ExtensionContext): Promise<ToolText>;
 	command(args: string, ctx: ExtensionContext): Promise<void>;
+	/** #220-3: charge a native goal continuation's wake through this
+	 *  instance's state owner (recordCycleWake -> save). False when this
+	 *  instance holds no live context (yet). */
+	chargeWake(source: string): boolean;
 }
 interface Shared {
 	apis: WeakSet<object>;
@@ -269,6 +273,18 @@ const SHARED = Symbol.for("omp-smart-todo.v2.instances");
 function shared(): Shared {
 	const holder = globalThis as unknown as Record<symbol, Shared | undefined>;
 	return (holder[SHARED] ??= { apis: new WeakSet<object>(), sessions: new Map<string, Owner>() });
+}
+
+/** #220-3 host charge channel: the session host books a native goal
+ *  continuation wake through the LIVE plugin instance owning the session —
+ *  the same state-owner path (recordCycleWake -> save) the stop-continue
+ *  scheduler uses — so in-memory state, persistedRevision and the durable
+ *  store move together, and a host journal append can never be clobbered by
+ *  the plugin's next revision-bearing save reusing the revision number.
+ *  False when no live instance owns the session. */
+export function chargeSmartTodoWake(sessionId: string, source: string): boolean {
+	const owner = shared().sessions.get(sessionId);
+	return owner?.chargeWake(source) === true;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1413,9 +1429,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// this node after this point stales the judgement at apply and
 			// fresh() time instead of letting an old report's triage accept
 			// or drop candidates newer than it.
-			// Seventh review 4: the source identity comes from the DURABLE
-			// store records (state.reports is never populated by the
-			// reducer) — a report B on this node after report A stales A's
+			// Seventh review 4 / #220-1: the source identity comes from the
+			// DURABLE store records (the reducer state carries no report
+			// records) — a report B on this node after report A stales A's
 			// pending triage instead of the binding staying vacuous.
 			const sourceReport = durableReportIdentities().byNode.get(nodeId);
 			const triageSubject: ObligationSubject = { subjectKey: `triage:${nodeId}`, ...(sourceReport ? { reportId: sourceReport.reportId, reportVersion: sourceReport.version } : {}), candidates: [...candidates] };
@@ -2303,12 +2319,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				goalId: state.goalId, goalVersion: state.versions.goalVersion, businessVersion: state.versions.businessVersion,
 				requirementVersion: state.versions.requirementVersion, evidenceVersion: state.versions.evidenceVersion,
 				threadVersion: state.versions.threadVersion, completionVersion: state.versions.completionVersion,
-				// Seventh review 4: the reducer never populates state.reports
-				// — the authoritative report records are the store's
-				// snapshot reports. Merging them keeps the report-identity
-				// dependency check (obligationFresh) meaningful instead of
-				// vacuously stale.
-				reports: { ...Object.fromEntries((state.reports ?? []).map((r) => [r.reportId, r.version])), ...durableReportIdentities().byReportId },
+				// Seventh review 4 / #220-1: the reducer state carries no
+				// report records — the authoritative source is the store's
+				// snapshot reports, which keeps the report-identity
+				// dependency check (obligationFresh) meaningful.
+				reports: durableReportIdentities().byReportId,
 			};
 		}
 		/** Durable report identities (Seventh review 4): the store's
@@ -3775,6 +3790,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			tool: runTool,
 			onboardingTool: runOnboardingTool,
 			command: runCommand,
+			// #220-3: the host-reachable charge — the scheduler's own wake
+			// path (recordCycleWake preserves noProgress and bumps the
+			// revision through save()), with the host's continuation source.
+			chargeWake(source: string): boolean {
+				if (!cx) return false;
+				recordCycleWake(cx, "wake", source);
+				return true;
+			},
 		};
 
 		/** One live instance per session id. */

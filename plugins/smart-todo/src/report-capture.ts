@@ -20,7 +20,7 @@
 //    by-id reads never clip (budgeting is the caller's projection problem).
 
 import { fingerprint, isIncomplete, parseReport, type ParsedReport } from "./dispatch";
-import type { SmartTodoOwnerDecision, SmartTodoRequirement, SmartTodoReportRecord, SmartTodoState, SmartTodoVerdict } from "./state";
+import type { SmartTodoOwnerDecision, SmartTodoRequirement, SmartTodoState, SmartTodoVerdict } from "./state";
 
 /** One durable report record as read back through `ReportStoreApi`. */
 export interface ReportStoreRecord {
@@ -314,7 +314,7 @@ export function readReportText(record: ReportRecordLike | undefined): ReportRead
 	return { reportId: record.reportId, availability: "unavailable", text: "", marker: `${UNAVAILABLE_PREFIX} ${why})`, ...(record.version !== undefined ? { version: record.version } : {}) };
 }
 
-/** Newest record for a node (state.reports and/or store records), by version then arrival. */
+/** Newest record for a node (durable store records), by version then arrival. */
 export function latestReportRecordFor(records: readonly ReportRecordLike[], nodeId: string): ReportRecordLike | undefined {
 	const forNode = records.filter((r) => r.nodeId === nodeId);
 	if (forNode.length === 0) return undefined;
@@ -351,8 +351,11 @@ export function findDecisionById(state: SmartTodoState, id: string): SmartTodoOw
 	return state.decisions.find((d) => d.id === id);
 }
 
-export function findReportById(state: SmartTodoState, id: string, extraRecords: readonly ReportRecordLike[] = []): SmartTodoReportRecord | ReportRecordLike | undefined {
-	return (state.reports ?? []).find((r) => r.reportId === id) ?? extraRecords.find((r) => r.reportId === id);
+export function findReportById(_state: SmartTodoState, id: string, extraRecords: readonly ReportRecordLike[] = []): ReportRecordLike | undefined {
+	// #220-1: report records live only in the durable store; the dead
+	// `state.reports` fallback is gone. The state parameter stays in the
+	// signature for the lookupById kind-dispatch shape.
+	return extraRecords.find((r) => r.reportId === id);
 }
 
 export type LookupExtras = { reportRecords?: readonly ReportRecordLike[] };
@@ -448,7 +451,7 @@ export function renderNodeById(state: SmartTodoState, nodeId: string, extras: Lo
 		...(node.rationale ? [`rationale: ${quotedData(node.rationale)}`] : []),
 		...(node.archived ? [`archived closed children: ${node.archived.completed} completed, ${node.archived.dropped} dropped`] : []),
 	];
-	const record = latestReportRecordFor(extras.reportRecords ?? state.reports ?? [], nodeId);
+	const record = latestReportRecordFor(extras.reportRecords ?? [], nodeId);
 	if (record) {
 		const view = readReportText(record);
 		fields.push(`report record ${record.reportId} (v${view.version ?? "?"}): ${view.availability}`);

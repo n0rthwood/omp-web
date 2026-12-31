@@ -227,7 +227,6 @@ function emptyState(goal: string, seq: number): SmartTodoState {
 		cycle: null,
 		obligations: [],
 		inputs: [],
-		reports: [],
 		// Mainline text is capped at 400 chars in live state; the goal itself is kept whole.
 		mainline: { text: goal.slice(0, 400), seq },
 		btw: [],
