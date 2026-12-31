@@ -471,13 +471,17 @@ test("review#7: one state entry per revision, usage in small account entries, co
   assert.ok(finalObligations.every(o => typeof o.terminalReason === "string" && o.terminalReason !== ""), "every settled record carries a reason");
   const accounts = f.entries.filter(e => e.customType === "smart-todo-spend");
   assert.ok(accounts.length > 0 && accounts.every(e => JSON.stringify(e.data).length < 100));
-  // Bound raised for the Review6 B5/B6 contract: each failed subject now
-  // durably records one terminal obligation (one journal entry), and the
-  // state carries up to MAX_OBLIGATIONS records — growth stays bounded by
-  // the dispatch count, and the original unbounded-growth bug (1,955,822
-  // bytes) would still trip this guard.
+  // Bound raised twice: for the Review6 B5/B6 contract (each failed
+  // subject durably records one terminal obligation), then for #218-5
+  // (B1c): every RUNNING acceptance dispatch persists an acceptance-
+  // dispatch marker (#219-2) — one journal entry to mint it, one to end
+  // it. Growth stays bounded by the dispatch count (the entry-count
+  // guard above is the structural bound); the byte guard catches
+  // pathological per-entry growth. The original unbounded-growth bug
+  // (1,955,822 bytes) grew without settling; this bound allows the
+  // marker entries' legitimate share and nothing more.
   const stateBytes = stateEntries.reduce((sum, e) => sum + JSON.stringify(e.data).length, 0);
-  assert.ok(stateBytes < 1_800_000, `state entry bytes: ${stateBytes} (was 1,955,822 before the fix)`);
+  assert.ok(stateBytes < 2_600_000, `state entry bytes: ${stateBytes}`);
   // The newest state and the session's spend are recoverable from the journal alone.
   const spend = f.spend();
   // Every model call is charged: the single calls and each focused question of a judgement.

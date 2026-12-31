@@ -786,6 +786,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  delivery finds no binding and is ignored. */
 		function isolateGoalReplacement(ctx: ExtensionContext) {
 			judging.queue.cancel();
+			// #218-5 (B1c): the old goal's markers reference node ids the
+			// new goal re-mints — a stale marker would fence the new
+			// goal's auto-close scan. End them all: the dispatches that
+			// carried them were just cancelled.
+			endAcceptanceRunMarkers(ctx);
 			jobs = {};
 			captured = {};
 			finishedSeen.clear();
@@ -1276,6 +1281,34 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			endAcceptanceRunMarkers(ctx, ob.subjectId);
 			return true;
 		}
+		let acceptanceRunSerial = 0;
+		/** #218-5 (B1c): set by a rebuild that cancels the queue (session
+		 *  switch/branch/clear/restore — same-session session_switch
+		 *  included, but NOT same-session compaction, whose queue and
+		 *  markers stay live): every marker in the journal was minted by
+		 *  a dispatch that died with the previous process. Consumed right
+		 *  before the recovery re-dispatch, which mints fresh markers for
+		 *  the work that is genuinely live. */
+		let acceptanceMarkersStale = false;
+		/** #218-5 (B1c): mint and persist an acceptance-dispatch marker
+		 *  for nodeId: the auto-close scan must not close the node out
+		 *  from under an in-flight (or waiting) acceptance judgement
+		 *  (#219-2's guard). Called AFTER the dispatch's subject check —
+		 *  the reducer's start fails on an unknown node. The marker is
+		 *  ended by the job's settle for every outcome (plus the
+		 *  waiting-cancel path) and by the cleanup passes (goal
+		 *  replacement, rebuild). */
+		function beginAcceptanceRun(ctx: ExtensionContext, nodeId: string): string {
+			const runId = `acc-${nodeId}-${++acceptanceRunSerial}`;
+			try { save(ctx, mutateInternal(state, { op: "acceptance", action: "start", runId, nodeId }, limits(), "judge")); } catch { /* the marker is advisory; the judgement still runs */ }
+			return runId;
+		}
+		/** #218-5 (B1c): end ONE acceptance-dispatch marker. The reducer's
+		 *  end fails on an unknown run id — a double end (settle after a
+		 *  cleanup pass already ended it) is normal and stays silent. */
+		function endAcceptanceRun(ctx: ExtensionContext, runId: string): void {
+			try { save(ctx, mutateInternal(state, { op: "acceptance", action: "end", runId }, limits(), "judge")); } catch { /* already ended */ }
+		}
 		/** #218-2 (B1a): rebind a persisted obligation's report identity to
 		 *  the node's NEWEST report. A record bound to a SUPERSEDED report
 		 *  would strand: the re-derived judgement binds to the newest
@@ -1562,10 +1595,27 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			let obligationId: string | undefined;
 			const latestReport = durableReportIdentities().byNode.get(nodeId);
 			const acceptanceSubject: ObligationSubject = { subjectKey: `acceptance:${nodeId}`, ...(latestReport ? { reportId: latestReport.reportId, reportVersion: latestReport.version } : {}) };
+			// #218-5 (B1c): the dispatch marker fences the auto-close scan
+			// while this judgement RUNS (#219-2's guard: the scan must not
+			// close the node out from under the run judging it). Minted at
+			// run start (materials), NOT at enqueue: a job still WAITING
+			// when the node closes is deliberately not fenced — its result
+			// stales and the settle paths (settleClosedNodeAcceptance /
+			// the closed-subject guard) retire it. The marker is ended by
+			// settle for every outcome and by the cleanup passes (goal
+			// replacement, rebuild).
+			let runId: string | undefined;
 			void judging.queue.enqueue({
 				kind: "acceptance",
 				timeoutMs: settings.judgeTimeoutMs * JUDGEMENT_TIMEOUT_FACTOR,
-				materials: () => ((delivery = state && running() && current() ? acceptanceDelivery(state, nodeId, full()) : undefined) ? DECOMPOSED : undefined),
+				materials: () => {
+					const materials = (delivery = state && running() && current() ? acceptanceDelivery(state, nodeId, full()) : undefined) ? DECOMPOSED : undefined;
+					// The subject check above (current()) also satisfies the
+					// reducer's start: a delivery exists only for a node in
+					// this state.
+					if (materials && runId === undefined) runId = beginAcceptanceRun(ctx, nodeId);
+					return materials;
+				},
 				run: async (signal, info) => {
 					const view = obligationViewOf(ctx);
 					bound = state && view ? bindDependencies("acceptance", view) : undefined;
@@ -1610,6 +1660,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// obligation even without a pre-existing record; only a
 				// skipped job carries nothing.
 				settle: (outcome: JudgeOutcome) => {
+					// #218-5 (B1c): the marker dies with the dispatch —
+					// for EVERY outcome (settle is called for ok, timeout,
+					// stale, cancelled and skipped alike; a skipped job
+					// never minted one, and a waiting job cancelled
+					// without settlement never ran, so never minted one).
+					if (runId) endAcceptanceRun(ctx, runId);
 					if (outcome.status === "ok" || outcome.status === "skipped") return;
 					// Seventh review 6: a node closed while the judgement
 					// was in flight settles the obligation here — a
@@ -3912,6 +3968,12 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// Verdicts in flight belong to the transcript that is being left.
 				if (id !== sessionId) judging.alive.on = false;
 				judging.queue.cancel();
+				// #218-5 (B1c): the queue cancel kills every dispatch that
+				// carried a marker; the journal keeps the markers of the
+				// process that is dying (or left). End them before the
+				// recovery re-dispatch (compaction skips this block on
+				// purpose — its queue and markers stay live).
+				acceptanceMarkersStale = true;
 				if (id !== sessionId) judging = makeQueue();
 				epoch++;
 				cards = [];
@@ -4196,6 +4258,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				}
 			} else decorate(ctx);
 			seedLedger(ctx);
+			// #218-5 (B1c): markers minted by dispatches that died with
+			// the previous process would fence the auto-close scan of
+			// live work — end them before the recovery re-dispatch mints
+			// fresh ones for the work that is genuinely live.
+			if (acceptanceMarkersStale) { acceptanceMarkersStale = false; endAcceptanceRunMarkers(ctx); }
 			// Recovery dispatch (BLOCKER 9/10): pending obligations
 			// persisted before a restart are live work — dispatch the
 			// exact subjects, not a reconstruction from history.
