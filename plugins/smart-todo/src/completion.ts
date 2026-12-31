@@ -273,10 +273,16 @@ export function requestSummary(state: SmartTodoState, args: RequestSummaryArgs =
 	if (completion.summaryState === "requested" || completion.summaryState === "waiting_ack") {
 		return { ok: false, state, reason: `summary already ${completion.summaryState} for completion ${completion.completionId ?? "?"}; never request twice`, blockers: completionBlockers(state) };
 	}
-	if (completion.attempts >= MAX_SUMMARY_ATTEMPTS) {
+	// A manual (owner-authorized) resend resets the attempt budget via
+	// `manual_resend`, so the exhausted-attempts gate and the
+	// failed-summary blocker must not reject it before the reset.
+	if (!manual && completion.attempts >= MAX_SUMMARY_ATTEMPTS) {
 		return { ok: false, state, reason: `attempts exhausted (${completion.attempts}/${MAX_SUMMARY_ATTEMPTS})`, blockers: completionBlockers(state) };
 	}
-	const blockers = completionBlockers(state);
+	const allBlockers = completionBlockers(state);
+	const blockers = manual && completion.summaryState === "failed"
+		? allBlockers.filter((b) => b.kind !== "summary_state")
+		: allBlockers;
 	if (blockers.length > 0) {
 		return { ok: false, state, reason: `completion not ready: ${blockers[0].reason}`, blockers };
 	}

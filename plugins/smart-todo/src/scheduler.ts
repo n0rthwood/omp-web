@@ -359,6 +359,17 @@ function obligationId(kind: JudgementKind, subjectId: string, inputWatermark: nu
 	return `${kind}:${subjectId}#${inputWatermark}.${attempts}`;
 }
 
+/** Durable subject identity carried on a record (F3): requeues must
+ *  preserve it so recovery replays the exact subject, not a
+ *  reconstruction from general history. */
+const SUBJECT_EXTRA_KEYS = ["subjectKey", "ownerInputEventId", "ownerMessageId", "candidates", "retryCount"] as const;
+function subjectExtras(ob: SchedulerObligation): Record<string, unknown> {
+	const src = ob as unknown as Record<string, unknown>;
+	const out: Record<string, unknown> = {};
+	for (const key of SUBJECT_EXTRA_KEYS) if (src[key] !== undefined) out[key] = src[key];
+	return out;
+}
+
 function requeuedCopy(ob: SchedulerObligation, state: RefillStateView, stage?: "draft" | "committed", judgementId?: string): SchedulerObligation | undefined {
 	const dependencies = bindDependencies(ob.kind, state, stage);
 	if (!dependencies) return undefined;
@@ -368,13 +379,16 @@ function requeuedCopy(ob: SchedulerObligation, state: RefillStateView, stage?: "
 		kind: ob.kind,
 		subjectId: ob.subjectId,
 		reportId: ob.reportId,
-		reportVersion: ob.reportVersion,
+		// Rebind the report version too: a requeue bound to the old
+		// version is stale again on the very next pass.
+		reportVersion: ob.reportId ? state.reports?.[ob.reportId] ?? ob.reportVersion : ob.reportVersion,
 		judgementId: judgementId ?? `j-${state.inputWatermark}-${id}`,
 		dependencies,
 		status: "pending",
 		attempts: ob.attempts,
 		history: [...ob.history, { event: "requeued", reason: ob.terminalReason }],
-	};
+		...subjectExtras(ob),
+	} as SchedulerObligation;
 }
 
 /**
@@ -462,6 +476,9 @@ export function refillObligations(state: RefillStateView, now?: string): RefillR
 	};
 	for (let i = 0; i < obligations.length; i++) {
 		const ob = obligations[i];
+		// Records enqueued by this pass are already decided; the loop
+		// grows into them, so never re-decide a fresh requeue.
+		if (enqueued.includes(ob.id)) continue;
 		if (retired.has(`${ob.kind}:${ob.subjectId}`) && ob.status !== "running") {
 			retire(i, ob);
 			continue;
@@ -495,7 +512,26 @@ export function refillObligations(state: RefillStateView, now?: string): RefillR
 			}
 			continue;
 		}
-		// pending: nothing to decide here; dispatch is applyJudgementStart.
+		// pending: retire a record whose bound dependencies no longer
+		// hold and rebind it fresh in the same pass. Leaving a stale
+		// pending record untouched lets it block completion forever
+		// while a later allocation mints a second record for the same
+		// subject (BLOCKER 6/10). A fresh pending record is untouched.
+		if (ob.status === "pending") {
+			const check = validateObligationDependencies({ ...ob, status: "running" }, state, { at: "commit" });
+			if (check.fresh || superseded(i, ob)) continue;
+			const stage = ob.dependencies.kind === "draft" ? "draft" : "committed";
+			let next = requeuedCopy(ob, state, stage);
+			if (next && next.id === ob.id) next = { ...next, id: obligationId(ob.kind, ob.subjectId, state.inputWatermark, ob.attempts + 1), attempts: ob.attempts + 1 };
+			if (next && budgetLeft() && !obligations.some((candidate, ci) => ci !== i && candidate.id === next.id)) {
+				consumeRetry("judgeRetries");
+				mark(i, "stale", `stale:${check.reason}`, "stale");
+				obligations.push(next);
+				enqueued.push(next.id);
+			} else {
+				mark(i, "stale", budgetLeft() ? "stale_pending_retired" : "stale_pending_budget_exhausted", "stale");
+			}
+		}
 	}
 
 	// Pass 2: required subjects without a live obligation (pending, running,

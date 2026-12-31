@@ -71,6 +71,11 @@ const OUTBOUND_FULL_FRAME_TYPES: Record<string, true> = {
   prompt_result: true,
   subagent_lifecycle: true,
   subagent_progress: true,
+  // message_end is terminal (never streaming): a long summary exceeds the
+  // 1 KiB tap prefix, so without this exemption the host never observes
+  // the terminal final and open summary receipts fail. Decode it in full;
+  // web-compat binds the receipt to the durable entry after persistence.
+  message_end: true,
 };
 
 /** Ring buffer ceiling for gap replay on reconnect (bytes of encoded frames). */

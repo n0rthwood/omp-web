@@ -309,9 +309,29 @@ export function goalStatus(draft: SmartTodoGoalDraft | null | undefined): GoalSt
 // goal_start (dormant bootstrap: owner intent required)
 // ---------------------------------------------------------------------------
 
+/** UI events authorize only their own operation and, for draft-bound
+ *  transitions, only the exact draft/proposal/version they were
+ *  recorded for. A stale UI event for another draft is authority for
+ *  nothing. Free-text owner events keep their intent checks. */
+function uiEventMatches(ctx: OpContext, op: string, prev?: SmartTodoGoalDraft | null): boolean {
+	const ev = ctx.ownerEvent;
+	if (!ev || ev.kind !== "ui") return true;
+	// BTW promotion is a draft-creating operation: its promote UI event
+	// is the authenticated authority for the goal_start it triggers.
+	if (ev.uiOp !== op && !(op === "goal_start" && ev.uiOp === "promote")) return false;
+	if (prev) {
+		if (ev.draftId !== undefined && ev.draftId !== prev.draftId) return false;
+		if (ev.draftVersion !== undefined && ev.draftVersion !== prev.draftVersion) return false;
+		if (op === "goal_confirm" && ev.proposalId !== undefined && ev.proposalId !== prev.proposal?.proposalId) return false;
+	}
+	return true;
+}
 export function goalStart(prev: SmartTodoGoalDraft | null, params: OnboardingOpParams, ctx: OpContext): OnboardingOpResult {
 	if (!hasOwnerEvidence(ctx)) {
 		return failOp("goal_start", ctx, prev, "goal_start 需要 owner 的明确启动意图（真实 owner 输入事件）", true);
+	}
+	if (ctx.ownerEvent?.kind === "ui" && !uiEventMatches(ctx, "goal_start")) {
+		return failOp("goal_start", ctx, prev, "goal_start 拒绝：引用的 UI 事件不是 goal_start 操作", true);
 	}
 	// Operation-specific intent (BLOCKER 15): the cited event must
 	// actually request a goal start; an unrelated applied message is not
@@ -681,6 +701,9 @@ export function goalCancel(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 	if (!hasOwnerEvidence(ctx)) {
 		return failOp("goal_cancel", ctx, prev, "goal_cancel 需要 owner 指令（真实 owner 输入事件）", true);
 	}
+	if (ctx.ownerEvent?.kind === "ui" && !uiEventMatches(ctx, "goal_cancel", prev)) {
+		return failOp("goal_cancel", ctx, prev, "goal_cancel 拒绝：引用的 UI 事件不是针对当前草案的取消操作", true);
+	}
 	if (ctx.ownerEvent?.text && ctx.ownerEvent.kind !== "ui" && !isCancelIntent(ctx.ownerEvent.text)) {
 		return failOp("goal_cancel", ctx, prev, "goal_cancel 拒绝：引用的 owner 事件不是取消意图", true);
 	}
@@ -698,6 +721,9 @@ export function goalCancel(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 export function goalRevise(prev: SmartTodoGoalDraft, params: OnboardingOpParams, ctx: OpContext): OnboardingOpResult {
 	if (!hasOwnerEvidence(ctx)) {
 		return failOp("goal_revise", ctx, prev, "goal_revise 必须引用 owner 的修改要求（真实 owner 消息）", true);
+	}
+	if (ctx.ownerEvent?.kind === "ui" && !uiEventMatches(ctx, "goal_revise", prev)) {
+		return failOp("goal_revise", ctx, prev, "goal_revise 拒绝：引用的 UI 事件不是针对当前草案的修改操作", true);
 	}
 	// The revision text must be grounded in the cited owner event: an
 	// agent-invented reason citing an unrelated applied message is not authority.
@@ -741,6 +767,9 @@ export function goalConfirm(
 	}
 	if (nonEmpty(ctx.ownerEvent.inputEventId) && nonEmpty(confirmation.inputEventId) && ctx.ownerEvent.inputEventId !== confirmation.inputEventId) {
 		return failOp("goal_confirm", ctx, prev, "confirmation.inputEventId 与 owner 事件不一致", true);
+	}
+	if (ctx.ownerEvent.kind === "ui" && !uiEventMatches(ctx, "goal_confirm", prev)) {
+		return failOp("goal_confirm", ctx, prev, "goal_confirm 拒绝：引用的 UI 事件不是针对当前 proposal 的确认操作", true);
 	}
 	if (!ownerConfirmationValid(prev.proposal, confirmation, ctx.ownerEvent)) {
 		// Covers the frozen explicitness rule too: pending/failed/indeterminate

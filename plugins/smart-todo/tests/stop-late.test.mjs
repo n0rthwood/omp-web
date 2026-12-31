@@ -162,7 +162,7 @@ test("budget: answered questions say done at 25 s → the session settles; a lat
 	assert.equal(f.spend().timing.judgement.n, 1, "one judgement, timed as a whole");
 });
 
-test("budget: the late answers add nothing → no second verdict, no message", async () => {
+test("budget: the late answers add nothing → final still lands through the reducer, no duplicate message", async () => {
 	const held = Promise.withResolvers();
 	const f = await session({ answers: { M7: () => held.promise } });
 	assert.equal(await budgetOut(f), undefined);
@@ -170,8 +170,13 @@ test("budget: the late answers add nothing → no second verdict, no message", a
 	const before = f.sent.length;
 	held.resolve({ finding: "none", reasoning: "A usable deliverable is there." });
 	await tick(20);
-	assert.deepEqual(f.sent.slice(before), []);
-	assert.equal(stopVerdicts(f).length, 1);
+	assert.deepEqual(f.sent.slice(before), [], "duplicate notification suppressed");
+	// BLOCKER 8: an unchanged COMPLETE final must go through the final
+	// reducer (shared judgementId) instead of being discarded: a second
+	// verdict lands and any provisional findings are cleared.
+	assert.equal(stopVerdicts(f).length, 2);
+	assert.match(stopVerdicts(f)[1].conclusion, /^done/);
+	assert.equal(f.state().provisionalFindings.length, 0);
 	assert.equal(f.spend().calls >= 8, true, "the late call is still charged (8 stop questions, no separate ledger seed)");
 });
 

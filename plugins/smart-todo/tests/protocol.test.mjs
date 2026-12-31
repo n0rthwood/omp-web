@@ -28,7 +28,9 @@ test("emptyVersions starts every counter at zero and bumpVersion increments only
 
 test("isGoalStartIntent: affirmative markers only; negation and containment never authorize", () => {
 	assert.equal(P.isGoalStartIntent("把这个作为 goal 启动 smart todo"), true);
-	assert.equal(P.isGoalStartIntent("启动"), true);
+	assert.equal(P.isGoalStartIntent("启动"), false, "bare start marker is not Smart TODO activation");
+	assert.equal(P.isGoalStartIntent("启动服务器"), false);
+	assert.equal(P.isGoalStartIntent("启动 smart todo"), true);
 	assert.equal(P.isGoalStartIntent("请把以下作为 goal 启动: Ship it"), true);
 	assert.equal(P.isGoalStartIntent("不要启动"), false);
 	assert.equal(P.isGoalStartIntent("别启动 smart todo"), false);
@@ -204,7 +206,8 @@ test("ownerConfirmationValid: only delivered, post-delivery, applied, explicit, 
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "Should I confirm the plan?" })), false);
 	assert.equal(P.isExplicitConfirmation(ownerEvent({ text: "确认，按这个计划开始" })), true, "affirmative statement still confirms");
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "开始 smart todo" })), false);
-	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ kind: "ui", text: "" })), true, "UI confirm event is explicit");
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ kind: "ui", uiOp: "goal_confirm", text: "" })), true, "authenticated UI confirm event is explicit");
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ kind: "ui", uiOp: "goal_cancel", text: "" })), false, "a UI cancel event never confirms");
 });
 
 test("ownerConfirmationValid rejects negated or ambiguous confirmations", () => {

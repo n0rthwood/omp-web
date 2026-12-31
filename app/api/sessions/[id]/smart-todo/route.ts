@@ -22,7 +22,10 @@ export async function GET(
   try {
     const filePath = getRpcSession(id)?.sessionFile || await resolveSessionPath(id);
     if (!filePath) return NextResponse.json({ error: "Session not found" }, { status: 404 });
-    const snapshot = await readNewestSmartTodo(filePath);
+    // Branch-scoped when the client names one (BLOCKER 20); the
+    // runtime and the journal reader then select the same snapshot.
+    const branchId = new URL(req.url).searchParams.get("branchId") ?? undefined;
+    const snapshot = await readNewestSmartTodo(filePath, branchId ? { branchId } : undefined);
     return NextResponse.json(snapshot ?? { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });

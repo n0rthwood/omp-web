@@ -645,3 +645,81 @@ test("stop consumes a persisted pending stop retry instead of allocating a new o
 	assert.equal(stops[0].id, retryId, "the same obligation record is settled");
 	assert.equal(stops[0].status, "done");
 });
+
+test("native goal drop cancels the pending draft and tombstones provenance", async () => {
+	const f = fixture();
+	await f.emit("session_start");
+	await f.emit("goal_updated", { goal: { id: "g-drop", objective: "Ship it", status: "active" } });
+	assert.equal(draftOf(f)?.draftId, "gd-native-g-drop");
+	await f.emit("goal_updated", { goal: null });
+	assert.equal(draftOf(f)?.status, "draft_cancelled", "drop cancels the pending draft");
+	assert.equal(f.state(), undefined, "no committed state from a dropped draft");
+	assert.ok(f.entries.some((e) => e.customType === "smart-todo-native-goal-invalidated" && e.data.draftId === "gd-native-g-drop"), "provenance invalidation is durable");
+	// Rebuild restores history without resurrecting the trusted id/draft.
+	await f.emit("session_start");
+	assert.equal(draftOf(f)?.status, "draft_cancelled");
+	assert.equal(f.state(), undefined);
+});
+
+test("aborted terminal ending dispatches the bounded retry (not stranded requested)", async () => {
+	const f = await started({ judge: () => ({ verdict: "done", reasoning: "met", gaps: [], decisions: [] }) }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	await f.tool({ op: "req_add", text: "Must be fast", quote: "make it fast", source: "goal" });
+	await f.tool({ op: "done", id: "t1", evidence: "e" });
+	await f.tool({ op: "req_met", id: "R1", evidence: "port runs", nodes: ["t1"] });
+	await f.tool({ op: "req_met", id: "R2", evidence: "p95 12 ms", nodes: ["t1"] });
+	const out = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
+	assert.equal(out, undefined);
+	assert.equal(f.state().completion.summaryState, "requested");
+	const marker = f.sent.find((s) => s.payload.customType === "smart-todo:complete")?.payload.details.smartTodoSummary;
+	await f.emit("agent_start");
+	await f.emit("message_start", { type: "message_start", message: { role: "custom", customType: "smart-todo:complete", details: { smartTodoSummary: marker } } });
+	assert.equal(f.state().completion.summaryState, "waiting_ack");
+	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "cut off" }] } });
+	const before = f.sent.filter((s) => s.payload.customType === "smart-todo:complete").length;
+	await f.emit("agent_end", { messages: [] });
+	assert.equal(f.sent.filter((s) => s.payload.customType === "smart-todo:complete").length, before + 1, "first aborted attempt retries once");
+	assert.equal(f.state().completion.summaryState, "requested");
+	assert.equal(f.state().completion.attempts, 1);
+});
+
+test("BLOCKER 16: undelivered proposal is not confirmable; identical text under another proposal id is not delivery", async () => {
+	const f = fixture();
+	await f.emit("session_start");
+	// Suppress journaling of the proposal custom_message: sendMessage
+	// returns void, so no host commit exists yet.
+	const originalSend = f.pi.sendMessage;
+	f.pi.sendMessage = (payload, options) => { f.sent.push({ payload, options }); };
+	await onboard(f);
+	assert.equal(draftOf(f).status, "draft_publishing", "void sendMessage never self-acknowledges delivery");
+	assert.equal(draftOf(f).proposal.deliveryState, "pending");
+	await f.slash("confirm 确认，按这个计划开始");
+	assert.equal(f.state(), undefined, "confirm before host delivery must not init");
+	// A journal entry with the same text but a different proposalId
+	// is not delivery for this proposal.
+	f.entries.push({ type: "custom_message", customType: "smart-todo:goal-proposal", content: draftOf(f).proposal.text, display: true, details: { proposalId: "prop-other", deliveredSeq: 99 } });
+	await f.tool({ op: "goal_propose" });
+	assert.equal(draftOf(f).status, "draft_publishing", "identical text under another proposal id is not delivery");
+	// The real commit (identified, with reserved seq) acknowledges.
+	const sent = f.sent.find((s) => s.payload?.customType === "smart-todo:goal-proposal");
+	f.entries.push({ type: "custom_message", customType: "smart-todo:goal-proposal", content: sent.payload.content, display: true, details: sent.payload.details });
+	await f.tool({ op: "goal_propose" });
+	assert.equal(draftOf(f).status, "draft_proposed", "identified host-journal commit acknowledges delivery");
+	void originalSend;
+});
+
+test("BLOCKER 21: plain slash answer gets a stable applied identity and authorizes", async () => {
+	const f = await started({ judge: (kind) => kind === "btw" ? { reasoning: "owner wants agent work", answer: "needs_agent: explain SERP" } : undefined }, "Ship the Jetson port", [{ title: "Camera" }]);
+	await tick();
+	await f.tool({ op: "owner", question: "Approve the deployment?", why: "Owner asked", options: [] });
+	const decision = f.state().decisions.at(-1);
+	assert.equal(decision.status, "waiting_owner");
+	const before = f.entries.filter((e) => e.customType === "smart-todo-owner-input").length;
+	await f.slash(`answer ${decision.id} yes, approved`);
+	const recorded = f.entries.filter((e) => e.customType === "smart-todo-owner-input").at(-1)?.data.event;
+	assert.ok(recorded?.inputEventId, "plain slash answer mints a stable owner-input identity");
+	assert.ok(f.entries.filter((e) => e.customType === "smart-todo-owner-input").length > before);
+	const thread = f.state().decisions.find((d) => d.id === decision.id).thread;
+	assert.equal(thread.at(-1).inputEventId, recorded.inputEventId, "thread message cites the minted identity");
+	assert.ok(f.state().inputs.some((e) => e.eventId === recorded.inputEventId && e.state === "applied"), "answer registered as applied input");
+});

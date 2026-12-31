@@ -273,11 +273,13 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   }
   if (switched === false) return { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() };
   if (!found) snapshot.running = [];
-  // Reset-aware recovery (BLOCKER 20): a reset boundary with no
-  // post-reset journal state means the map was cleared. The durable
-  // store holds only pre-reset revisions, so it must never resurrect
-  // the cleared state or its history.
-  if (hitReset && !found) return { ...snapshot, state: null, onboarding: undefined, onboardingUpdatedAt: undefined };
+  // Reset-aware recovery (BLOCKER 20): the scan stops at the reset
+  // boundary, so anything found above is post-reset and stays: a new
+  // initial draft written after the reset is current authority, not
+  // pre-reset residue. Only state/history from the store (keyed by
+  // session, not epoch) is pre-reset authority and must be discarded
+  // whenever a boundary was crossed.
+  if (hitReset && !found) return { ...snapshot, state: null };
   // Archived counts + totals from the newest state (history verdicts come
   // from every scanned snapshot, newest first).
   const newest = snapshot.state;
@@ -301,7 +303,7 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   // Journal files are `<timestamp>_<sessionId>.jsonl`; the store is keyed by
   // the real session id (the UUID), not the timestamped filename.
   const sessionId = /_([0-9a-f-]{36})\.jsonl$/i.exec(basename(filePath))?.[1] ?? basename(filePath).replace(/\.jsonl$/i, "");
-  const stored = readStoreSnapshot(sessionId, branchId);
+  const stored = hitReset ? undefined : readStoreSnapshot(sessionId, branchId);
   if (stored) {
     // The branch/goal-scoped store is the authoritative recovered
     // state (BLOCKER 20): when its materialized state is at a higher

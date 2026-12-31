@@ -296,9 +296,13 @@ async function main(): Promise<void> {
     // Production host channel for Smart TODO summary recovery: rebuilds
     // ask the host (full-journal view) by attemptId instead of deriving
     // the status from the branch snapshot alone.
+    // Assigned once the session exists (below); the lazy query callback
+    // reads it at rebuild time to distinguish a live run from an
+    // interrupted accepted attempt after a host crash.
+    const liveSession: { current?: { isStreaming?: boolean } } = {};
     const builtin = resolveBuiltinExtensionOptions({
       restricted: toolsOption !== undefined,
-      factories: [createSmartTodo({ builtin: true, deps: { querySummaryAttempt: createSmartTodoAttemptQuery(sessionManager), queryProposalDelivery: createSmartTodoProposalDeliveryQuery(sessionManager) } })],
+      factories: [createSmartTodo({ builtin: true, deps: { querySummaryAttempt: createSmartTodoAttemptQuery(sessionManager, () => liveSession.current?.isStreaming), queryProposalDelivery: createSmartTodoProposalDeliveryQuery(sessionManager) } })],
       discoveredExtensionPaths: extensionPaths,
       untrustedExtensionPaths: untrusted?.preloadedExtensionPaths,
     });
@@ -367,6 +371,7 @@ async function main(): Promise<void> {
       // The managed-prompt factory and the built-ins share `extensions`.
       ...mergeExtensionFactories(promptOptions.extensions, builtin.extensions),
     });
+    liveSession.current = session;
 
     const persistedPreferences = await persistExplicitStartupPreferences(
       runtime.settings,

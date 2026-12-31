@@ -689,3 +689,26 @@ test("answer validates branch/goal scope when provided and accepts 10000-char ow
 	assert.equal(answered.decisions[0].thread.at(-1).fullTextRef, "e-long", "full authoritative text is referenced, not duplicated");
 	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "x".repeat(10001), branchId: "b1", goalId: "goal-1", inputEventId: "e-toolong" }, LIMITS, "user"), /exceeds 10000 chars/);
 });
+
+test("genuine v2 snapshot migrates to an execution-eligible legacy goal (BLOCKER 19)", () => {
+	const state = agent(seed(), { op: "owner", question: "Open?", why: "w" });
+	const v2 = toV2(state);
+	delete v2.legacyConfirmed; delete v2.migratedFromV2;
+	assert.equal(v2.version, 2);
+	assert.equal("legacyConfirmed" in v2, false, "genuine v2 carries no v3 confirmation flag");
+	const migrated = migrateStateV2toV3(v2);
+	assert.equal(migrated.legacyConfirmed, true);
+	assert.equal(migrated.onboarding, null);
+	assert.equal(stateExecutionAllowed(migrated), true, "migrated committed goal can resume via start");
+});
+
+test("two long Chinese answers do not reject against the combined byte budget (BLOCKER 21)", () => {
+	let state = agent(seed(), { op: "owner", question: "Approve release?", why: "gate", options: ["yes", "no"] });
+	state = agent(state, { op: "owner", question: "Approve docs?", why: "gate", options: ["yes", "no"] });
+	const long = "中文回答内容，确认此项工作可以继续推进并按计划执行。".repeat(60); // ~3000 chars
+	const first = mutate(state, { op: "answer", id: "d1", answer: long, inputEventId: "e-long-1" }, LIMITS, "user");
+	const second = mutate(first, { op: "answer", id: "d2", answer: long, inputEventId: "e-long-2" }, LIMITS, "user");
+	assert.equal(second.decisions.length, 2);
+	assert.ok(second.decisions.every((d) => d.status === "resolved"));
+	assert.ok(JSON.stringify(second).length < 49152 + 1000, "serialized state stays near the cap");
+});

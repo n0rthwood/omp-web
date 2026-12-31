@@ -158,6 +158,16 @@ async function start() {
   });
   await run({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" });
   await run({ op: "goal_propose" });
+  // Real SDK ordering: sendMessage is asynchronous — the proposal is
+  // journalled as a custom_message and only a later reconcile
+  // acknowledges it from the host journal. Re-invoking goal_propose
+  // takes the reconcile path (never re-send) until draft_proposed.
+  for (let i = 0; i < 100; i++) {
+    const draft = session.sessionManager.getBranch().filter(e => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+    if (draft?.status === "draft_proposed") break;
+    await Bun.sleep(20);
+    await run({ op: "goal_propose" });
+  }
   await action.handler("confirm 确认，按这个计划开始", session.extensionRunner.createContext());
   current = session;
   judged.length = 0;

@@ -467,13 +467,22 @@ export interface OwnerEvent {
 	state: "queued" | "applied" | "withdrawn";
 	kind?: "message" | "ui";
 	text?: string;
+	/** Authenticated UI operation that produced a kind:"ui" event
+	 *  (goal_start | goal_confirm | goal_cancel | goal_revise | promote
+	 *  | off). A UI event is authority only for its own operation. */
+	uiOp?: string;
+	draftId?: string;
+	proposalId?: string;
+	draftVersion?: number;
 }
 
 /** Operation-specific owner intents (BLOCKER 15): an applied owner event
  *  is authority only for the operation its text actually requests. A
  *  recorded event about something else never authorizes a goal start or
  *  a cancellation, however fresh it is. */
-const GOAL_START_INTENT_RE = /(作为\s*goal|goal\s*启动|启动\s*smart|启动|换个目标|换.*目标|新目标|start.*smart|smart.*goal|把.*(文档|总结|这段|这个).*(作为|当).*(goal|目标))/i;
+// A start marker alone ("启动服务器") is not a Smart TODO activation:
+// the marker must be bound to smart-todo / goal / 目标 scope.
+const GOAL_START_INTENT_RE = /(作为\s*goal|goal\s*启动|启动\s*(?:smart|todo)|换个目标|换.*目标|新目标|start.*smart|smart.*goal|把.*(文档|总结|这段|这个).*(作为|当).*(goal|目标))/i;
 // Negated start instructions ("不要启动", "别启动", "先不启动", "not start",
 // "don't start") are refusals, never start authority. The veto looks at the
 // window immediately before the first start marker, so an affirmative
@@ -509,7 +518,10 @@ const VAGUE_CONFIRM_RE = /^(好|好的|嗯|行|ok|okay|继续|开始|开始\s*sm
 const NEGATION_RE = /(不要|不|没|别|先不|暂缓|取消|拒绝|not|no|don['’]?t|never|cancel|decline)\s*$/i;
 
 export function isExplicitConfirmation(event: OwnerEvent): boolean {
-	if (event.kind === "ui") return true;
+	// UI events confirm only when they are the authenticated confirm
+	// operation itself; a cancel/revise/start UI event is not a
+	// confirmation, however fresh.
+	if (event.kind === "ui") return event.uiOp === "goal_confirm" || event.uiOp === "confirm";
 	const text = (event.text ?? "").trim();
 	if (text === "" || VAGUE_CONFIRM_RE.test(text)) return false;
 	// A question is never a confirmation: interrogatives ("需要确认吗？",

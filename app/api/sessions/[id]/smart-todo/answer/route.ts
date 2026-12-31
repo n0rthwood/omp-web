@@ -55,7 +55,12 @@ export async function POST(
 		// unknown / stale answers fail loudly here instead of being
 		// silently swallowed by the extension's notify-only error path.
 		// The authoritative reducer re-checks atomically on commit.
-		const snapshot = await readNewestSmartTodo(filePath);
+		// Branch-scoped read (BLOCKER 20): when the answer names a
+		// branch, only that branch's snapshot may pre-validate it. A
+		// scoped miss falls back to the unscoped snapshot so the
+		// scope checks below answer 409 (mismatch) rather than 404.
+		let snapshot = await readNewestSmartTodo(filePath, parsed.branchId ? { branchId: parsed.branchId } : undefined);
+		if ((!snapshot?.state || typeof snapshot.state !== "object") && parsed.branchId) snapshot = await readNewestSmartTodo(filePath);
 		if (!snapshot?.state || typeof snapshot.state !== "object") {
 			return NextResponse.json({ error: "No Smart TODO state for this session" }, { status: 404 });
 		}
@@ -196,9 +201,9 @@ async function answerResponse(result: unknown, parsed: SmartTodoAnswerBody, file
 	if (data.threadMessageId === undefined) {
 		// The host verified the commit but echoed no id: re-read the
 		// authoritative snapshot once and report the committed message.
-		try {
-			const snapshot = await readNewestSmartTodo(filePath);
-			if (snapshot?.state) {
+			try {
+				const snapshot = await readNewestSmartTodo(filePath, parsed.branchId ? { branchId: parsed.branchId } : undefined);
+				if (snapshot?.state) {
 				const decision = findSmartTodoDecision(snapshot.state, parsed.decisionId);
 				const committed = decision
 					? findCommittedAnswer(decision, parsed.inputEventId, parsed.ownerMessageId ?? parsed.inputEventId)

@@ -235,6 +235,8 @@ export type SmartTodoThreadEntry = ProtocolThreadMessage & {
 	source?: string;
 	via?: string;
 	expectedThreadSeq?: number;
+	truncated?: boolean;
+	fullTextRef?: string;
 };
 
 export type SmartTodoOwnerDecision = Omit<ProtocolOwnerDecision, "thread"> & {
@@ -728,6 +730,27 @@ function retireInputProjections(state: SmartTodoState, atCeiling = false): void 
 	}
 }
 
+/** Shrink the oldest decision thread/answer mirrors against the
+ *  remaining overall budget. Authoritative text stays in the durable
+ *  input record; the mirror keeps only a reference + truncated flag. */
+function shrinkDecisionProjections(state: SmartTodoState): boolean {
+	for (const d of state.decisions) {
+		for (const m of d.thread) {
+			if (m.role === "owner" && m.text.length > 1200) {
+				const ref = m.inputEventId ?? m.evidence;
+				m.text = clip(m.text, 1200);
+				m.truncated = true;
+				if (ref) m.fullTextRef = ref;
+				return true;
+			}
+		}
+		if (typeof d.answer === "string" && d.answer.length > 1200) {
+			d.answer = clip(d.answer, 1200);
+			return true;
+		}
+	}
+	return false;
+}
 function ensureFits(state: SmartTodoState, limits?: Limits): void {
 	retireInputProjections(state);
 	if (state.verdicts.length > MAX_VERDICTS) state.verdicts = state.verdicts.slice(-MAX_VERDICTS);
@@ -738,7 +761,15 @@ function ensureFits(state: SmartTodoState, limits?: Limits): void {
 	}
 	archiveClosed(state, Math.min(HARD_MAX_NODES - ARCHIVE_NODE_MARGIN, 4 * (limits?.maxNodes ?? DEFAULT_LIMITS.maxNodes)));
 	if (state.nodes.length > HARD_MAX_NODES) fail(`map is full (${state.nodes.length} nodes): close or reject finished and undecided work`);
+	// Combined budget: inputs are capped independently, but thread
+	// mirrors + answer duplicates draw from the same 48 KiB total.
+	// Retire inputs, then shrink decision mirrors, then verdicts —
+	// never reject a transaction whose authoritative text is archived.
 	while (stateBytes(state) > MAX_STATE_BYTES) {
+		const before = state.inputs.length;
+		retireInputProjections(state);
+		if (state.inputs.length < before) continue;
+		if (shrinkDecisionProjections(state)) continue;
 		if (state.verdicts.length <= 1) fail(`map is full (state would exceed ${MAX_STATE_BYTES} bytes): drop finished branches or shorten text`);
 		state.verdicts.shift();
 	}
@@ -1298,7 +1329,7 @@ export function migrateStateV2toV3(data: unknown): SmartTodoState {
 		...legacy, version: 3 as const, migratedFromV2: true as const, versions, verifications, authorizations: [],
 		branchId: sessionKey ?? `migrated-branch-${seedSuffix}`,
 		vision: typeof legacy.goal.text === "string" && legacy.goal.text ? { original: legacy.goal.text, successCriteria: legacy.requirements.map((r) => r.text as string), constraints: [] as string[], ownerMessages: [] as never[], updatedSeq: legacy.seq } : undefined,
-		control: freshControl(legacy.seq, "migrated from v2"), onboarding: null,
+		control: freshControl(legacy.seq, "migrated from v2"), onboarding: null, legacyConfirmed: true,
 		completion: freshCompletion(), cycle: null, obligations: [], inputs: [], reports: [],
 		goalId: typeof (legacy.goal as Record<string, unknown>).nativeGoalId === "string" && (legacy.goal as Record<string, unknown>).nativeGoalId
 			? (legacy.goal as Record<string, unknown>).nativeGoalId as string
@@ -1521,12 +1552,20 @@ function workClear(state: SmartTodoState): boolean {
  *  legacy flag (host-confirmed native goal / v2 migration) — never mere
  *  node presence. A BTW promotion sets goalChangePending until onboarding
  *  confirms the replacement goal. */
+/** Explicit legacy committed-goal predicate: a genuine v2 snapshot
+ *  migrated to v3 carries a committed tree (nodes), no onboarding
+ *  draft, and the migration marker. Such goals were already
+ *  owner-committed before onboarding existed, so they may execute
+ *  without a draft confirmation that can never be produced. */
+export function isLegacyCommittedMigration(state: SmartTodoState): boolean {
+	return state.migratedFromV2 === true && state.onboarding === null && state.nodes.length > 0 && state.legacyConfirmed === true;
+}
 export function stateExecutionAllowed(state: SmartTodoState, targetGoalId?: string): boolean {
 	if (state.goalChangePending) return false;
 	return protocolExecutionAllowed({
 		committedGoalId: state.goalId ?? state.goal.nativeGoalId,
 		initialized: state.nodes.length > 0,
-		confirmed: state.onboarding?.status === "draft_confirmed" || state.legacyConfirmed === true,
+		confirmed: state.onboarding?.status === "draft_confirmed" || state.legacyConfirmed === true || isLegacyCommittedMigration(state),
 		activeDraft: state.onboarding,
 		control: state.control,
 		disabled: state.disabled,
@@ -1698,7 +1737,7 @@ function runMutate(
 		case "resolve":
 			return mutateResolve(state, params, origin);
 		case "owner": {
-			rejectUnknown(params, ["op", "question", "why", "options", "recommendation", "nodeId"]);
+			rejectUnknown(params, ["op", "question", "why", "options", "recommendation", "nodeId", "whoMustAct", "resolutionType"]);
 			const question = checkString(params.question, "question", MAX_DECISION_QUESTION_CHARS, true);
 			const why = checkString(params.why, "why", MAX_DECISION_WHY_CHARS, true);
 			const recommendation = checkString(params.recommendation, "recommendation", MAX_DECISION_QUESTION_CHARS, false);
@@ -1707,8 +1746,9 @@ function runMutate(
 			// Re-asking an open question is a no-op, not a second decision.
 			if (duplicateDecision(state, question, nodeId !== undefined ? { nodeId } : undefined)) return state;
 			if (state.decisions.length >= MAX_DECISIONS) fail(`too many owner decisions (max ${MAX_DECISIONS})`);
+			const classification = parseDecisionClassification(params, question, why);
 			const next = clone(state);
-			pushDecision(next, { question, why, options, recommendation, nodeId }, next.seq + 1);
+			pushDecision(next, { question, why, options, recommendation, nodeId, ...classification }, next.seq + 1);
 			return commit(next);
 		}
 		case "answer": {
@@ -2552,7 +2592,7 @@ function parseDependencies(raw: unknown): JudgementObligation["dependencies"] {
 }
 
 function mutateObligation(prev: SmartTodoState, params: Record<string, unknown>): SmartTodoState {
-	rejectUnknown(params, ["op", "action", "id", "kind", "subjectId", "reportId", "reportVersion", "judgementId", "dependencies"]);
+	rejectUnknown(params, ["op", "action", "id", "kind", "subjectId", "reportId", "reportVersion", "judgementId", "dependencies", "subjectKey", "ownerInputEventId", "ownerMessageId", "candidates", "retryCount"]);
 	const action = checkString(params.action, "action", 40, true);
 	const next = clone(prev);
 	if (action === "enqueue") {
@@ -2583,7 +2623,16 @@ function mutateObligation(prev: SmartTodoState, params: Record<string, unknown>)
 			...(counter(params.reportVersion) && { reportVersion: params.reportVersion as number }),
 			judgementId: checkString(params.judgementId, "judgementId", 200, true),
 			dependencies, status: "pending", attempts: 0,
-		});
+			// Durable subject identity for recovery dispatch (F3): which
+			// owner input / report version / candidate list this record
+			// was created for, so a rebuild replays the exact subject
+			// instead of reconstructing it from general history.
+			...(isNonEmptyString(params.subjectKey) && { subjectKey: params.subjectKey as string }),
+			...(isNonEmptyString(params.ownerInputEventId) && { ownerInputEventId: params.ownerInputEventId as string }),
+			...(isNonEmptyString(params.ownerMessageId) && { ownerMessageId: params.ownerMessageId as string }),
+			...(Array.isArray(params.candidates) && params.candidates.length > 0 && params.candidates.every((c: unknown) => isNonEmptyString(c)) && { candidates: [...params.candidates] as string[] }),
+			...(counter(params.retryCount) && { retryCount: params.retryCount as number }),
+		} as JudgementObligation);
 		return commit(next);
 	}
 	const id = checkString(params.id, "id", 100, true);
@@ -2820,6 +2869,29 @@ function duplicateDecision(state: SmartTodoState, question: string, binding?: { 
 	// identical words is a different decision).
 	return state.decisions.find((d) => decisionOpen(d) && (bindingMatches(d) || (normalizeKey(d.question) === key && !(hasBinding(d) && binding && (binding.requirementId !== undefined || binding.nodeId !== undefined) && !bindingMatches(d)))));
 }
+/** Classify a decision's actor + resolution from its question when the
+ *  producer does not supply validated fields. Only a genuine approval
+ *  gate is explicit_authorization; taste is subjective; measurable
+ *  questions are agent-resolvable on evidence; everything else is an
+ *  owner choice that needs no authorization record. Never defaults
+ *  every decision to owner-driven explicit authorization. */
+export function classifyDecision(question: string, why?: string): { whoMustAct: "agent" | "owner"; resolutionType: SmartTodoOwnerDecision["resolutionType"] } {
+	const t = `${question ?? ""} ${why ?? ""}`;
+	if (/(?:批准|同意|授权|上线|发布|部署|合入|购买|支付|approve|authori[sz]e|deploy|release|ship|merge|buy|purchase|pay|go[- ]?live)/i.test(t)) return { whoMustAct: "owner", resolutionType: "explicit_authorization" };
+	if (/(?:满意|喜欢|好看|好吗|觉得|审美|taste|prefer|like|looks? good|beaut)/i.test(t)) return { whoMustAct: "owner", resolutionType: "subjective_judgement" };
+	if (/(?:是什么|多少|是否可用|正常吗|能不能跑|works?|how many|what is|measure|性能|实测|数据|证据|verify|passed|failed|throughput|latency)/i.test(t)) return { whoMustAct: "agent", resolutionType: "objective_evidence" };
+	if (/(?:你已|你是否|已登录|已完成|请你|确认收到|have you|did you|already done|log(?:ged)? in)/i.test(t)) return { whoMustAct: "owner", resolutionType: "owner_action" };
+	return { whoMustAct: "owner", resolutionType: "owner_action" };
+}
+function parseDecisionClassification(raw: Record<string, unknown>, question: string, why?: string): { whoMustAct: "agent" | "owner"; resolutionType: SmartTodoOwnerDecision["resolutionType"] } {
+	if (raw.whoMustAct !== undefined && raw.whoMustAct !== "agent" && raw.whoMustAct !== "owner") fail("whoMustAct must be agent or owner");
+	if (raw.resolutionType !== undefined && !RESOLUTION_TYPES.includes(raw.resolutionType as string)) fail(`resolutionType ${String(raw.resolutionType)} is invalid`);
+	if (raw.whoMustAct !== undefined || raw.resolutionType !== undefined) {
+		const inferred = classifyDecision(question, why);
+		return { whoMustAct: (raw.whoMustAct as "agent" | "owner") ?? inferred.whoMustAct, resolutionType: (raw.resolutionType as SmartTodoOwnerDecision["resolutionType"]) ?? inferred.resolutionType };
+	}
+	return classifyDecision(question, why);
+}
 function pushDecision(
 	next: SmartTodoState,
 	fields: { question: string; why: string; options: string[]; recommendation?: string; nodeId?: string; requirementId?: string; whoMustAct?: "agent" | "owner"; resolutionType?: SmartTodoOwnerDecision["resolutionType"] },
@@ -3050,7 +3122,8 @@ function fileDecision(ctx: VerdictContext, raw: unknown, label: string, nodeId?:
 		const duplicate = duplicateDecision(ctx.next, question, { ...(requirementId ? { requirementId } : {}), ...(boundNodeId ? { nodeId: boundNodeId } : {}) });
 		if (duplicate) fail(`duplicate of open decision ${duplicate.id}`);
 		if (ctx.next.decisions.length >= MAX_DECISIONS) fail(`too many owner decisions (max ${MAX_DECISIONS})`);
-		const decision = pushDecision(ctx.next, { question, why, options, recommendation, ...(requirementId ? { requirementId } : {}), ...(boundNodeId ? { nodeId: boundNodeId } : {}) }, ctx.seq);
+		const classification = parseDecisionClassification(raw as Record<string, unknown>, question, why);
+		const decision = pushDecision(ctx.next, { question, why, options, recommendation, ...(requirementId ? { requirementId } : {}), ...(boundNodeId ? { nodeId: boundNodeId } : {}), ...classification }, ctx.seq);
 		ctx.applied.push(`${label}: filed owner decision ${decision.id}`);
 		return decision.id;
 	} catch (error) {
@@ -3260,7 +3333,12 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 			isTerminal(node.status) ? `node is already ${node.status}` :
 			isUndecided(node.status) ? `node is ${node.status}, not accepted yet` :
 			openDescendants.length > 0 ? `open descendants ${openDescendants.map((d) => d.id).join(", ")}` :
-			node.ownerCheck ? "the node needs the owner's check, a judge cannot close it" : undefined;
+			// ownerCheck gates on classification + evidence, not on a
+			// blanket refusal: a resolved owner_action/subjective decision
+			// (owner did it / judged it) closes; explicit_authorization
+			// still needs an active grant; objective_evidence (agent
+			// work) never satisfies an owner check.
+			node.ownerCheck && !next.decisions.some((d) => d.nodeId === node.id && decisionResolved(d) && d.resolutionType !== "objective_evidence" && (d.resolutionType !== "explicit_authorization" || next.authorizations.some((a) => a.status === "active" && a.source !== "judge" && (a.target === node.id || a.target === `node:${node.id}` || a.target === d.id)))) ? "the node needs the owner's check, a judge cannot close it" : undefined;
 		if (refusal) {
 			ctx.dropped.push(`${label}: ${refusal}`);
 			return `achieved, not closed: ${refusal}${method}`;
@@ -3345,10 +3423,13 @@ function applyStop(ctx: VerdictContext, output: Record<string, unknown>): string
 export function ownerWaiverIntent(text: string, requirementId: string): boolean {
 	const t = (text ?? "").trim();
 	if (!t) return false;
+	// Exact binding: the text must name THIS requirement id and no
+	// other requirement id. Unscoped waiver words ("不用", "skip")
+	// waive nothing — they may concern an unrelated action.
+	const named = [...t.matchAll(/\b(R\d+)\b/g)].map((m) => m[1]);
+	if (named.length === 0 || !named.includes(requirementId) || named.some((id) => id !== requirementId)) return false;
 	if (/(?:不要|别|不|没|未|先别|先不|暂缓|never|do\s*not|don't|not)\s*(?:豁免|放弃|waive|skip|drop|免除)/i.test(t)) return false;
 	if (!/(?:放弃|豁免|免除|撤回|放松|忽略|不需要|不用|暂不|可以不|不再|no longer|waive|waived|skip|drop(?:ping)?|forget about|not required|exempt|relax|ignore)/i.test(t)) return false;
-	const named = [...t.matchAll(/\b(R\d+)\b/g)].map((m) => m[1]);
-	if (named.length > 0 && !named.includes(requirementId)) return false;
 	return true;
 }
 

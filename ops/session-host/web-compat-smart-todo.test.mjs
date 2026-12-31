@@ -556,24 +556,39 @@ test("summary receipts: shared marker runId, journal entry id, terminal failures
   // A tool-carrying message is mid-run: receipt stays open.
   compat.handleOutboundFrame({ type: "message_end", messageId: "msg-1", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "bash" }] } });
   assert.equal(entries.filter((e) => e.customType === "smart-todo-summary-receipt").length, 1, "toolUse ending does not terminate the receipt");
-  // The qualifying final resolves to the durable journal entry id, not the RPC msg id.
-  entries.push({ type: "message", id: "entry-final-shared", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified." }] } });
+  // Real SDK ordering: message_end is emitted BEFORE persistence lands.
+  // The frame arrives first; the durable entry only appears after, and
+  // an older identical reply must not be misbound by text matching.
+  entries.push({ type: "message", id: "entry-older-identical", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified." }] } });
   compat.handleOutboundFrame({ type: "message_end", messageId: "msg-2", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified." }] } });
+  assert.equal(entries.filter((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "completed").length, 0, "no completed receipt before persistence settles");
+  entries.push({ type: "message", id: "entry-final-shared", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified." }] } });
+  await until(() => entries.some((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "completed"), "completed receipt after persistence");
   const completed = entries.filter((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "completed").at(-1);
-  assert.equal(completed?.data.finalMessageId, "entry-final-shared");
+  assert.equal(completed?.data.finalMessageId, "entry-final-shared", "bound by journal position, not by text (older identical reply ignored)");
   assert.equal(completed?.data.hostRunId, "run-shared");
   // An abort ending fails the receipt against its generation.
   const entries2 = [];
   const second = makeCompat(t, { entries: entries2 });
   second.compat.handleOutboundFrame({ type: "message_start", message: { role: "custom", customType: "smart-todo:complete", details: { smartTodoSummary: { ...marker, attemptId: "att-abort" } } } });
   second.compat.handleOutboundFrame({ type: "message_end", messageId: "msg-3", message: { role: "assistant", stopReason: "abort", content: [{ type: "text", text: "partial" }] } });
+  await until(() => entries2.some((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "failed" && e.data.attemptId === "att-abort"), "abort receipt");
   assert.equal(entries2.filter((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "failed" && e.data.attemptId === "att-abort").length, 1, "abort terminates the receipt");
-  // agent_end with no terminal final also fails an open receipt.
+  // A long summary (>1 KiB, transport-decoded as message_end) completes too.
   const entries3 = [];
-  const third = makeCompat(t, { entries: entries3 });
+  const thirdLong = makeCompat(t, { entries: entries3 });
+  const longText = "Summary. ".repeat(200);
+  thirdLong.compat.handleOutboundFrame({ type: "message_start", message: { role: "custom", customType: "smart-todo:complete", details: { smartTodoSummary: { ...marker, attemptId: "att-long" } } } });
+  thirdLong.compat.handleOutboundFrame({ type: "message_end", messageId: "msg-long", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: longText }] } });
+  entries3.push({ type: "message", id: "entry-long", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: longText }] } });
+  await until(() => entries3.some((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "completed" && e.data.attemptId === "att-long"), "long summary receipt");
+  assert.equal(entries3.filter((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "completed" && e.data.attemptId === "att-long").at(-1).data.finalMessageId, "entry-long");
+  // agent_end with no terminal final also fails an open receipt.
+  const entries4 = [];
+  const third = makeCompat(t, { entries: entries4 });
   third.compat.handleOutboundFrame({ type: "message_start", message: { role: "custom", customType: "smart-todo:complete", details: { smartTodoSummary: { ...marker, attemptId: "att-open" } } } });
   third.compat.handleOutboundType("agent_end");
-  assert.equal(entries3.filter((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "failed" && e.data.attemptId === "att-open").length, 1, "agent_end terminates open receipts");
+  assert.equal(entries4.filter((e) => e.customType === "smart-todo-summary-receipt" && e.data.kind === "failed" && e.data.attemptId === "att-open").length, 1, "agent_end terminates open receipts");
 });
 
 test("smart_todo_complete_goal: stale newest state no longer acknowledging refuses completion", async (t) => {
@@ -601,10 +616,75 @@ test("E3 queue: admission queueId survives the SDK response; removal by queueId 
   await until(() => forwarded.length === 3, "removal forwarded to SDK withdraw");
   assert.equal(forwarded[2].type, "remove_queued_message");
   assert.equal(forwarded[2].queueId, forwarded[1].queueId);
+  // No host response/status before the SDK answers (BLOCKER 17).
+  assert.equal(frames.filter((f) => f.type === "response" && f.id === "rm1").length, 0, "host must not pre-respond to removal");
+  assert.equal(frames.filter((f) => f.type === "queued_message_status" && f.status === "removed").length, 0, "no removal status before SDK proof");
+  // SDK proves removal of the identified entry, with restorable attachments.
+  compat.handleOutboundFrame({ type: "response", id: "rm1", command: "remove_queued_message", success: true, data: { removed: true, queueId: forwarded[1].queueId, text: "same text", images: [{ type: "image" }] } });
   const status = frames.filter((f) => f.type === "queued_message_status").at(-1);
   assert.equal(status.status, "removed");
   assert.equal(status.queueId, forwarded[1].queueId);
-  assert.deepEqual(status.restorable, { queueId: forwarded[1].queueId, message: "same text", queue: "steering" });
+  assert.deepEqual(status.restorable, { queueId: forwarded[1].queueId, message: "same text", queue: "steering", images: [{ type: "image" }] });
+  // A second removal of the same queueId is now not_found (admission consumed).
+  compat.handleInboundFrame({ type: "remove_queued_message", id: "rm2", message: "same text", queue: "steering", queueId: forwarded[1].queueId });
+  compat.handleOutboundFrame({ type: "response", id: "rm2", command: "remove_queued_message", success: true, data: { removed: false } });
+  assert.equal(frames.filter((f) => f.type === "queued_message_status").at(-1).status, "not_found");
+});
+
+test("interrupted attempt: accepted receipt with no live run and no terminal evidence is failed, not running", () => {
+  const entries = [stateEntry(waitingAck()), dispatchEntry(), acceptedReceipt()];
+  assert.equal(smartTodoAttemptStatusFromEntries(entries, "att-1", "run-1", true), "running");
+  assert.equal(smartTodoAttemptStatusFromEntries(entries, "att-1", "run-1", false), "failed", "crash after acceptance must not wait forever");
+  assert.equal(smartTodoAttemptStatusFromEntries(entries, "att-1", "run-1"), "running", "unknown live status keeps waiting");
+  // A durable terminal failure after the dispatch settles it regardless of live state.
+  const withAbort = [...entries, { type: "message", id: "e-abort", message: { role: "assistant", runId: "run-1", stopReason: "aborted", content: [{ type: "text", text: "cut" }] } }];
+  assert.equal(smartTodoAttemptStatusFromEntries(withAbort, "att-1", "run-1", true), "failed");
+  // A durable final after the dispatch completes it even when the host restarted.
+  const withFinal = [...entries, { id: "e-final", ...finalMessage() }];
+  assert.equal(smartTodoAttemptStatusFromEntries(withFinal, "att-1", "run-1", false), "completed");
+});
+
+test("reset boundary: pre-reset completion payload and state do not authorize a post-reset drain", async (t) => {
+  const payload = { goalId: "g-5", completionId: "completion-5", completionVersion: 1, attemptId: "att-5", acknowledged: true, source: "smart-todo:completion-acked", idempotencyKey: "completeGoal:completion-5:att-5" };
+  let calls = 0;
+  const runtime = { completeGoalFromTool: async () => { calls++; return { id: "g-5" }; } };
+  const ackedState = { type: "custom", customType: "smart-todo-state", data: { goalId: "g-5", completion: { summaryState: "acked", acknowledged: true, completionId: "completion-5", completionVersion: 1, attemptId: "att-5" } } };
+  const { compat, frames } = makeCompat(t, {
+    goalState: { enabled: true, mode: "active", goal: { id: "g-5", objective: "Ship", status: "active" } },
+    goalRuntime: runtime,
+    entries: [{ type: "custom", customType: "smart-todo-completion", data: { payload } }, ackedState, { type: "reset_boundary" }],
+  });
+  compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "rb1", payload });
+  await until(() => frames.some((f) => f.type === "response" && f.id === "rb1"), "reset-boundary response");
+  assert.equal(frames.find((f) => f.id === "rb1").success, false, "pre-reset ack must not drain after reset");
+  assert.equal(calls, 0);
+  // The same payload in the post-reset segment drains.
+  const post = makeCompat(t, {
+    goalState: { enabled: true, mode: "active", goal: { id: "g-5", objective: "Ship", status: "active" } },
+    goalRuntime: runtime,
+    entries: [{ type: "reset_boundary" }, { type: "custom", customType: "smart-todo-completion", data: { payload } }, ackedState],
+  });
+  post.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "rb2", payload });
+  await until(() => post.frames.some((f) => f.type === "response" && f.id === "rb2"), "post-reset response");
+  assert.equal(post.frames.find((f) => f.id === "rb2").success, true);
+  assert.equal(calls, 1);
+});
+
+test("wait orphan: stale end after settlement does not consume a new same-ID start", async (t) => {
+  const { compat, frames } = makeCompat(t);
+  compat.handleOutboundType("agent_start");
+  compat.handleOutboundFrame({ type: "tool_execution_start", toolCallId: "w9", toolName: "wait" });
+  compat.handleOutboundType("session_settled");
+  compat.handleOutboundType("agent_start");
+  compat.handleOutboundFrame({ type: "tool_execution_start", toolCallId: "w9", toolName: "wait" });
+  const waiting = frames.filter((f) => f.type === "host_wait_tool" && f.status === "waiting");
+  assert.equal(waiting.length, 2);
+  compat.handleOutboundFrame({ type: "tool_execution_end", toolCallId: "w9", toolName: "wait" });
+  const ended = frames.filter((f) => f.type === "host_wait_tool" && f.status === "ended");
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].runId, waiting[0].runId, "stale end consumes the orphaned first generation");
+  compat.handleOutboundFrame({ type: "tool_execution_end", toolCallId: "w9", toolName: "wait" });
+  assert.equal(frames.filter((f) => f.type === "host_wait_tool" && f.status === "ended").at(-1).runId, waiting[1].runId);
 });
 
 test("E3 proposal delivery query reads details (SDK field), not data", () => {

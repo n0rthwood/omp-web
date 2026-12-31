@@ -154,7 +154,7 @@ test("case 0: grounding -> one consolidated clarifying round -> answer -> plan w
 });
 
 test("case 0: goal_plan enforces vision payload, requirement uniqueness and successCriteria+constraints coverage", () => {
-	let r = P.goalStart(null, { goalText: "g", draftId: "gdP" }, ownerCtx(1, "in-1", "启动"));
+	let r = P.goalStart(null, { goalText: "g", draftId: "gdP" }, ownerCtx(1, "in-1", "启动 smart todo"));
 	r = P.goalGround(r.draft, { facts: [FACT] }, agentCtx(2, "t2"));
 	assert.ok(r.ok, r.error);
 	const base = { phases: [{ title: "t", purpose: "p", acceptance: "a" }], risks: [] };
@@ -171,7 +171,7 @@ test("case 0: goal_plan enforces vision payload, requirement uniqueness and succ
 	assert.equal(phasesBad.ok, false);
 	assert.match(phasesBad.error, /phases/);
 	// not grounded -> no plan
-	const empty = P.goalStart(null, { goalText: "g2", draftId: "gdQ" }, ownerCtx(1, "in-1", "启动"));
+	const empty = P.goalStart(null, { goalText: "g2", draftId: "gdQ" }, ownerCtx(1, "in-1", "启动 smart todo"));
 	const notGrounded = P.goalPlan(empty.draft, { vision: { successCriteria: ["s"] }, ...base, requirements: [{ text: "s" }] }, agentCtx(9, "t9"));
 	assert.equal(notGrounded.ok, false);
 	assert.match(notGrounded.error, /grounding/);
@@ -291,7 +291,7 @@ test("case 0b: vague text, stale draftVersion, wrong proposal/draft, pre-deliver
 	// draft here is already draft_proposed; rebuild a publishing draft instead:
 	let d = deliveredDraft();
 	// rewind to publishing by re-deriving: propose flow on a fresh draft
-	d = P.goalStart(null, { goalText: "g", draftId: "gdB" }, ownerCtx(1, "in-1", "启动")).draft;
+	d = P.goalStart(null, { goalText: "g", draftId: "gdB" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	d = P.goalGround(d, { facts: [FACT] }, agentCtx(2, "t2")).draft;
 	d = P.goalPlan(d, { vision: { successCriteria: ["s1"] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s1" }] }, agentCtx(3, "t3")).draft;
 	d = P.goalReview(d, { verdict: "accept" }, agentCtx(4, "j4")).draft;
@@ -317,7 +317,7 @@ test("case 0b: commitDraft refuses to init anything that never passed the confir
 	assert.equal(staleCommit.ok, false);
 	assert.equal(staleCommit.blocked, true);
 	// a draft still in planning (no proposal, no review) can never init
-	let p = P.goalStart(null, { goalText: "g", draftId: "gdC" }, ownerCtx(1, "in-1", "启动")).draft;
+	let p = P.goalStart(null, { goalText: "g", draftId: "gdC" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	p = P.goalGround(p, { facts: [FACT] }, agentCtx(2, "t2")).draft;
 	p = P.goalPlan(p, { vision: { successCriteria: ["s1"] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s1" }] }, agentCtx(3, "t3")).draft;
 	const fakeConfirmation = { confirmationId: "c-9", eventId: "in-9", ownerMessageId: "om-9", inputEventId: "in-9", sessionId: S1, branchId: B1, draftId: p.draftId, draftVersion: p.draftVersion, proposalId: "pX", proposalSeq: 1, deliveredSeq: 1, confirmedAt: AT };
@@ -343,7 +343,7 @@ test("case 0b: applied but unrelated owner events do not authorize goal_start/ca
 });
 
 test("case 0b: owner-evidence ops reject agent fabrication (answer/revise/cancel)", () => {
-	let d = P.goalStart(null, { goalText: "g", draftId: "gdD" }, ownerCtx(1, "in-1", "启动")).draft;
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdD" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	const ask = P.goalAskOwner(P.goalGround(d, { facts: [FACT], unresolved: ["q?"] }, agentCtx(2, "t2")).draft, { questions: [{ question: "q?", why: "w", unresolvedRef: "q?" }] }, agentCtx(3, "t3"));
 	const fabricated = P.goalAnswer(ask.draft, { answers: [{ id: "q?", answer: "自答", ownerMessageId: "om-fake" }] }, agentCtx(4, "t4"));
 	assert.equal(fabricated.ok, false);
@@ -362,7 +362,7 @@ test("case 0b: owner-evidence ops reject agent fabrication (answer/revise/cancel
 });
 
 test("goal_review accept is bound to the original draft/version and carries control/input dependencies", () => {
-	let d = P.goalStart(null, { goalText: "g", draftId: "gdR" }, ownerCtx(1, "in-1", "启动")).draft;
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdR" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	d = P.goalGround(d, { facts: [FACT] }, agentCtx(2, "t2")).draft;
 	d = P.goalPlan(d, {
 		vision: { original: "g", successCriteria: ["s"], constraints: [] },
@@ -385,7 +385,7 @@ test("goal_review accept is bound to the original draft/version and carries cont
 // ---------------------------------------------------------------------------
 
 test("case 0c: restart restores the exact draft phase; publishing resolves by proposalId without double rephrase", () => {
-	let d = P.goalStart(null, { goalText: "g", draftId: "gdR" }, ownerCtx(1, "in-1", "启动")).draft;
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdR" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	d = P.goalGround(d, { facts: [FACT] }, agentCtx(2, "t2")).draft;
 	const restored = P.recoverAfterRestart(d, { at: AT });
 	assert.equal(restored.ok, true);
@@ -417,7 +417,7 @@ test("case 0c: restart restores the exact draft phase; publishing resolves by pr
 });
 
 test("case 0c: review is required before propose; changes_requested cycles; failed exhausts into draft_blocked; stale review rejected", () => {
-	let d = P.goalStart(null, { goalText: "g", draftId: "gdV" }, ownerCtx(1, "in-1", "启动")).draft;
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdV" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	d = P.goalGround(d, { facts: [FACT] }, agentCtx(2, "t2")).draft;
 	const plan = { vision: { successCriteria: ["s1"], constraints: [] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s1" }] };
 	d = P.goalPlan(d, plan, agentCtx(3, "t3")).draft;
@@ -453,7 +453,7 @@ test("case 0c: review is required before propose; changes_requested cycles; fail
 	assert.equal(late.ok, false);
 	assert.equal(late.blocked, true);
 	// failed review -> draft_blocked; owner answer resumes into planning
-	let f = P.goalStart(null, { goalText: "g2", draftId: "gdF" }, ownerCtx(1, "in-1", "启动")).draft;
+	let f = P.goalStart(null, { goalText: "g2", draftId: "gdF" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	f = P.goalGround(f, { facts: [FACT] }, agentCtx(2, "t2")).draft;
 	f = P.goalPlan(f, plan, agentCtx(3, "t3")).draft;
 	f = P.goalReview(f, { verdict: "failed", reasoning: "judge unavailable" }, agentCtx(4, "j4")).draft;
@@ -470,7 +470,7 @@ test("case 0c: review is required before propose; changes_requested cycles; fail
 });
 
 test("case 0c: unanswered clarifying questions block into draft_blocked, not planning; cancel works from any phase", () => {
-	let d = P.goalStart(null, { goalText: "g", draftId: "gdG" }, ownerCtx(1, "in-1", "启动")).draft;
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdG" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	d = P.goalGround(d, { facts: [FACT], unresolved: ["q?"] }, agentCtx(2, "t2")).draft;
 	d = P.goalAskOwner(d, { questions: [{ question: "q?", why: "w", unresolvedRef: "q?" }] }, agentCtx(3, "t3")).draft;
 	const timedOut = P.goalBlock(d, { reason: "owner 未回答超时" }, agentCtx(4, "t4"));
@@ -494,7 +494,7 @@ test("case 0c: unanswered clarifying questions block into draft_blocked, not pla
 
 test("case 0c: delivery state machine — pending/failed/indeterminate transitions, delivered terminal", () => {
 	// rebuild a pending publishing draft
-	let p = P.goalStart(null, { goalText: "g", draftId: "gdH" }, ownerCtx(1, "in-1", "启动")).draft;
+	let p = P.goalStart(null, { goalText: "g", draftId: "gdH" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	p = P.goalGround(p, { facts: [FACT] }, agentCtx(2, "t2")).draft;
 	p = P.goalPlan(p, { vision: { successCriteria: ["s1"] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s1" }] }, agentCtx(3, "t3")).draft;
 	p = P.goalReview(p, { verdict: "accept" }, agentCtx(4, "j4")).draft;
@@ -626,14 +626,14 @@ test("case 5/6: the new goal reaches execution only across the confirmation/comm
 // ---------------------------------------------------------------------------
 
 test("transition guards: ops outside their phase are refused without state change", () => {
-	let d = P.goalStart(null, { goalText: "g", draftId: "gdI" }, ownerCtx(1, "in-1", "启动")).draft;
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdI" }, ownerCtx(1, "in-1", "启动 smart todo")).draft;
 	const planEarly = P.goalPlan(d, { vision: { successCriteria: ["s"] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s" }] }, agentCtx(2, "t2"));
 	assert.equal(planEarly.ok, false);
 	assert.match(planEarly.error, /grounding/);
 	const groundAfterPropose = P.goalGround(deliveredDraft(), { facts: [FACT] }, agentCtx(3, "t3"));
 	assert.equal(groundAfterPropose.ok, false);
 	assert.match(groundAfterPropose.error, /draft_grounding/);
-	const doubleStart = P.goalStart(deliveredDraft(), { goalText: "x", draftId: "gdJ" }, ownerCtx(4, "in-4", "再启动一个"));
+	const doubleStart = P.goalStart(deliveredDraft(), { goalText: "x", draftId: "gdJ" }, ownerCtx(4, "in-4", "启动 smart todo 再来一个"));
 	assert.equal(doubleStart.ok, false);
 	assert.match(doubleStart.error, /进行中的草案/);
 	const badFact = P.goalGround(d, { facts: [{ claim: "c", source: "gossip", locator: "l" }] }, agentCtx(2, "t2"));

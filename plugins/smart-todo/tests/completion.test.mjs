@@ -224,6 +224,29 @@ test("case 2: host-confirmed lost attempts resend once, then fail; manual resend
 	assert.equal(acked.ok, true, "the manually resent attempt can still ack");
 });
 
+test("manual resend: requestSummary(manual) from exhausted failed resets budget and dispatches", () => {
+	const state = readyState();
+	const request = requestSummary(state, { attemptId: "a1", runId: "run-1", now: "2026-12-30T10:00:00Z" });
+	assert.equal(request.ok, true);
+	const accepted = hostAccepted(request.state, { attemptId: "a1", runId: "run-1" });
+	const lost = recoverSummaryAttempt(accepted.state, { attemptId: "a1", hostStatus: "not_found" });
+	assert.equal(lost.action, "resend");
+	const accepted2 = hostAccepted(lost.state, { attemptId: "a2", runId: "run-2" });
+	const failed = recoverSummaryAttempt(accepted2.state, { attemptId: "a2", hostStatus: "failed" });
+	assert.equal(failed.action, "failed");
+	assert.equal(failed.state.completion.attempts, MAX_SUMMARY_ATTEMPTS);
+	assert.equal(requestSummary(failed.state, { attemptId: "a3" }).ok, false, "automatic retry stays blocked");
+	const manual = requestSummary(failed.state, { manual: true, attemptId: "a3", runId: "run-3", now: "2026-12-30T11:00:00Z" });
+	assert.equal(manual.ok, true, manual.reason);
+	assert.equal(manual.state.completion.summaryState, "requested");
+	assert.equal(manual.state.completion.attempts, 0, "budget reset");
+	assert.equal(manual.state.completion.summaryFailed, false);
+	assert.equal(manual.state.completion.completionId, request.completionId, "identity preserved");
+	assert.equal(manual.attemptId, "a3");
+	const accepted3 = hostAccepted(manual.state, { attemptId: "a3", runId: "run-3" });
+	assert.equal(accepted3.ok, true);
+});
+
 test("case 2: host rejection counts an attempt and exhausts to failed without any ack", () => {
 	const state = readyState();
 	const request = requestSummary(state, { attemptId: "a1" });

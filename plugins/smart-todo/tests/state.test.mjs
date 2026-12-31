@@ -22,6 +22,7 @@ import {
 	mutate,
 	mutateInternal,
 	openWork,
+	ownerWaiverIntent,
 	parameters,
 	recap,
 	registerDispatch,
@@ -242,7 +243,7 @@ test("owner files a decision and only the user can answer it", () => {
 	state = checked(agent(state, { op: "owner", question: "Accept 2x slower for half the cost?", why: "A cost trade-off", options: ["yes", "no"], recommendation: "yes", nodeId: "t1" }));
 	assert.deepEqual(decision(state, "d1"), {
 		id: "d1", intentKey: "decision::t1:", question: "Accept 2x slower for half the cost?", why: "A cost trade-off", options: ["yes", "no"],
-		recommendation: "yes", nodeId: "t1", whoMustAct: "owner", resolutionType: "explicit_authorization", status: "waiting_owner", thread: [], seq: state.seq,
+		recommendation: "yes", nodeId: "t1", whoMustAct: "owner", resolutionType: "owner_action", status: "waiting_owner", thread: [], seq: state.seq,
 	});
 	assert.equal(agent(state, { op: "owner", question: "accept 2X slower  for half the cost?", why: "again" }), state, "an open duplicate is a no-op");
 	assert.throws(() => agent(state, { op: "owner", question: "q" }), /why is required/);
@@ -311,7 +312,7 @@ test("invariant: the user and an owner-quoted ledger verdict can waive and modif
 	// A ledger waive needs a recorded APPLIED owner input to cite.
 	const uncited = verdict(state, "ledger", { waive: [{ id: "R2", quote: "forget about parity" }], reasoning: "owner said so" });
 	assert.equal(req(uncited.state, "R2").status, "open", "uncited ledger waive is dropped, never synthetic");
-	const withInput = mutateInternal(state, { op: "input", eventId: "in-waive-1", text: "forget about parity", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
+	const withInput = mutateInternal(state, { op: "input", eventId: "in-waive-1", text: "R2 forget about parity", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
 	const judged = verdict(withInput, "ledger", {
 		modify: [{ id: "R1", text: "Switch to Jetson Orin NX", quote: "use the Orin NX" }],
 		waive: [{ id: "R2", quote: "forget about parity", inputEventId: "in-waive-1" }],
@@ -477,17 +478,19 @@ test("invariant: owner-check work is closed by the owner, not by the agent or th
 	state = agent(state, { op: "owner", question: "Is this footage good?", why: "Taste", nodeId: "t3" });
 	assert.throws(() => agent(state, { op: "req_met", id: "R3", evidence: "e", decisionId: "d1" }), /needs the owner's check/);
 	state = user(state, { op: "answer", id: "d1", answer: "yes" });
-	// A resolved decision alone never unlocks owner-check work: an active
-	// owner authorization targeting the exact node/requirement is required.
-	assert.throws(() => agent(state, { op: "done", id: "t3", evidence: "owner approved in d1" }), /needs the owner's check/);
-	state = user(state, { op: "authorization", action: "approve", target: "node:t3", scope: ["approve"], ownerMessageId: "m-owner-check", inputEventId: "evt-owner-check", source: "owner" });
-	state = checked(agent(state, { op: "done", id: "t3", evidence: "owner approved in d1" }));
-	// The node grant does not satisfy the requirement: it needs its own
-	// grant targeting R3.
-	assert.throws(() => agent(state, { op: "req_met", id: "R3", evidence: "owner approved", decisionId: "d1", nodes: ["t3"] }), /no active owner authorization/);
-	state = user(state, { op: "authorization", action: "approve", target: "requirement:R3", scope: ["approve"], ownerMessageId: "m-owner-check", inputEventId: "evt-owner-check", source: "owner" });
-	state = checked(agent(state, { op: "req_met", id: "R3", evidence: "owner approved", decisionId: "d1", nodes: ["t3"] }));
+	// "Is this footage good?" classifies as subjective_judgement: the
+	// owner's own judgement resolves it, no authorization grant needed.
+	assert.equal(decision(state, "d1").resolutionType, "subjective_judgement");
+	state = checked(agent(state, { op: "done", id: "t3", evidence: "owner judged it good" }));
+	state = checked(agent(state, { op: "req_met", id: "R3", evidence: "owner judged it good", decisionId: "d1", nodes: ["t3"] }));
 	assert.equal(req(state, "R3").status, "met");
+	// An explicit_authorization decision still needs an active grant:
+	// a resolved answer alone never unlocks approval-gated work.
+	let gated = agent(tree(), { op: "add", title: "Ship it", ownerCheck: true });
+	gated = agent(gated, { op: "owner", question: "Approve the ship?", why: "release gate", nodeId: "t3" });
+	assert.equal(decision(gated, "d1").resolutionType, "explicit_authorization");
+	gated = user(gated, { op: "answer", id: "d1", answer: "yes" });
+	assert.throws(() => agent(gated, { op: "done", id: "t3", evidence: "approved" }), /needs the owner's check/);
 	assert.equal(req(user(tree(), { op: "req_met", id: "R1", evidence: "owner says done" }), "R1").status, "met");
 });
 
@@ -599,7 +602,7 @@ test("applyVerdict throws only for a non-object output or an unknown kind", () =
 
 test("ledger verdict applies per item: add, modify, waive, answers", () => {
 	let state = agent(tree(), { op: "owner", question: "Is FP16 acceptable?", why: "accuracy trade-off" });
-	state = mutateInternal(state, { op: "input", eventId: "m1", text: "parity no longer matters", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
+	state = mutateInternal(state, { op: "input", eventId: "m1", text: "R2 parity no longer matters", state: "applied", arrivedAt: "2026-12-30T00:00:00Z" }, LIMITS, "user");
 	const result = verdict(state, "ledger", {
 		add: [
 			{ text: "Stable for 24 h", quote: "it has to run all day", ownerCheck: true },
@@ -1406,4 +1409,21 @@ test("ledger answers record the applied input text, never judge paraphrase (revi
 	const result = verdict(state, "ledger", { answers: [{ decisionId: "d1", answer: "JUDGE PARAPHRASE", quote: "FP16 is fine for now", inputEventId: "in-ans" }], reasoning: "r" });
 	assert.equal(decision(result.state, "d1").thread.at(-1).text, "FP16 is fine for now");
 	assert.equal(decision(result.state, "d1").answer, "FP16 is fine for now");
+});
+
+test("ownerWaiverIntent requires the exact requirement id (BLOCKER 13)", () => {
+	assert.equal(ownerWaiverIntent("不用改代码，继续补测", "R2"), false, "unscoped 不用 waives nothing");
+	assert.equal(ownerWaiverIntent("skip", "R2"), false);
+	assert.equal(ownerWaiverIntent("R2 不用再补测了，豁免 R2", "R2"), true);
+	assert.equal(ownerWaiverIntent("waive R1 please", "R2"), false);
+	assert.equal(ownerWaiverIntent("R1 and R2 both waived", "R2"), false, "one message cannot waive unrelated requirements");
+});
+
+test("decision classification: objective questions are agent-resolvable, approvals stay explicit (BLOCKER 12)", () => {
+	let state = agent(tree(), { op: "owner", question: "What is the measured throughput?", why: "need data" });
+	assert.equal(decision(state, "d1").whoMustAct, "agent");
+	assert.equal(decision(state, "d1").resolutionType, "objective_evidence");
+	state = agent(state, { op: "owner", question: "Approve the release?", why: "gate", whoMustAct: "owner", resolutionType: "explicit_authorization" });
+	assert.equal(decision(state, "d2").resolutionType, "explicit_authorization");
+	assert.throws(() => agent(state, { op: "owner", question: "Bad?", why: "w", resolutionType: "bogus" }), /resolutionType/);
 });

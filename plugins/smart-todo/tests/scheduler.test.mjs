@@ -211,6 +211,25 @@ test("retired subjects are never requeued into pending replacements (BLOCKER 6/1
 	assert.ok(r3.rejudged.length === 1, "non-retired stale done still requeues");
 });
 
+test("refill retires a stale pending obligation and rebinds it fresh in the same pass", () => {
+	const pending = acceptanceObligation({ status: "pending", attempts: 0, subjectKey: "acceptance:node-a", candidates: ["n1", "n2"], retryCount: 1 });
+	// Fresh pending: untouched.
+	const fresh = S.refillObligations({ ...committedView(), obligations: [pending], cycle: freshCycle() }, T0);
+	assert.equal(fresh.obligations[0].status, "pending");
+	assert.deepEqual(fresh.enqueued, []);
+	// Watermark moved: the stale pending record must not survive as a
+	// permanent completion blocker next to a fresh replacement.
+	const stale = S.refillObligations({ ...committedView({ inputWatermark: 6 }), obligations: [pending], cycle: freshCycle() }, T0);
+	assert.equal(stale.obligations[0].status, "stale");
+	const replacement = stale.obligations.find((ob) => ob.status === "pending");
+	assert.ok(replacement, "fresh replacement enqueued");
+	assert.equal(replacement.dependencies.inputWatermark, 6);
+	assert.equal(replacement.subjectKey, "acceptance:node-a", "subject identity survives the rebind");
+	assert.deepEqual(replacement.candidates, ["n1", "n2"]);
+	assert.equal(replacement.retryCount, 1);
+	assert.deepEqual(stale.enqueued, [replacement.id]);
+});
+
 test("a failed obligation that was never started is still retried (stop retry id consumed)", () => {
 	const failed = acceptanceObligation({ status: "failed", attempts: 0 });
 	const r = S.refillObligations({ ...committedView(), obligations: [failed], cycle: freshCycle() }, T0);

@@ -217,7 +217,7 @@ test("case 0b: vague / start-only / unrelated-Q&A '好' and stale identity all f
 
 /** Draft in draft_publishing with a pending proposal (no delivery recorded). */
 function publishingDraft() {
-	let r = P.goalStart(null, { goalText: "g", draftId: "gd-pub" }, ownerCtx(1, "in-1", "启动"));
+	let r = P.goalStart(null, { goalText: "g", draftId: "gd-pub" }, ownerCtx(1, "in-1", "启动 smart todo"));
 	r = P.goalGround(r.draft, { facts: [FACT] }, agentCtx(2, "t2"));
 	r = P.goalPlan(r.draft, {
 		vision: { original: "g", successCriteria: ["s"], constraints: [], nonGoals: [] },
@@ -255,7 +255,7 @@ test("case 0b: commitDraft refuses unconfirmed drafts; duplicate commit replays 
 	assert.equal(replay.idempotent, true);
 	assert.deepEqual(replay.committed, ok.committed, "restart duplicate confirmation replays the identical committed state");
 	// A draft that never reached draft_proposed can never init.
-	let early = P.goalStart(null, { goalText: "g", draftId: "gd-early" }, ownerCtx(1, "in-1", "启动"));
+	let early = P.goalStart(null, { goalText: "g", draftId: "gd-early" }, ownerCtx(1, "in-1", "启动 smart todo"));
 	const refused = P.commitDraft(early.draft, confirmationFor({ ...early.draft, proposal: { proposalId: "p1", proposalSeq: 1, deliveredSeq: 1 } }, 2), identity(), ownerEvent(2, "确认"));
 	assert.equal(refused.ok, false);
 });
@@ -332,7 +332,7 @@ test("case 0b: goal_start on an active goal pauses it (goal_change_pending); a f
 // ===========================================================================
 
 test("case 0c: partial clarification stays clarifying; unanswered blocks into draft_blocked, never planning", () => {
-	let r = P.goalStart(null, { goalText: "g", draftId: "gd-c" }, ownerCtx(1, "in-1", "启动"));
+	let r = P.goalStart(null, { goalText: "g", draftId: "gd-c" }, ownerCtx(1, "in-1", "启动 smart todo"));
 	r = P.goalGround(r.draft, { facts: [FACT], unresolved: ["A？", "B？"] }, agentCtx(2, "t2"));
 	r = P.goalAskOwner(r.draft, { questions: [
 		{ question: "A？", why: "w", unresolvedRef: "A？" },
@@ -350,7 +350,7 @@ test("case 0c: partial clarification stays clarifying; unanswered blocks into dr
 });
 
 test("case 0c: review must precede propose; post-propose old review rejected; review failure exhausts into draft_blocked", () => {
-	let r = P.goalStart(null, { goalText: "g", draftId: "gd-r" }, ownerCtx(1, "in-1", "启动"));
+	let r = P.goalStart(null, { goalText: "g", draftId: "gd-r" }, ownerCtx(1, "in-1", "启动 smart todo"));
 	r = P.goalGround(r.draft, { facts: [FACT] }, agentCtx(2, "t2"));
 	r = P.goalPlan(r.draft, { vision: { successCriteria: ["s"] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s" }] }, agentCtx(3, "t3"));
 	assert.equal(r.draft.status, "draft_planning", "plan stays in planning until review passes");
@@ -368,7 +368,7 @@ test("case 0c: review must precede propose; post-propose old review rejected; re
 });
 
 test("case 0c: restart restores the exact draft phase; publishing resolves by proposalId without re-delivery", () => {
-	let r = P.goalStart(null, { goalText: "g", draftId: "gd-restart" }, ownerCtx(1, "in-1", "启动"));
+	let r = P.goalStart(null, { goalText: "g", draftId: "gd-restart" }, ownerCtx(1, "in-1", "启动 smart todo"));
 	r = P.goalGround(r.draft, { facts: [FACT] }, agentCtx(2, "t2"));
 	r = P.goalPlan(r.draft, { vision: { successCriteria: ["s"] }, phases: [{ title: "t", purpose: "p", acceptance: "a" }], requirements: [{ text: "s" }] }, agentCtx(3, "t3"));
 	const restored = P.recoverAfterRestart(r.draft, { at: AT });

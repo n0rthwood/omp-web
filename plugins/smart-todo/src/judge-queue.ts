@@ -57,6 +57,13 @@ export interface JudgeJob {
 	fresh(): boolean;
 	/** Fresh result of a job that went through `enqueue`. Must charge the spend itself. */
 	apply?(result: JudgeResult): void;
+	/**
+	 * Called with the outcome of EVERY dispatch — ok, timeout, stale,
+	 * cancelled or skipped — after `apply` for ok results. Non-ok
+	 * outcomes never reach `apply`, so durable settlement (obligation
+	 * finish, bounded requeue) lives here, not in `apply`.
+	 */
+	settle?(outcome: JudgeOutcome): void;
 }
 
 export type JudgeOutcome =
@@ -193,6 +200,11 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 						// A verdict that cannot be applied is dropped; the queue goes on.
 					}
 				}
+				try {
+					next.job.settle?.(outcome);
+				} catch {
+					// Settlement must not break the queue.
+				}
 				next.done(outcome);
 			}
 		} finally {
@@ -210,7 +222,20 @@ export function judgeQueue(host: JudgeQueueHost): JudgeQueue {
 		},
 		async call(job) {
 			try {
-				return await run(job, generation, clock());
+				const outcome = await run(job, generation, clock());
+				if (outcome.status === "ok") {
+					try {
+						job.apply?.(outcome.result);
+					} catch {
+						// A verdict that cannot be applied is dropped; the queue goes on.
+					}
+				}
+				try {
+					job.settle?.(outcome);
+				} catch {
+					// Settlement must not break the queue.
+				}
+				return outcome;
 			} finally {
 				settleIdle();
 			}
