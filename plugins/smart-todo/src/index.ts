@@ -1892,6 +1892,22 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  then lands an explicit draft_blocked through the goal_review
 		 *  fail verdict — never a silent strand, never an init. */
 		const draftReviewFailures = new Map<string, number>();
+		/** #218-12 (B2e): re-entry marker for the restore-cycle review
+		 *  re-dispatch, keyed by draft version. Idempotent per version:
+		 *  the cold-start session_start re-entry (which runs after tool
+		 *  activation, when rebuild's own re-entry was inert because
+		 *  enabled() was false) never double-enqueues for a draft the
+		 *  rebuild already re-entered. */
+		let draftReviewReenteredFor: string | undefined;
+		function reenterDraftPlanReview(ctx: ExtensionContext) {
+			const draft = onboardingDraft;
+			if (!draft || draft.status !== "draft_planning" || draft.proposal) return;
+			if (!enabled()) return; // inert rebuild: the post-activation call re-enters
+			const key = `${draft.draftId}:v${draft.draftVersion}`;
+			if (draftReviewReenteredFor === key) return;
+			draftReviewReenteredFor = key;
+			enqueueDraftPlanReview(ctx);
+		}
 		function failDraftPlanReview(ctx: ExtensionContext, draftId: string, draftVersion: number, reason: string) {
 			const current = onboardingDraft;
 			if (!current || current.draftId !== draftId || current.draftVersion !== draftVersion || current.status !== "draft_planning") return; // the draft moved on: nothing to fail
@@ -1903,7 +1919,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// version after a delay, so a recovering judge gets its
 				// chance; the bound keeps a permanently unavailable judge
 				// from spinning.
-				ctx.setTimeout(() => { enqueueDraftPlanReview(ctx); }, DRAFT_REVIEW_RETRY_MS);
+				// #218-12 (review 8): the retry is bound to the draft
+				// version that failed. If the draft moved on (replaced,
+				// revised, confirmed) before the timer fired, this is a
+				// NO-OP — the current draft runs its own review lifecycle
+				// (its own goal_plan enqueues its own review); a stale
+				// timer must never drive it.
+				ctx.setTimeout(() => {
+					const current = onboardingDraft;
+					if (!current || current.draftId !== draftId || current.draftVersion !== draftVersion || current.status !== "draft_planning") return;
+					enqueueDraftPlanReview(ctx);
+				}, DRAFT_REVIEW_RETRY_MS);
 				return;
 			}
 			draftReviewFailures.delete(key);
@@ -1921,7 +1947,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  available; draft identity/version must still match on apply. */
 		function enqueueDraftPlanReview(ctx: ExtensionContext) {
 			const draft = onboardingDraft;
-			if (!draft || !judgeOn() || !enabled() || draft.status !== "draft_planning" || draft.proposal) return;
+			if (!draft || draft.status !== "draft_planning" || draft.proposal) return;
+			// #218-12: the plugin itself being off/enabled() false is a
+			// real stop — no churn. A draft in draft_planning whose ONLY
+			// blocker is judge availability (!judgeOn()) must instead
+			// reach the bounded fail path (retry -> draft_blocked),
+			// never a silent strand: the pre-dispatch gap the existing
+			// post-dispatch failure machinery never covered.
+			if (!enabled()) return;
+			if (!judgeOn()) {
+				failDraftPlanReview(ctx, draft.draftId, draft.draftVersion, "judge unavailable");
+				return;
+			}
 			const draftId = draft.draftId;
 			const draftVersion = draft.draftVersion;
 			// Original dependencies (BLOCKER 16): a review is bound to the
@@ -4356,6 +4393,17 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					}
 				} catch { /* stays indeterminate; confirmation refused until queried */ }
 			}
+			// #218-12 (B2e): a restored draft stranded in draft_planning
+			// (its review never dispatched, or the process died before
+			// the verdict landed) re-enters the review path — bounded by
+			// the same fail path when the judge is still unavailable.
+			// Compaction keeps the queue alive (an in-flight review
+			// survives it), so only a real rebuild re-enters. At cold
+			// start the main tool is not active yet (enabled() false):
+			// the re-entry is inert there, and the session_start handler
+			// re-enters after activation — the same reason
+			// dispatchPendingObligations is re-run there.
+			if (!compact) reenterDraftPlanReview(ctx);
 			// Pending completion survives a rebuild: restore the bound
 			// attempt from the persisted completion, then reconcile with
 			// the host by attemptId via recoverSummaryAttempt. The host
@@ -4630,6 +4678,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// fresh pending never gets a second chance from refill.
 			// Dispatch them now that the tool is live.
 			if (state) dispatchPendingObligations(ctx);
+			// #218-12 (B2e): cold-start draft-review re-entry — the same
+			// activation reason as the obligation dispatch above; the
+			// per-version marker makes this idempotent with rebuild's
+			// own re-entry.
+			reenterDraftPlanReview(ctx);
 		}));
 		pi.on("session_switch", quiet((_, ctx) => rebuild(ctx)));
 		pi.on("session_branch", quiet((_, ctx) => rebuild(ctx)));

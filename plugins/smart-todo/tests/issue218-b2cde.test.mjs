@@ -168,3 +168,84 @@ test("B2d (#218-9): withdrawing an applied resume input reverts the control to i
 	await f.slash("withdraw evt-b2d-resume");
 	assert.equal(f.state().control.mode, "paused_by_owner", "withdrawing the resume reverts the control to the pause");
 });
+
+// ---------------------------------------------------------------------------
+// B2e (#218-12): a draft stranded in draft_planning when the judge is
+// unavailable must reach the explicit, recoverable draft_blocked through
+// the bounded fail path; the retry timer is bound to its draft version;
+// and a restart re-enters the review for a restored draft_planning draft.
+// ---------------------------------------------------------------------------
+
+/** Drive onboarding to a planned draft (goal_start -> ground -> plan).
+ *  With the judge ON, goal_plan also dispatches the plan review. */
+async function draftToPlan(f, goal = "Ship the Jetson port") {
+	await f.emit("session_start");
+	await f.slash(`goal ${goal}`);
+	await f.tool({ op: "goal_ground", facts: [{ claim: goal, source: "document", locator: "fixture" }] });
+	const out = await f.tool({
+		op: "goal_plan",
+		vision: { original: goal, successCriteria: [goal], constraints: [] },
+		phases: [{ title: goal, purpose: goal, acceptance: goal }],
+		requirements: [{ text: goal, quote: goal }],
+	});
+	assert.equal(out.isError, undefined, out.content[0].text);
+}
+
+test("B2e (#218-12): judge unavailable at goal_plan reaches draft_blocked through bounded retries — no silent strand", async () => {
+	const f = fixture({ settings: { judgeTokenBudget: 0 } });
+	await draftToPlan(f);
+	assert.equal(draftOf(f).status, "draft_planning");
+	assert.equal(f.calls.length, 0, "the judge is never dispatched with a zero budget");
+	assert.equal(f.timers.size, 1, "the pre-dispatch fail path armed a bounded retry");
+	// Fire the bounded retry chain to exhaustion.
+	for (let i = 0; i < 8 && f.timers.size > 0; i++) f.fire();
+	const draft = draftOf(f);
+	assert.equal(draft.status, "draft_blocked", "the strand terminalizes into the explicit recoverable state");
+	assert.match(draft.review?.note ?? "", /judge unavailable/);
+	assert.equal(f.calls.length, 0, "no judge attempt was ever made");
+});
+
+test("B2e (#218-12): a stale retry timer is bound to its draft version — a replaced draft is never driven by it", async () => {
+	// Default stub: the judge answers "{}" → the review verdict is
+	// unusable → the bounded fail path (the same one a judge outage hits).
+	const f = fixture({});
+	await draftToPlan(f);
+	await tick();
+	assert.equal(f.calls.length, 1, "draft A's review dispatched and failed");
+	assert.equal(f.timers.size, 1, "A's bounded retry armed");
+	// Replace: cancel A, start B, plan B (B's own review fails on its own chain).
+	await f.slash("cancel 取消");
+	await draftToPlan(f, "Ship something else entirely");
+	await tick();
+	assert.equal(f.calls.length, 2, "B's own review dispatched and failed");
+	assert.equal(f.timers.size, 2, "A's stale timer + B's live timer");
+	const callsBefore = f.calls.length;
+	f.fire(); // both timers fire
+	await tick();
+	assert.equal(f.calls.length, callsBefore + 1, "only B's timer re-dispatched; A's stale timer is a no-op");
+	assert.equal(draftOf(f).status, "draft_planning", "B was not drained into draft_blocked by A's stale timer");
+});
+
+test("B2e (#218-12): a restart re-enters a stranded draft_planning review; with the judge still off it terminalizes to draft_blocked", async () => {
+	const f = fixture({ settings: { judgeTokenBudget: 0 } });
+	await draftToPlan(f);
+	assert.equal(f.timers.size, 1, "the pre-dispatch fail path armed a bounded retry");
+	// Restart: same journal, fresh rebuild restores the draft_planning draft.
+	await f.emit("session_start");
+	// The re-entry arms another bounded attempt; fire the chain to exhaustion.
+	for (let i = 0; i < 8 && f.timers.size > 0; i++) f.fire();
+	assert.equal(draftOf(f).status, "draft_blocked");
+	assert.equal(f.calls.length, 0, "the judge was never dispatched");
+});
+
+test("B2e (#218-12): a restart re-enters the review for a restored draft_planning draft (judge on dispatches it)", async () => {
+	const f = fixture({});
+	await draftToPlan(f);
+	await tick();
+	assert.equal(f.calls.length, 1, "the review dispatched and failed; the draft stays in draft_planning under bounded retry");
+	assert.equal(draftOf(f).status, "draft_planning");
+	// Restart: the restored draft_planning draft re-enters the review path.
+	await f.emit("session_start");
+	await tick();
+	assert.equal(f.calls.length, 2, "the re-entry re-dispatched the review for the restored draft");
+});
