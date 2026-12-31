@@ -233,17 +233,24 @@ test("the ledger is seeded from the goal objective on first activation, and upda
   assert.deepEqual(state.requirements.map(r => [r.id, r.text, r.quote, r.source.kind, r.origin]), [["R1", "The detector runs on the Jetson", "run on the Jetson", "goal", "judge"]]);
   assert.equal(f.calls.length, 1);
   assert.match(f.calls[0].user, /Goal objective \(the owner's words\)/);
-  // The awaited update: the injected context already carries the new requirement.
+  // #218-13 (B2f): the judgment is dispatched from the message_end
+  // receipt, fire-and-forget — THIS run's recap predates it (the
+  // awaited-update ordering is intentionally dropped); the requirement
+  // lands in state and in the next injection.
   const injected = await f.prompt(HUMAN);
+  await tick(12);
   state = f.state();
   assert.deepEqual(state.requirements.map(r => [r.id, r.quote, r.source.kind]), [["R1", "run on the Jetson", "goal"], ["R2", "keep x86 working", "owner_message"]]);
   assert.equal(state.requirements.some(r => r.text === "Invented requirement"), false, "a quote the owner never wrote drops only its own item");
-  assert.match(injected.message.content, /R2 open "x86 must keep working"/);
+  assert.doesNotMatch(injected.message.content, /R2 open/, "the run start's recap predates the receipt judgment (#218-13)");
   assert.equal(injected.message.customType, "smart-todo:context");
   assert.equal(injected.message.display, false);
-  assert.equal(f.calls.length, 2, "the prompt is judged once: message_end does not ask again");
+  assert.equal(f.calls.length, 2, "the prompt is judged once at its receipt");
   assert.match(f.calls[1].user, /DOCUMENT \d+: Owner message =====\nPort the detector so it can run on the Jetson, and keep x86 working\./);
   assert.equal(state.spend.calls, 2);
+  // The next run start's recap carries the new requirement.
+  const next = await f.emit("before_agent_start", { reason: "prompt", prompt: "", systemPrompt: [] });
+  assert.match(next.message.content, /R2 open "x86 must keep working"/);
 });
 
 test("continuations, our own resume, background deliveries and synthetic messages never update the ledger", async () => {
@@ -285,12 +292,15 @@ test("a ledger update slower than 20 s does not hold the prompt; it is applied w
   await f.emit("session_start");
   await seedNativeState(f, "g", "Make the detector run on the Jetson");
   await seedRun(f);
+  // #218-13 (B2f): the run start no longer awaits the ledger judgment
+  // at all — the old 20 s race timer is gone; the judgment is
+  // dispatched from the message_end receipt fire-and-forget, so a slow
+  // judgment cannot hold the prompt.
   const pending = f.prompt(HUMAN);
   await tick();
-  assert.deepEqual([...f.timers.values()].map(t => t.delay).sort((a, b) => a - b), [20000, 120000]);
-  f.fire(t => t.delay === 20000);
+  assert.deepEqual([...f.timers.values()].map(t => t.delay).sort((a, b) => a - b), [120000]);
   const injected = await pending;
-  assert.equal(f.state().requirements.length, 1);
+  assert.equal(f.state().requirements.length, 1, "the prompt is not held by the in-flight judgment");
   assert.equal(injected.message.customType, "smart-todo:context");
   held.resolve(ledgerJudge("ledger", HUMAN));
   await tick(12);
@@ -437,6 +447,9 @@ test("with SMART_TODO_TRACE_DIR set every judge call is traced, redacted, to <di
     await seedNativeState(f, "g1", "Make the detector run on the Jetson");
     await seedRun(f);
     await f.prompt(`${HUMAN} password=hunter2hunter2`);
+    // #218-13 (B2f): the receipt's judgment is fire-and-forget — let it
+    // run to completion so it is traced.
+    await tick(12);
     const lines = readFileSync(join(dir, `${f.session}.jsonl`), "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(lines.map(l => l.kind), ["ledger", "ledger"]);
     assert.equal(lines[1].model, "stub/judge");

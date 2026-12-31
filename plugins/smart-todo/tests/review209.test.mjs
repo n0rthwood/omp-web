@@ -414,16 +414,18 @@ test("review#4: an unmatched input never adopts a native continuation, a stop co
   }
   assert.equal(ledgerUsers.length, n);
   assert.equal(await f.emit("session_stop", stopEvent("d")), undefined, "the counter was not reset");
-  // The exact prompt (whitespace aside) IS the owner's: judged once, counter reset.
+  // The exact prompt (whitespace aside) IS the owner's: the run start
+  // pre-binds it and resets the counter, and its message_end receipt
+  // judges it exactly once (#218-13: the hook layer judges nothing).
   await f.emit("before_agent_start", { reason: "prompt", prompt: "  Continue\n", systemPrompt: [] });
   await tick(12);
-  assert.equal(ledgerUsers.length, n + 1);
+  assert.equal(ledgerUsers.length, n, "the run start alone dispatches no judgment (#218-13)");
   const message = { role: "user", content: "Continue" };
   f.entries.push({ type: "message", message });
   await f.emit("message_end", { message });
   await tick(12);
-  assert.equal(ledgerUsers.length, n + 1, "the prompt's own message_end is not judged a second time");
-  assert.equal((await f.emit("session_stop", stopEvent("d"))).continue, true);
+  assert.equal(ledgerUsers.length, n + 1, "the receipt judges the prompt exactly once");
+  assert.equal((await f.emit("session_stop", stopEvent("d"))).continue, true, "the counter was reset at the run start");
 });
 
 // ---------------------------------------------------------------------------
