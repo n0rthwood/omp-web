@@ -631,6 +631,64 @@ test("E3 queue: admission queueId survives the SDK response; removal by queueId 
   assert.equal(frames.filter((f) => f.type === "queued_message_status").at(-1).status, "not_found");
 });
 
+test("E3 queue: removal by queueId invokes the plugin withdrawal path", async (t) => {
+  const calls = [];
+  const { compat, forwarded } = makeCompat(t, {
+    commands: { "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } } },
+  });
+  compat.handleInboundFrame({ type: "steer", id: "q1", message: "dup" });
+  compat.handleInboundFrame({ type: "steer", id: "q2", message: "dup" });
+  await until(() => forwarded.length === 2, "both steers forwarded");
+  compat.handleOutboundFrame({ type: "response", id: "q1", command: "steer", success: true, data: null });
+  compat.handleOutboundFrame({ type: "response", id: "q2", command: "steer", success: true, data: null });
+  compat.handleInboundFrame({ type: "remove_queued_message", id: "rm1", message: "dup", queue: "steering", queueId: forwarded[1].queueId });
+  await until(() => forwarded.length === 3, "removal forwarded");
+  compat.handleOutboundFrame({ type: "response", id: "rm1", command: "remove_queued_message", success: true, data: { removed: true, queueId: forwarded[1].queueId, text: "dup" } });
+  await until(() => calls.length === 1, "plugin withdrawal invoked");
+  assert.deepEqual(calls, [`withdraw ${forwarded[1].queueId}`], "only the removed admission is withdrawn");
+});
+
+test("abort_and_restore_queue withdraws every restored admission through the plugin, by queueId and FIFO fallback", async (t) => {
+  const calls = [];
+  const { compat, frames, forwarded } = makeCompat(t, {
+    commands: { "smart-todo": { extensionPath: "test", handler: async (args) => { calls.push(args); } } },
+  });
+  compat.handleInboundFrame({ type: "steer", id: "a1", message: "same" });
+  compat.handleInboundFrame({ type: "steer", id: "a2", message: "same" });
+  compat.handleInboundFrame({ type: "follow_up", id: "a3", message: "later" });
+  await until(() => forwarded.length === 3, "admissions forwarded");
+  const [q1, q2, q3] = forwarded.map((f) => f.queueId);
+  for (const id of ["a1", "a2", "a3"]) compat.handleOutboundFrame({ type: "response", id, command: id === "a3" ? "follow_up" : "steer", success: true, data: null });
+  compat.handleInboundFrame({ type: "abort_and_restore_queue", id: "ar1" });
+  await until(() => forwarded.some((f) => f.type === "abort_and_restore_queue"), "abort forwarded");
+  // SDK restores both steering entries (second without a queueId: FIFO
+  // fallback must pick the remaining admission, not the first again).
+  compat.handleOutboundFrame({ type: "response", id: "ar1", command: "abort_and_restore_queue", success: true, data: {
+    steering: [{ text: "same", queueId: q1 }, { text: "same" }],
+    followUp: [{ text: "later", queueId: q3, images: [{ type: "image" }] }],
+  } });
+  await until(() => calls.length === 3, "all restored admissions withdrawn");
+  assert.deepEqual(calls, [`withdraw ${q1}`, `withdraw ${q2}`, `withdraw ${q3}`], "steering then follow-up, identity preserved for identical texts");
+  const restored = frames.filter((f) => f.type === "queued_message_status" && f.status === "restored");
+  assert.deepEqual(restored.map((f) => [f.kind, f.queueId, f.restorable]), [
+    ["steer", q1, { queueId: q1, message: "same", queue: "steering" }],
+    ["steer", q2, { queueId: q2, message: "same", queue: "steering" }],
+    ["follow_up", q3, { queueId: q3, message: "later", queue: "followUp", images: [{ type: "image" }] }],
+  ]);
+  // Admissions are consumed: a later removal of q1 is not_found, not withdrawn again.
+  compat.handleInboundFrame({ type: "remove_queued_message", id: "rm9", message: "same", queue: "steering", queueId: q1 });
+  compat.handleOutboundFrame({ type: "response", id: "rm9", command: "remove_queued_message", success: true, data: { removed: false } });
+  await Bun.sleep(10);
+  assert.equal(calls.length, 3, "no duplicate withdrawal after restore consumed the admission");
+  // A failed abort response withdraws nothing.
+  compat.handleInboundFrame({ type: "steer", id: "b1", message: "keep" });
+  await until(() => forwarded.at(-1)?.type === "steer", "steer forwarded");
+  compat.handleOutboundFrame({ type: "response", id: "b1", command: "steer", success: true, data: null });
+  compat.handleInboundFrame({ type: "abort_and_restore_queue", id: "ar2" });
+  compat.handleOutboundFrame({ type: "response", id: "ar2", command: "abort_and_restore_queue", success: false, error: "busy" });
+  await Bun.sleep(10);
+  assert.equal(calls.length, 3, "failed abort restores nothing and withdraws nothing");
+});
 test("interrupted attempt: accepted receipt with no live run and no terminal evidence is failed, not running", () => {
   const entries = [stateEntry(waitingAck()), dispatchEntry(), acceptedReceipt()];
   assert.equal(smartTodoAttemptStatusFromEntries(entries, "att-1", "run-1", true), "running");

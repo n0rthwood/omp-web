@@ -2859,6 +2859,43 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
 
     if (type === "response") {
       const response = frame as OutboundResponse;
+      // abort_and_restore_queue: the SDK withdrew the queued user input
+      // before aborting. Withdraw each restored admission through the
+      // SAME plugin path as remove_queued_message (queueId == plugin
+      // input eventId), so queued input records do not go stale when
+      // the queue is restored instead of removed. Identity comes from
+      // the SDK's queueId when present; a queueId-less entry (older
+      // SDK / fitted response) falls back to FIFO text+kind matching
+      // against host admissions, and unmatched entries are left alone
+      // rather than guessed at.
+      if (response.command === "abort_and_restore_queue" && typeof response.id === "string" && response.success === true) {
+        const data = response.data && typeof response.data === "object" ? response.data as Record<string, unknown> : undefined;
+        const queues: Array<{ entries: unknown; kind: "steer" | "follow_up"; queue: "steering" | "followUp" }> = [
+          { entries: data?.steering, kind: "steer", queue: "steering" },
+          { entries: data?.followUp, kind: "follow_up", queue: "followUp" },
+        ];
+        for (const { entries, kind, queue } of queues) {
+          if (!Array.isArray(entries)) continue;
+          for (const entry of entries) {
+            if (!entry || typeof entry !== "object") continue;
+            const e = entry as Record<string, unknown>;
+            const text = typeof e.text === "string" ? e.text : "";
+            let queueId = typeof e.queueId === "string" && e.queueId ? e.queueId : undefined;
+            let admissionKey: string | undefined;
+            for (const [key, admission] of queuedAdmissions) {
+              if (queueId && admission.queueId === queueId) { admissionKey = key; break; }
+              if (!queueId && admission.kind === kind && admission.message === text) { queueId = admission.queueId; admissionKey = key; break; }
+            }
+            if (admissionKey !== undefined) queuedAdmissions.delete(admissionKey);
+            if (queueId) void executeSlashCommand(`/smart-todo withdraw ${queueId}`).catch(() => {});
+            const restorable: Record<string, unknown> = { ...(queueId ? { queueId } : {}), message: text, queue };
+            if (Array.isArray(e.images)) restorable.images = e.images;
+            else if (e.imagesDropped === true) restorable.imagesDropped = true;
+            if (e.richText !== undefined) restorable.richText = e.richText;
+            transport.emitHostFrame({ type: "queued_message_status", kind, status: "restored", message: text, ...(queueId ? { queueId } : {}), restorable });
+          }
+        }
+      }
       // Queue edits resolve here, from the SDK's own response only
       // (BLOCKER 17): one response, actual removal, restorable
       // attachments from the SDK result. The host admission is

@@ -188,7 +188,10 @@ test("start, focus, note, block, drop and reopen move a node through its states"
 	assert.deepEqual(["t1", "t1.1", "t1.2"].map((id) => node(state, id).status), ["dropped", "dropped", "dropped"]);
 	assert.equal(state.focus, null, "focus leaves a closed node");
 	assert.throws(() => agent(state, { op: "start", id: "t1.1" }), /reopen it first/);
-	assert.throws(() => agent(state, { op: "add", parentId: "t1", title: "x" }), /parent t1 is dropped/);
+	// R5: adding under a dropped parent reopens the parent chain.
+	state = checked(agent(state, { op: "add", parentId: "t1", title: "x" }));
+	assert.deepEqual(["t1", "t1.1", "t1.2", "t1.3"].map((id) => node(state, id).status), ["pending", "dropped", "dropped", "pending"]);
+	assert.equal(node(state, "t1.3").title, "x");
 	state = checked(agent(state, { op: "reopen", id: "t1.1" }));
 	assert.deepEqual(["t1", "t1.1", "t1.2"].map((id) => node(state, id).status), ["pending", "pending", "dropped"]);
 	assert.equal(agent(state, { op: "reopen", id: "t1.1" }), state);
@@ -352,29 +355,39 @@ test("invariant: requirement ids are never reused and node ids are never recycle
 test("invariant: done is rejected while any descendant is open, including candidate and proposed", () => {
 	let state = tree();
 	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.1 \(pending\), t1\.2 \(pending\)/);
+	// A caveat filed on the closed child lands under the still-open parent.
 	state = agent(state, { op: "done", id: "t1.1", evidence: "ran" });
-	state = agent(state, { op: "done", id: "t1.2", evidence: "ran" });
-	state = applyReport(state, "t1.2", { result: "ok", caveats: ["only a 60 s run"] }, LIMITS).state;
-	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.3 \(candidate\)/);
+	state = applyReport(state, "t1.1", { result: "ok", caveats: ["only a 60 s run"] }, LIMITS).state;
+	assert.equal(node(state, "t1.3").status, "candidate");
+	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.2 \(pending\), t1\.3 \(candidate\)/);
 	state = verdict(state, "triage", { items: [{ id: "t1.3", verdict: "required", purpose: "stability" }], reasoning: "r" }).state;
-	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.3 \(proposed\)/);
+	assert.throws(() => agent(state, { op: "done", id: "t1", evidence: "e" }), /open descendants t1\.2 \(pending\), t1\.3 \(proposed\)/);
+	state = agent(state, { op: "done", id: "t1.2", evidence: "ran" });
 	state = agent(state, { op: "decide", decisions: [{ id: "t1.3", accept: false, reason: "covered by the soak test" }] });
-	assert.equal(node(checked(agent(state, { op: "done", id: "t1", evidence: "both benchmarks in" })), "t1").status, "completed");
+	// Rejecting the last open descendant leaves every child terminal:
+	// the parent auto-closes deterministically (R4), no `done` needed.
+	assert.equal(node(checked(state), "t1").status, "completed");
+	assert.match(node(state, "t1").evidence, /all children closed/);
 });
 
-test("invariant: closing the last open child does not close the parent", () => {
+test("invariant: closing the last open child auto-closes the parent", () => {
 	let state = tree();
 	state = agent(state, { op: "done", id: "t1.1", evidence: "ran" });
+	assert.equal(node(state, "t1").status, "pending", "one open child keeps the parent open");
 	state = agent(state, { op: "done", id: "t1.2", evidence: "ran" });
-	assert.equal(node(state, "t1").status, "pending", "no auto-close on done");
+	assert.equal(node(state, "t1").status, "completed", "all children terminal auto-closes the parent");
+	assert.match(node(state, "t1").evidence, /all children closed: t1\.1 \(completed\), t1\.2 \(completed\)/);
 	let dropped = agent(tree(), { op: "drop", id: "t1.1", rationale: "n/a" });
 	dropped = agent(dropped, { op: "drop", id: "t1.2", rationale: "n/a" });
-	assert.equal(node(dropped, "t1").status, "pending", "no auto-close on drop");
+	assert.equal(node(dropped, "t1").status, "completed", "dropped children are terminal too");
+	// Explicit `done` on an auto-closed node is idempotent.
 	const explicit = agent(state, { op: "done", id: "t1", evidence: "gap understood" });
 	assert.equal(node(explicit, "t1").status, "completed");
+	assert.equal(node(explicit, "t1").evidence, "gap understood");
+	// A later acceptance verdict on the already-closed node is a no-op.
 	const judged = verdict(state, "acceptance", { achieved: true, reasoning: "purpose reached", method_ok: true, gaps: [] }, { subject: "t1" });
 	assert.equal(node(judged.state, "t1").status, "completed");
-	assert.equal(node(judged.state, "t1").verdictId, "v2");
+	assert.match(judged.dropped[0], /already completed/);
 });
 
 test("invariant: the native root closes only through native goal completion", () => {
@@ -1260,8 +1273,11 @@ test("scenario: 'Jetson is 4.7x slower' cannot end the goal while the owner's pu
 	state = agent(state, { op: "add", parentId: "t2", title: "Hardware decode + FP16 engine", serves: ["R1"] });
 	state = agent(state, { op: "add", title: "Parity check on 500 frames", serves: ["R2"] });
 	state = agent(state, { op: "done", id: "t2.1", evidence: "1.3x slower after NVDEC + FP16" });
-	assert.equal(node(state, "t2").status, "pending", "the level is not closed by its last task");
+	// t2.1 was t2's only child: the level auto-closes deterministically (R4).
+	assert.equal(node(state, "t2").status, "completed", "the level auto-closes on its last child");
+	assert.match(node(state, "t2").evidence, /all children closed: t2\.1 \(completed\)/);
 	const accepted = verdict(state, "acceptance", { achieved: true, method_ok: true, reasoning: "A measured, workable way to switch exists.", gaps: [] }, { subject: "t2" });
+	assert.match(accepted.dropped[0], /already completed/);
 	state = accepted.state;
 	assert.equal(node(state, "t2").status, "completed");
 	assert.deepEqual(completionBlockers(state), [

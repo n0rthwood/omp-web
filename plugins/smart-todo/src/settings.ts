@@ -24,8 +24,11 @@ export interface Settings {
 	 * Deep judge (the evaluator): the method audits of a stop or acceptance
 	 * judgement, and triage. A fallback chain tried in order; each entry is an
 	 * omp role alias or an explicit `provider/model` spec. Defaults to the omp
-	 * roles `@task` then `@default` (no concrete model IDs): in production the
-	 * aliases reuse omp's `modelRoles` config, tests pass explicit models.
+	 * roles `@plan` then `@task` then `@default` (no concrete model IDs): in
+	 * production the aliases reuse omp's `modelRoles` config, tests pass
+	 * explicit models. `@plan` counts only when explicitly configured there;
+	 * an unconfigured `@plan` falls back to `@task`, not to omp's built-in
+	 * plan defaults.
 	 */
 	judgeModel: string[];
 	/**

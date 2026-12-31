@@ -8,7 +8,7 @@ import { agentDir } from "./fixture.mjs";
 const { loadSettings, settingsFor, userSettingsPath, USER_FILE_ENV } = await import("../src/settings.ts");
 
 const DEFAULTS = {
-  enabled: true, judgeModel: ["@task", "@default"], judgeModelFast: ["@smol", "@default"], judgeThinking: "auto", judgeThinkingFast: "low",
+  enabled: true, judgeModel: ["@plan", "@task", "@default"], judgeModelFast: ["@smol", "@default"], judgeThinking: "auto", judgeThinkingFast: "low",
   judgeParallel: 2, judgeParallelFast: 12, reminders: true,
   judgeMaxOutputTokens: 4096, judgeTimeoutMs: 120000, judgeTokenBudget: 20000000, maxStopContinues: 6, maxNodes: 64, maxDepth: 5,
 };
@@ -103,7 +103,7 @@ test("two tiers: fast and deep model lists, the five thinking levels, the parall
     user: { judgeModelFast: ["local/tiny"], judgeThinking: "medium", judgeThinkingFast: "minimal", judgeParallel: "many", judgeParallelFast: 16 },
   });
   assert.deepEqual(settings.judgeModelFast, ["local/tiny"]);
-  assert.deepEqual(settings.judgeModel, ["@task", "@default"]);
+  assert.deepEqual(settings.judgeModel, ["@plan", "@task", "@default"]);
   assert.equal(settings.judgeThinking, "medium");
   assert.equal(settings.judgeThinkingFast, "off", "an unknown level keeps the lower layer");
   assert.equal(settings.judgeParallel, 4, "a malformed value keeps the lower layer");
@@ -124,12 +124,15 @@ test("two tiers: fast and deep model lists, the five thinking levels, the parall
 
 test("judge defaults are omp role aliases, and configured chains keep explicit models before fallback roles", () => {
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(manifest.omp.settings.judgeModel.default, "@task,@default", "deep default: the omp task (subtask) role, then @default");
+  assert.equal(manifest.omp.settings.judgeModel.default, "@plan,@task,@default", "deep default: the omp plan role (explicitly configured only), then the task role, then @default");
   assert.equal(manifest.omp.settings.judgeModelFast.default, "@smol,@default", "fast default: the omp smol (fast) role, then @default");
   assert.equal(manifest.omp.settings.judgeModel.default.includes("@slow"), false, "no @slow in the deep default");
+  assert.equal(manifest.omp.settings.judgeModel.default.includes("@judge"), false, "no @judge in the deep default: the deep judge uses the plan role, not the judge role");
   const defaults = settingsFor();
-  assert.deepEqual(defaults.judgeModel, ["@task", "@default"]);
+  assert.deepEqual(defaults.judgeModel, ["@plan", "@task", "@default"]);
   assert.deepEqual(defaults.judgeModelFast, ["@smol", "@default"]);
+  assert.ok(defaults.judgeModel.indexOf("@plan") < defaults.judgeModel.indexOf("@task"), "@plan is tried before @task");
+  assert.ok(defaults.judgeModel.indexOf("@task") < defaults.judgeModel.indexOf("@default"), "@task is tried before @default");
   assert.ok(defaults.judgeModel.every((spec) => spec.startsWith("@")), "no concrete model IDs are hardcoded as defaults");
   assert.ok(defaults.judgeModelFast.every((spec) => spec.startsWith("@")), "no concrete model IDs are hardcoded as defaults");
   // A configured chain is preserved verbatim, in fallback order: explicit

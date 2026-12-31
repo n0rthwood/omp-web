@@ -278,3 +278,15 @@ index 91ea4661abae92aee27d7d42c077b31853c1ea97..b119632b3198de478e13a217e085439c
  		if (index < 0) return false;
  
  		const promoted = followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1);
+@@ -14098,5 +14109,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		const withdrawn = options?.forInterrupt ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
+ 		const steeringAll = [...(withdrawn?.steering ?? []), ...this.agent.peekSteeringQueue()];
+ 		const followUpAll = [...(withdrawn?.followUp ?? []), ...this.agent.peekFollowUpQueue()];
+-		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
+-		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(toRestoredQueuedMessage);
++		const withQueueId = (m: AgentMessage): RestoredQueuedMessage => {
++			const queueId = this.#queuedMessageQueueId.get(m);
++			return { ...toRestoredQueuedMessage(m), ...(queueId ? { queueId } : {}) };
++		};
++		const steering = steeringAll.filter(isUserAuthoredQueuedMessage).map(withQueueId);
++		const followUp = followUpAll.filter(isUserAuthoredQueuedMessage).map(withQueueId);

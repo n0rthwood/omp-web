@@ -88,7 +88,7 @@ v2 保留的产品方向（Vision Guardian、每次业务事件 reconcile、owne
 1. **Smart TODO 是 Vision Guardian + Chief of Staff**：保存用户愿景，管理注意力，判断目标是否实现，编排主对话，不替代主对话做细节执行。
 2. **节点/任务账本只是工作结构，不是完成证明**：完成必须由逐项目标验证 + 完成交付确认。
 3. **完整持久存储与模型投影分离**：人类看完整历史；模型只看有预算的投影，详情按需读取；关键输入不可静默裁剪。
-4. **每次业务事件后 reconcile**：唯一调度器计算状态、下一步和唤醒；reconcile 自身不制造新业务事件。
+4. **每次业务事件后 reconcile**：唯一调度器计算状态、下一步和唤醒；reconcile 自身不制造新业务事件。节点状态由代码在每次事件后确定性校验（见 3.4.1），不依赖模型调用 `done`。
 5. **所有异步判断带依赖版本**：旧结果不能修改新目标/新状态；过期后仍有义务必须补判。
 6. **owner 问题是一条持续线程**：owner 回复追加到原线程，由同一判断继续处理，直到真正解决。
 7. **用户控制优先于插件自动推进**：pause/scope/completed 状态由用户指令驱动；不拦截工具，但插件不自动续跑、不提出越界派发建议。
@@ -438,6 +438,16 @@ interface SmartTodoReconcile {
   computedAt: string;
 }
 ```
+
+### 3.4.1 确定性节点状态校验（R3/R4/R5，owner 2026-12-31 ruling）
+
+节点关闭不再依赖模型调用 `done`。`state.ts` 的每次提交（verdict 应用、报告存储、决策解决、节点 done/drop、owner 回答等所有经 `commit` 的事件）后运行一次确定性扫描：
+
+- **R3 verdict 结论关闭节点**：acceptance `achieved`（无 gaps/owner 问题、非 provisional）关闭 subject 节点；stop `done` 在无 gaps、无 owner 问题且带 subject 时同样关闭 subject（root、未决、open descendants、ownerCheck 未满足时拒绝）。其他 verdict 种类（triage `not_required` 丢弃、plan/ledger）无节点完成结论，不关闭节点。verdict card 仍照常通知模型。
+- **R4 子全关则父关**：非 root 节点在所有子节点均为终态（completed/dropped）、自身已决（pending/in_progress/blocked）、且自身及后代无 pending/running obligation、无 open owner decision 时，自动置 `completed` 并写入派生证据（`all children closed: …`），由深到浅级联。root `t0` 永不自动关闭：仍需逐项目标验证 + acked summary。
+- **R5 新/重开子任务重开父链**：在已关闭父节点下 `add`（含 verdict/report 报告路径之外的显式添加）或 `reopen` 一个节点时，自动重开其祖先链（root 除外），并使依赖旧证据的验证失效（`evidenceVersion` 递增）、清除 acked completion 并把 completed control 重置为 active。显式 `done` 保持可用，在已自动关闭节点上调用是幂等刷新证据。
+
+这取代旧约定“父层需要自己的 `done` 或 acceptance 才关闭”：父层关闭是代码校验的结果，模型 `done` 只剩叶子/显式关闭与证据刷新。
 
 ---
 

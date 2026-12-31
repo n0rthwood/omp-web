@@ -802,8 +802,108 @@ export function reconcileOwnerBlocks(prev: SmartTodoState, limits?: Limits): Sma
 	return commit(next, limits);
 }
 
+/** Owner-check gate shared by explicit `done`, acceptance and reconcile:
+ *  a resolved owner_action/subjective decision satisfies it; an
+ *  explicit_authorization needs an active non-judge grant; objective
+ *  evidence (agent work) never does. */
+function ownerCheckSatisfied(state: SmartTodoState, node: SmartTodoNode): boolean {
+	return state.decisions.some((d) => d.nodeId === node.id && decisionResolved(d) && d.resolutionType !== "objective_evidence"
+		&& (d.resolutionType !== "explicit_authorization" || state.authorizations.some((a) => a.status === "active" && a.source !== "judge"
+			&& (a.target === node.id || a.target === `node:${node.id}` || a.target === d.id))));
+}
+
+/** A closed ancestor reopening means the evidence basis it was closed
+ *  on is stale: bump `evidenceVersion` (verified records bound to the
+ *  old version stop counting), clear any acked completion and reopen a
+ *  completed control. Root t0 itself is never reopened by this path. */
+function invalidateForReopen(next: SmartTodoState, seq: number): void {
+	if (next.completion.summaryState !== "none") {
+		next.completion = advanceSummaryState(next.completion, { type: "completion_invalidated" });
+		next.versions = bumpVersion(next.versions, "completionVersion");
+	}
+	next.versions = bumpVersion(next.versions, "evidenceVersion");
+	if (next.control.mode === "completed") {
+		next.control = { mode: "active", setBy: "system", inputId: next.control.inputId, seq, reason: "reopened by new work under a closed node", allowedActions: [], forbiddenActions: [] };
+		next.versions = bumpVersion(next.versions, "controlVersion");
+	}
+}
+
+/** Reopen `startId` (when `includeStart`) and every terminal ancestor,
+ *  excluding the root t0 (gated by goal verification + acked summary).
+ *  Returns true when at least one node was reopened. */
+function reopenChain(next: SmartTodoState, startId: string, seq: number, includeStart = true): boolean {
+	let changed = false;
+	let cursor: string | null = includeStart ? startId : findNode(next, startId)?.parentId ?? null;
+	while (cursor && cursor !== "t0") {
+		const node = findNode(next, cursor);
+		if (!node) break;
+		if (isTerminal(node.status)) {
+			node.status = "pending";
+			delete node.completedSeq;
+			node.updatedSeq = seq;
+			changed = true;
+		}
+		cursor = node.parentId;
+	}
+	return changed;
+}
+
+/** Deterministic reconcile (R3/R4/R5), run on every committed state
+ *  change. Phase 1 (R5): any open node under a terminal ancestor
+ *  reopens the ancestor chain (root excluded) and invalidates stale
+ *  verification/completion. Phase 2 (R4): a decided, non-root node
+ *  whose children are all terminal and which has no open/pending
+ *  obligation or owner decision on itself or its descendants
+ *  auto-closes as `completed` with derived evidence,
+ *  deepest first so closure cascades up the chain. The root t0 is
+ *  never auto-closed. Returns true when the draft changed. */
+function applyReconcile(next: SmartTodoState, seq: number): boolean {
+	let changed = false;
+	let invalidated = false;
+	for (let pass = 0; pass <= next.nodes.length; pass++) {
+		let passChanged = false;
+		for (const node of [...next.nodes]) {
+			if (!isOpen(node.status) || !node.parentId) continue;
+			if (reopenChain(next, node.id, seq, false)) {
+				if (!invalidated) { invalidateForReopen(next, seq); invalidated = true; }
+				passChanged = true;
+			}
+		}
+		const ordered = [...next.nodes]
+			.filter((n) => n.id !== "t0" && (n.status === "pending" || n.status === "in_progress" || n.status === "blocked"))
+			.sort((a, b) => depthOf(b.id) - depthOf(a.id));
+		for (const node of ordered) {
+			const kids = childrenOf(next, node.id);
+			if (kids.length === 0 || !kids.every((k) => isTerminal(k.status))) continue;
+			const subtree = new Set([node.id, ...descendantsOf(next, node.id).map((d) => d.id)]);
+			if (next.decisions.some((d) => decisionOpen(d) && d.nodeId !== undefined && subtree.has(d.nodeId))) continue;
+			if (next.obligations.some((o) => (o.status === "pending" || o.status === "running") && subtree.has(o.subjectId))) continue;
+			if (node.ownerCheck && !ownerCheckSatisfied(next, node)) continue;
+			node.status = "completed";
+			node.completedSeq = seq;
+			node.updatedSeq = seq;
+			node.evidence = clip(`all children closed: ${kids.map((k) => `${k.id} (${k.status})`).join(", ")}`, MAX_EVIDENCE_CHARS);
+			passChanged = true;
+		}
+		if (!passChanged) break;
+		changed = true;
+	}
+	return changed;
+}
+
+/** Re-run the deterministic node-state reconcile on a restored
+ *  snapshot. Returns undefined when the snapshot is already consistent. */
+export function reconcileNodeStates(prev: SmartTodoState, limits?: Limits): SmartTodoState | undefined {
+	const next = clone(prev);
+	if (!applyReconcile(next, next.seq + 1)) return undefined;
+	return commit(next, limits);
+}
+
 function commit(next: SmartTodoState, limits?: Limits): SmartTodoState {
 	unblockAnsweredOwnerNodes(next);
+	// R4/R5: every state-mutating event re-validates node statuses
+	// deterministically, independent of any model `done` call.
+	applyReconcile(next, next.seq + 1);
 	// Business change: seq/revision (below) and the protocol business version.
 	next.versions = bumpVersion(next.versions, "businessVersion");
 	if (next.focus) {
@@ -965,8 +1065,17 @@ function appendBatch(next: SmartTodoState, items: readonly NodeSpec[], origin: S
 		if (input.ref && refs.has(input.ref)) fail(`duplicate ref: ${input.ref}`);
 		const requested = input.parentId ?? "t0";
 		const parentId = refs.get(requested) ?? requested;
-		const error = parentError(next, parentId, limits);
-		if (error) fail(error.startsWith("unknown parent") ? `unknown parentId (must be an existing node or an earlier ref): ${requested}` : error);
+		const parent = findNode(next, parentId);
+		if (!parent) fail(`unknown parentId (must be an existing node or an earlier ref): ${requested}`);
+		if (isTerminal(next.nodes[0].status)) fail("the goal is closed");
+		if (isTerminal(parent.status)) {
+			// R5: adding under a closed parent reopens the parent chain
+			// (root excluded) instead of rejecting the new work.
+			if (reopenChain(next, parentId, seq)) invalidateForReopen(next, seq);
+		} else {
+			const error = parentError(next, parentId, limits);
+			if (error) fail(error);
+		}
 		// Root placement is required by the plan review, not the reducer:
 		// root nodes without `whyHere` are flagged by `rootPlanGaps` and the
 		// plan judge revises until they explain themselves.
@@ -2022,6 +2131,9 @@ function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op:
 			if (node.status === "dropped") fail(`cannot complete ${node.id}: node is dropped (reopen it first)`);
 			undecided("complete");
 			if (node.status === "completed") {
+				// Idempotent: refresh evidence only, never move
+				// updatedSeq past completedSeq (a late-report flag).
+				target.updatedSeq = node.updatedSeq;
 				if (params.evidence !== undefined) target.evidence = checkString(params.evidence, "evidence", MAX_EVIDENCE_CHARS, true);
 				break;
 			}
@@ -2052,7 +2164,9 @@ function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op:
 			}
 			target.status = "completed";
 			target.completedSeq = seq;
-			// No auto-close: the parent level needs its own `done` or acceptance.
+			// Parents auto-close deterministically in commit's reconcile
+			// scan (R4) when every child is terminal; an explicit `done`
+			// on an already auto-closed node stays idempotent above.
 			break;
 		}
 		case "drop": {
@@ -2072,14 +2186,16 @@ function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op:
 		}
 		case "reopen": {
 			if (!isTerminal(node.status)) break; // reopening an open node is a no-op
-			let cursor: SmartTodoNode | undefined = target;
-			while (cursor) {
-				if (isTerminal(cursor.status)) {
-					cursor.status = cursor.parentId ? "pending" : "in_progress";
-					delete cursor.completedSeq;
-					cursor.updatedSeq = seq;
-				}
-				cursor = cursor.parentId && cursor.parentId !== "t0" ? findNode(next, cursor.parentId) : undefined;
+			// R5: reopen the node and its terminal ancestors (root
+			// excluded) and invalidate verification/completion that
+			// depended on the old closure. An explicit reopen of the
+			// root itself still follows the old direct rule.
+			if (node.id === "t0") {
+				target.status = "in_progress";
+				delete target.completedSeq;
+				invalidateForReopen(next, seq);
+			} else if (reopenChain(next, node.id, seq)) {
+				invalidateForReopen(next, seq);
 			}
 			break;
 		}
@@ -3377,7 +3493,8 @@ function applyAcceptance(ctx: VerdictContext, output: Record<string, unknown>, s
 	return `not achieved: ${created} gap${created === 1 ? "" : "s"} proposed${filedOwners === 1 ? ", owner decision needed" : filedOwners ? `, ${filedOwners} owner decisions needed` : ""}${method}`;
 }
 
-function applyStop(ctx: VerdictContext, output: Record<string, unknown>): string {
+function applyStop(ctx: VerdictContext, output: Record<string, unknown>, subject: string | undefined): string {
+	const { next, seq } = ctx;
 	const verdict = output.verdict;
 	if (verdict !== "done" && verdict !== "continue" && verdict !== "owner") {
 		ctx.dropped.push("stop: invalid verdict");
@@ -3391,6 +3508,40 @@ function applyStop(ctx: VerdictContext, output: Record<string, unknown>): string
 		gaps.forEach((gap, index) => storeProvisional(ctx, "stop", undefined, "gap", gapKey(isPlainObject(gap) ? gap : {}, index), gap));
 		decisions.forEach((decision) => storeProvisional(ctx, "stop", undefined, "decision", decisionKey(isPlainObject(decision) ? decision : {}), decision));
 		return `provisional ${verdict}: findings held`;
+	}
+	// R3: a clean `done` closes its subject node deterministically,
+	// without waiting for a model `done` call. The root stays gated
+	// by goal completion; open descendants / undecided / ownerCheck
+	// refuse exactly as an acceptance verdict does. No subject (the
+	// usual whole-map stop) closes nothing directly — commit's
+	// reconcile scan still auto-closes parents whose children are
+	// all terminal.
+	if (verdict === "done" && gaps.length === 0 && decisions.length === 0 && subject !== undefined) {
+		const node = findNode(next, subject);
+		const step = typeof output.next === "string" && output.next.trim() ? ` — next: ${output.next.trim()}` : "";
+		if (!node) {
+			ctx.dropped.push(`stop: unknown node ${clip(subject, 40)}`);
+			return `done${step}`;
+		}
+		const openDescendants = descendantsOf(next, node.id).filter((d) => isOpen(d.status));
+		const refusal =
+			node.id === "t0" ? "the root closes only through goal completion" :
+			isTerminal(node.status) ? `node is already ${node.status}` :
+			isUndecided(node.status) ? `node is ${node.status}, not accepted yet` :
+			openDescendants.length > 0 ? `open descendants ${openDescendants.map((d) => d.id).join(", ")}` :
+			node.ownerCheck && !ownerCheckSatisfied(next, node) ? "the node needs the owner's check, a judge cannot close it" : undefined;
+		if (refusal) {
+			ctx.dropped.push(`stop ${node.id}: done, not closed: ${refusal}`);
+			return `done, not closed: ${refusal}${step}`;
+		}
+		node.status = "completed";
+		node.completedSeq = seq;
+		node.updatedSeq = seq;
+		node.verdictId = ctx.verdictId;
+		const reasoning = overallReasoning(output);
+		if (node.evidence === undefined && reasoning) node.evidence = clip(reasoning, MAX_EVIDENCE_CHARS);
+		ctx.applied.push(`stop ${node.id}: done → completed`);
+		return `done: ${node.id} closed${step}`;
 	}
 	let created = 0;
 	let filed = 0;
@@ -3591,7 +3742,7 @@ export function applyVerdict(
 			kind === "triage" ? applyTriage(ctx, output) :
 			kind === "acceptance" ? applyAcceptance(ctx, output, subject) :
 			kind === "plan" ? applyPlan(ctx, output) :
-			applyStop(ctx, output);
+			applyStop(ctx, output, subject);
 		if (kind === "acceptance" && Array.isArray(output.quotes)) {
 			for (const quote of output.quotes) {
 				if (isNonEmptyString(quote) && ctx.quotes.length < MAX_VERDICT_QUOTES) ctx.quotes.push(clip(quote, MAX_REQUIREMENT_QUOTE_CHARS));
