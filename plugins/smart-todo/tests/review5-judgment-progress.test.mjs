@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ownerInput, started, tick } from "./fixture.mjs";
-import { mutateInternal } from "../src/state.ts";
+import { fixture, lastOwnerInputId, started, tick } from "./fixture.mjs";
 import { scripted } from "./legacy-judge.mjs";
 
 // FifthReview required acceptance coverage, group 5:
@@ -14,7 +13,6 @@ import { scripted } from "./legacy-judge.mjs";
 // tool_call / tool_result) in the order the SDK emits them, with only the
 // model call scripted (fixture.mjs pattern).
 
-const LIMITS = { maxNodes: 96, maxDepth: 5 };
 const GOAL = "Make the detector run on the Jetson";
 const TWO_TIERS = { "@smol": { provider: "stub", id: "fast" }, "@task": { provider: "stub", id: "deep" } };
 const LEDGER = { reasoning: "The owner wants it running on the board.", add: [{ text: "Must run on the Jetson", quote: "run on the Jetson" }], modify: [], waive: [], answers: [] };
@@ -80,38 +78,47 @@ test("provisional then final with identical gaps: final creates the authoritativ
 // (b) A pending obligation persisted before a restart is live work: a
 // fresh session_start over the same journal replays the exact subject
 // (owner input identity included), not a reconstruction from history.
+// #218-6 (B1d) changed how that pending record comes to exist: the
+// system persists the first ledger judgement at dispatch itself, so
+// the scenario holds that judgement open across the restart instead of
+// seeding a record by hand (which would now duplicate the auto-persist).
 test("restart with a pending ledger obligation replays the exact owner-input subject", async () => {
+	const held = Promise.withResolvers();
 	const f = await started({
-		judge: (kind) => kind === "ledger" ? { reasoning: "owner demand", add: [{ text: "Power draw must be measured", quote: "measure the power" }], modify: [], waive: [], answers: [] } : undefined,
+		judge: (kind) => kind === "ledger" ? held.promise : undefined,
 	}, "Ship the Jetson port", [{ title: "Only task" }]);
 	await tick();
-	const inputId = await ownerInput(f, "Also measure the power draw.");
-	const base = f.state();
-	const deps = {
-		kind: "committed", sessionId: base.sessionId ?? "s1", branchId: base.branchId ?? "b1",
-		goalId: base.goalId, goalVersion: base.versions.goalVersion, controlVersion: base.versions.controlVersion,
-		inputWatermark: base.versions.inputWatermark, requirementVersion: base.versions.requirementVersion,
-		evidenceVersion: base.versions.evidenceVersion, threadVersion: base.versions.threadVersion,
-		completionVersion: base.versions.completionVersion,
-	};
-	const seeded = mutateInternal(base, {
-		op: "obligation", action: "enqueue", kind: "ledger", subjectId: "ledger", judgementId: "j-pending-ledger",
-		dependencies: deps, subjectKey: `ledger:${inputId}`, ownerInputEventId: inputId, ownerMessageId: inputId,
-	}, LIMITS, "judge");
-	const pendingId = seeded.obligations.at(-1).id;
-	f.pi.appendEntry("smart-todo-state", { ...seeded, revision: base.revision + 1 });
-	assert.equal(f.state().obligations.find((o) => o.id === pendingId).status, "pending");
-
-	const ledgerCallsBefore = f.calls.filter((c) => c.kind === "ledger").length;
-	// Restart: a new session_start over the same journal.
-	await f.emit("session_start");
+	// An unannounced human message (fire-and-forget ledger — no
+	// before_agent_start block) dispatches the judgement and it is held
+	// open; its record is persisted at dispatch (B1d).
+	const msg = { role: "user", content: "Also measure the power draw." };
+	f.entries.push({ type: "message", message: msg });
+	await f.emit("message_end", { message: msg });
 	await tick(12);
+	const inputId = lastOwnerInputId(f);
+	assert.ok(inputId, "the owner message recorded an input identity");
+	const rec = f.state().obligations.find((o) => o.kind === "ledger" && o.status === "pending");
+	assert.ok(rec, "the dispatch-persisted ledger record is pending while the judgement runs");
+	assert.equal(rec.subjectKey, `ledger:${inputId}`, "the record carries the owner-input identity");
 
-	assert.ok(f.calls.filter((c) => c.kind === "ledger").length > ledgerCallsBefore, "restart dispatches the pending obligation");
-	const settled = f.state().obligations.find((o) => o.id === pendingId);
-	assert.equal(settled.status, "done", "the replayed obligation settles, not stranded pending");
-	assert.ok(f.state().requirements.some((r) => r.text === "Power draw must be measured"), "the replayed ledger verdict lands for the original owner input");
-	assert.equal(f.state().obligations.filter((o) => o.subjectKey === `ledger:${inputId}`).length, 1, "no duplicate obligation for the same input");
+	// Restart: a fresh process over the same journal. The pending record
+	// is live work — the recovery dispatch replays its EXACT subject:
+	// the recorded owner text, not a reconstruction from history.
+	const b = fixture({
+		sessionId: f.session,
+		judge: (kind) => kind === "ledger" ? { reasoning: "owner demand", add: [{ text: "Power draw must be measured", quote: "measure the power" }], modify: [], waive: [], answers: [] } : undefined,
+	});
+	b.entries.push(...f.entries);
+	await b.emit("session_start");
+	await tick(24);
+
+	const replay = b.calls.filter((c) => c.kind === "ledger").at(-1);
+	assert.ok(replay, "restart dispatches the pending obligation");
+	assert.match(replay.user, /Also measure the power draw\./, "the replayed judgement reads the exact recorded owner input");
+	const settled = b.state().obligations.find((o) => o.id === rec.id);
+	assert.equal(settled?.status, "done", "the replayed obligation settles, not stranded pending");
+	assert.ok(b.state().requirements.some((r) => r.text === "Power draw must be measured"), "the replayed ledger verdict lands for the original owner input");
+	assert.equal(b.state().obligations.filter((o) => o.subjectKey === `ledger:${inputId}`).length, 1, "no duplicate obligation for the same input");
 });
 
 // (c) A triage result that goes stale while in flight (owner input moves

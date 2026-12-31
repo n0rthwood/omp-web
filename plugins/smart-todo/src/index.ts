@@ -1446,7 +1446,23 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				timeoutMs: settings.judgeTimeoutMs,
 				source,
 				tag,
-				materials: () => { const view = obligationViewOf(ctx); bound = state && view ? bindDependencies("ledger", view) : undefined; obligationId ??= pendingObligationId(ctx, "ledger", "ledger", undefined, subject.subjectKey); return state && running() ? ledgerMaterials(state, owner) : undefined; },
+				materials: () => {
+					const view = obligationViewOf(ctx);
+					bound = state && view ? bindDependencies("ledger", view) : undefined;
+					obligationId ??= pendingObligationId(ctx, "ledger", "ledger", undefined, subject.subjectKey);
+					const materials = state && running() ? ledgerMaterials(state, owner) : undefined;
+					// #218-6 (B1d): the first ledger judgement is durably
+					// persisted at dispatch. A restart mid-judgement must
+					// not leave the owner requirement undispatchable and
+					// invisible to the completion gate: the record (its
+					// pending_obligation blocker) is what
+					// requestCompletionIfReady and the recovery re-dispatch
+					// rely on. Only when materials are actually built — a
+					// `skipped` job's settle early-returns and would strand
+					// a persisted record.
+					if (materials && obligationId === undefined) obligationId = persistObligation(ctx, "ledger", "ledger", undefined, undefined, false, subject);
+					return materials;
+				},
 				fresh: () => born === epoch && state !== undefined && goalKey(state) === key && enabled(),
 				apply: (result: JudgeResult) => {
 					if (!boundFreshAtApply(ctx, "ledger", "ledger", bound)) { preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, "stale", subject); return; }
@@ -1466,17 +1482,26 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, "failed", subject);
 						return;
 					}
-					finishObligation(ctx, obligationId, "done");
+					// #218-6 (B1d): the dispatch-persisted record finishes
+					// THROUGH completeObligation, AFTER the verdict landed:
+					// the ledger apply itself bumps the bound
+					// requirementVersion (the requirement it lands), so a
+					// done record still bound to the pre-apply versions is
+					// stale — the refill rejudge pass would requeue it and
+					// spend a second ledger call on a judgement that
+					// already landed. Rebinding at completion (the thread
+					// path's pattern, Review6 B9) keeps the done record
+					// fresh against the post-apply state.
 					landAndAnnounce(cx ?? ctx, "ledger", tag(result), { source });
+					completeObligation(ctx, obligationId);
 				},
 				// Queue-level stale/timeout/cancel never reach `apply`:
 				// settle the obligation and requeue this exact subject.
-				// Review6 B5: a FIRST-round failure has no persisted
-				// obligation yet (obligationId is only an existing-record
-				// lookup) — but the owner requirement is real. settle
-				// persists the replacement bound to the subject and retries;
-				// only a `skipped` job (no materials at dispatch) carries
-				// nothing to persist.
+				// #218-6 (B1d): a first-round failure now HAS a persisted
+				// obligation (minted at dispatch) — preserveStaleJudgement
+				// re-arms that record and retries the exact subject; a
+				// `skipped` job (no materials at dispatch) persisted
+				// nothing, and its settle early-returns.
 				settle: (outcome: JudgeOutcome) => {
 					if (outcome.status === "ok" || outcome.status === "skipped") return;
 					preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, outcome, subject);

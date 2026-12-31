@@ -151,3 +151,64 @@ test("B1c (#218-5): a goal replacement ends every marker — the new goal re-min
   await tick(12);
   assert.deepEqual(f.state().acceptanceRuns ?? [], [], "the goal replacement ends every marker");
 });
+
+// ---------------------------------------------------------------------------
+// B1d (#218-6): the first ledger judgement is durably persisted at
+// dispatch — a restart mid-judgement must not leave the owner requirement
+// undispatchable, and the completion gate must stay closed until the
+// judgement lands.
+// ---------------------------------------------------------------------------
+
+const LEDGER_OK = { reasoning: "No new requirement in this message.", add: [], modify: [], waive: [], answers: [] };
+
+/** An unannounced human message_end dispatches the fire-and-forget
+ *  ledger judgment (wave-1 harness fact: the only clean way to get a
+ *  held ledger without the before_agent_start block). */
+async function unannouncedMessage(f, text) {
+  const msg = { role: "user", content: text };
+  f.entries.push({ type: "message", message: msg });
+  await f.emit("message_end", { message: msg });
+}
+
+test("B1d (#218-6): the first ledger judgment is durably persisted at dispatch and terminalized done when it lands", async () => {
+  const held = Promise.withResolvers();
+  const f = await started({ judge: (kind) => kind === "ledger" ? held.promise : undefined }, "Ship the Jetson port", TREE);
+  await tick();
+  await unannouncedMessage(f, "Also make sure the deployment docs cover the measured fps.");
+  await tick(12);
+  const recs = (f.state().obligations ?? []).filter((o) => o.kind === "ledger");
+  assert.ok(recs.some((o) => o.status === "pending"),
+    `the first ledger judgment must be durably persisted at dispatch (got ${JSON.stringify(recs.map((o) => [o.id, o.status]))})`);
+  assert.equal(recs.filter((o) => o.status === "pending").length, 1, "exactly one pending ledger record");
+  // The judgement lands: the record terminalizes done — the persist at
+  // dispatch gives apply's finishObligation the record to finish (on a
+  // first-round judgement there was none before).
+  held.resolve(LEDGER_OK);
+  await tick(12);
+  const after = (f.state().obligations ?? []).filter((o) => o.kind === "ledger");
+  assert.ok(after.some((o) => o.status === "done"),
+    `the record terminalizes done on completion (got ${JSON.stringify(after.map((o) => [o.id, o.status]))})`);
+});
+
+test("B1d (#218-6): a restart mid-judgment cannot summary — the persisted record blocks the completion gate until the judgment lands", async () => {
+  const held = Promise.withResolvers();
+  const f = await started({ judge: (kind) => kind === "ledger" ? held.promise : undefined }, "Ship the Jetson port", TREE);
+  await tick();
+  await unannouncedMessage(f, "Also make sure the deployment docs cover the measured fps.");
+  await tick(12);
+  assert.ok((f.state().obligations ?? []).some((o) => o.kind === "ledger" && o.status === "pending"),
+    "precondition: the ledger record is persisted at dispatch");
+  // Restart mid-judgement: the in-flight judgment died with the process.
+  // The record survives as live work, the recovery re-dispatch holds it
+  // in flight again, and the completion gate stays closed
+  // (pending_obligation) — a summary going out now would miss the
+  // requirement this judgment is about to land.
+  const heldB = Promise.withResolvers();
+  const b = await restart(f, { judge: (kind) => kind === "ledger" ? heldB.promise : undefined });
+  const recs = (b.state().obligations ?? []).filter((o) => o.kind === "ledger");
+  assert.ok(recs.some((o) => o.status === "pending"),
+    `the ledger record survives the restart as live work (got ${JSON.stringify(recs.map((o) => [o.id, o.status]))})`);
+  const blockers = completionBlockers(b.state()).filter((x) => x.kind === "pending_obligation");
+  assert.ok(blockers.length >= 1,
+    `a restart mid-judgment cannot summary (no pending_obligation blocker; got ${JSON.stringify(blockers)})`);
+});
