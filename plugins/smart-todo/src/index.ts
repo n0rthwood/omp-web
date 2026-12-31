@@ -431,11 +431,18 @@ function preCueRunIsIdentifier(raw: string, adjacent = false): boolean {
 interface TargetScan {
 	targets: Set<string>;
 	unresolved: boolean;
+	/** Round-6 P1 (#218): the enumeration walk DISCARDED an
+	 *  identifier-like run — a name this scan could not place. The side
+	 *  proves nothing about WHICH target it names; the agreement gate
+	 *  refuses on it (fail closed). Stoplisted prose, enumeration
+	 *  separator words and scope synonyms never set this. */
+	discarded: boolean;
 }
 function targetsOf(text: string): TargetScan {
 	const targets = new Set<string>();
 	let cueSeen = false;
 	let classifiable = false;
+	let discardedName = false;
 	const lower = (text ?? "").toLowerCase();
 	const cueRe = new RegExp(TARGET_CUE.source, "gi");
 	const deNoise = (raw: string): string => {
@@ -520,6 +527,24 @@ function targetsOf(text: string): TargetScan {
 				groupFrom = i;
 			}
 		}
+		// Round-6 P1 (#218): fail closed by construction — the walk
+		// STOPS at stoplisted prose ("deploy to red then uk env?"),
+		// and the runs before the stop kept the non-adjacent
+		// classification, which silently DROPS multi-letter Latin
+		// names ("red"). A dropped run that is itself identifier-LIKE
+		// (the adjacency classifier would have kept it as a group
+		// member — a name, not prose) is a target name this scan
+		// could not place: the side proves nothing about WHICH target
+		// it names. Stoplisted words, enumeration separator words and
+		// scope synonyms never set this — the round-5 directional
+		// break, the server/host noun pins and the 测试环境/预发
+		// scope fall-through are untouched.
+		for (let i = 0; i < groupFrom; i++) {
+			const raw = considered[i][0];
+			if (enumSepWord.test(raw)) continue;
+			if (SCOPE_TOKENS.has(raw.toLowerCase())) continue;
+			if (preCueRunIsIdentifier(raw, true)) { discardedName = true; break; }
+		}
 		for (let i = 0; i < considered.length; i++) {
 			const member = i >= groupFrom && !enumSepWord.test(considered[i][0]);
 			if (preCueRunIsIdentifier(considered[i][0], member)) { classifiable = true; addRun(considered[i][0], true); }
@@ -534,7 +559,7 @@ function targetsOf(text: string): TargetScan {
 			addRun(run[0], false);
 		}
 	}
-	return { targets, unresolved: cueSeen && targets.size === 0 && !classifiable };
+	return { targets, unresolved: cueSeen && targets.size === 0 && !classifiable, discarded: discardedName };
 }
 function sameTargetSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 	return a.size === b.size && [...a].every((t) => b.has(t));
@@ -613,6 +638,13 @@ export function ownerReplyAgreesWithQuestion(question: string, reply: string): b
 	// returned true above.
 	const qScan = targetsOf(action);
 	const rScan = targetsOf(rest);
+	// Round-6 P1 (#218): a side that DISCARDED an identifier-like run
+	// (the enumeration walk stopped at stoplisted prose while a
+	// name-like run remained before it — "deploy to red then uk env?"
+	// drops "red") proves nothing about WHICH target it names: refuse
+	// whenever either side discarded one (fail closed; the owner
+	// re-ask is the acceptable cost).
+	if (qScan.discarded || rScan.discarded) return false;
 	if (qScan.targets.size > 0 || rScan.targets.size > 0) {
 		if (qScan.unresolved || rScan.unresolved || !sameTargetSet(qScan.targets, rScan.targets)) return false;
 	}
@@ -1487,7 +1519,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		 *  pending that blocks completion forever. One record per subject
 		 *  (not one per failure) keeps the state small: a record per
 		 *  failure bloats the journal and the state toward its byte cap. */
-		function preserveStaleJudgement(ctx: ExtensionContext, kind: Parameters<typeof bindDependencies>[0], subjectId: string, obligationId: string | undefined, redispatch: () => void, outcome?: JudgeOutcome | "stale" | "failed" | "done" | "timeout", subject?: ObligationSubject): void {
+		function preserveStaleJudgement(ctx: ExtensionContext, kind: Parameters<typeof bindDependencies>[0], subjectId: string, obligationId: string | undefined, redispatch: () => boolean, outcome?: JudgeOutcome | "stale" | "failed" | "done" | "timeout", subject?: ObligationSubject): void {
 			const retryCount = durableRetryCount(kind, subject?.subjectKey, subjectId) + 1;
 			// The subject's one working record: the record this call would
 			// re-terminalize is the one it rearms — no intermediate status
@@ -1519,17 +1551,25 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (existing) { rearmObligation(ctx, existing.id, retryCount, subject); recordId = existing.id; }
 			else { recordId = persistObligation(ctx, kind, subjectId, subject?.reportId, subject?.reportVersion, false, { ...subject, retryCount }); }
 			try {
-				redispatch();
+				const enqueued = redispatch();
 				// Round-5 F-2 (#218): the direct redispatch IS this
 				// retry's one live dispatch — record the id in the
 				// dedupe set so a queue-preserving rebuild (compaction)
 				// does not enqueue a SECOND judgement for the same
 				// retry. The retry's own settle releases the id
 				// (finishObligation / terminalizeObligation /
-				// completeObligation / the next rearm). If redispatch()
-				// throws, no job is live — the id stays released so
+				// completeObligation / the next rearm). Round-6 P2
+				// (#218): record the id ONLY on an explicit enqueue
+				// receipt — a normal return from redispatch() does not
+				// establish that a job exists (enqueueReportJudges
+				// silently returns when judging is disabled, the
+				// budget is exhausted, or the report is incomplete/
+				// failed), and an id recorded without a live job
+				// strands the pending record in the dedupe set
+				// forever. If redispatch() throws or enqueues nothing,
+				// no job is live — the id stays released so
 				// dispatchPendingObligations can dispatch it.
-				if (recordId) enqueuedObligationIds.add(recordId);
+				if (recordId && enqueued) enqueuedObligationIds.add(recordId);
 			} catch { /* durable record stays pending for refill */ }
 		}
 		/** The subject's newest non-done obligation record: its one working
@@ -1863,7 +1903,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				},
 				fresh: () => born === epoch && state !== undefined && goalKey(state) === key && enabled(),
 				apply: (result: JudgeResult) => {
-					if (!boundFreshAtApply(ctx, "ledger", "ledger", bound)) { preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, "stale", subject); return; }
+					if (!boundFreshAtApply(ctx, "ledger", "ledger", bound)) { preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); return true; }, "stale", subject); return; }
 					// Review6 B5: a provider error wrapped as an ok outcome
 					// carries no output — the judgement never happened. Audit
 					// it through land()'s no-output path (spend + the error
@@ -1877,7 +1917,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 						// ledger — retry this exact subject durably (bounded;
 						// an explicit terminal record past the bound), never
 						// mark it done on an empty result.
-						preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, "failed", subject);
+						preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); return true; }, "failed", subject);
 						return;
 					}
 					// #218-6 (B1d): the dispatch-persisted record finishes
@@ -1925,7 +1965,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					auditVoidedJudgement("ledger", subject.subjectKey, outcome.status);
 					return;
 				}
-				preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); }, outcome, subject);
+				preserveStaleJudgement(ctx, "ledger", "ledger", obligationId, () => { void judging.queue.enqueue(ledgerJob(ctx, owner)); return true; }, outcome, subject);
 			},
 			};
 			return job;
@@ -1951,13 +1991,20 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		/** Enqueue the report judgements for a node. `only` keeps one kind's
 		 *  retry chain inside its own kind (Review6 B5): a triage retry
 		 *  re-dispatches the triage alone, never minting a duplicate
-		 *  acceptance judgement (and vice versa). */
-		function enqueueReportJudges(ctx: ExtensionContext, nodeId: string, candidates: string[], only?: "triage" | "acceptance") {
-			if (!state || !judgeOn() || !enabled()) return;
+		 *  acceptance judgement (and vice versa).
+		 *  Round-6 P2 (#218): returns the ENQUEUE RECEIPT — true only
+		 *  when a job actually entered the queue. A normal return does
+		 *  not establish a job exists: judging can be off, the budget
+		 *  exhausted, or the report incomplete/failed (every silent
+		 *  return below). Callers that record a dedupe entry for a
+		 *  live dispatch MUST consult this. */
+		function enqueueReportJudges(ctx: ExtensionContext, nodeId: string, candidates: string[], only?: "triage" | "acceptance"): boolean {
+			if (!state || !judgeOn() || !enabled()) return false;
 			// A head-only report is not judged: the judge would accept or triage on the head alone.
 			// Neither is the record of a failed or cancelled run.
 			const held = state.nodes.find((n) => n.id === nodeId)?.report;
-			if (held?.incomplete || held?.failed) return;
+			if (held?.incomplete || held?.failed) return false;
+			let enqueued = false;
 			const born = epoch;
 			// #218-10 (B1e): the goal identity at creation — both the
 			// triage and the acceptance settle guards void against it.
@@ -2000,7 +2047,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					return state && running() ? triageMaterials(state, nodeId, candidates, full()) : undefined;
 				},
 				fresh: () => {
-					if (born !== epoch || state === undefined) return false;
+					// Round-6 P2' (#218, the reviewer's pre-existing
+					// apply-path finding): the goal identity is part of
+					// freshness — a syncGoal objective edit under a
+					// preserved goalId does not advance the epoch, and
+					// an old-goal triage must stale HERE exactly like
+					// the acceptance (its settle voids through
+					// generationLost).
+					if (born !== epoch || state === undefined || goalKey(state) !== bornGoal) return false;
 					// The source report must still be the node's newest
 					// report: a newer report on the same node supersedes
 					// this triage (Review6 B8).
@@ -2039,10 +2093,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				preserveStaleJudgement(ctx, "triage", nodeId, obligationId, () => enqueueReportJudges(ctx, nodeId, candidates, "triage"), outcome, triageSubject);
 			},
 			});
+			enqueued = true;
 			}
-			if (only === "triage") return;
+			if (only === "triage") return enqueued;
 			const subject = state.nodes.find((n) => n.id === nodeId);
-			if (!subject || nodeId === "t0" || !isOpen(subject) || subject.status === "candidate" || subject.status === "proposed") return;
+			// Round-6 P2 (#218): the receipt reports whether ANY enqueue
+			// happened — the triage above may have enqueued when `only`
+			// is unset even though this acceptance branch bails.
+			if (!subject || nodeId === "t0" || !isOpen(subject) || subject.status === "candidate" || subject.status === "proposed") return enqueued;
 			const reported = JSON.stringify(subject.report ?? null);
 			const current = () => state?.nodes.find((n) => n.id === nodeId);
 			// Decomposed: requirement checks for what the node serves, the method
@@ -2084,10 +2142,21 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					const run = judge(delivery, signal, info, "acceptance");
 					return judgementResult(run, await run.done, "acceptance");
 				},
-				// The verdict is about THIS report on a node that is still open.
+				// The verdict is about THIS report on a node that is still open
+				// UNDER THE GOAL IT WAS DISPATCHED FOR. Round-6 P2' (#218,
+				// the reviewer's pre-existing apply-path finding): syncGoal
+				// edits the objective under a preserved goalId WITHOUT
+				// cancelling the queue or advancing the epoch, and this
+				// predicate bound neither the goal identity nor anything
+				// syncGoal bumps — an old-objective result reached apply()
+				// and land() before the settle-time generation guard. The
+				// goalKey binding stales it HERE: nothing lands, and the
+				// settle voids it through generationLost (the existing
+				// journal audit). The ledger job already binds goalKey in
+				// its fresh().
 				fresh: () => {
 					const node = current();
-					return born === epoch && node !== undefined && isOpen(node) && JSON.stringify(node.report ?? null) === reported;
+					return born === epoch && state !== undefined && goalKey(state) === bornGoal && node !== undefined && isOpen(node) && JSON.stringify(node.report ?? null) === reported;
 				},
 				apply: (result) => {
 					// Dependency check BEFORE any business mutation (BLOCKER 9):
@@ -2160,6 +2229,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					preserveStaleJudgement(ctx, "acceptance", nodeId, obligationId, () => enqueueReportJudges(ctx, nodeId, [], "acceptance"), outcome, acceptanceSubject);
 				},
 			});
+			return true;
 		}
 
 		/** Plan review: an independent judge checks the initial plan's structure
@@ -4735,6 +4805,20 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// recovery re-dispatch (compaction skips this block on
 				// purpose — its queue and markers stay live).
 				acceptanceMarkersStale = true;
+				// Round-6 P1 (#218): PROVISIONAL retention at the CANCEL
+				// boundary. The cleanup pass that populates the retention
+				// set runs only AFTER `await loadSettings` and the
+				// snapshot restore; a cancelled dispatch's late settle
+				// inside that await would end its marker before the set
+				// is populated, and the restored snapshot would carry
+				// neither marker nor obligation — reconstruction would
+				// never run. Snapshot every live marker's runId HERE;
+				// the cleanup pass PRUNES the provisional set to exactly
+				// the markers it keeps. (Isolate/goal-replacement still
+				// ends markers and releases their ids through
+				// endAcceptanceRunMarkers — a late settle there finds
+				// the marker gone and the double end is silent.)
+				for (const marker of [...(state?.acceptanceRuns ?? [])]) retainedAcceptanceRunIds.add(marker.runId);
 				// Review finding 9: the cancelled generation takes any
 				// re-entered draft-plan review with it — reset the
 				// re-entry marker so the review re-enqueues instead of
@@ -5152,11 +5236,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				}
 				// Round-5 F-3 (#218): record the retained markers' runIds
 				// so the cancelled dispatch's late settle skips ending
-				// them; release the ids of markers this pass ends.
-				for (const marker of [...(state?.acceptanceRuns ?? [])]) {
-					if (kept.has(marker.nodeId)) retainedAcceptanceRunIds.add(marker.runId);
-					else retainedAcceptanceRunIds.delete(marker.runId);
-				}
+				// them. Round-6 P1 (#218): the cancel boundary
+				// provisionally retained EVERY live marker's runId —
+				// this pass PRUNES that provisional retention to exactly
+				// the kept markers (and releases ids whose markers this
+				// pass ends or that no longer exist), rather than
+				// populating the set from scratch.
+				const retainRunIds = new Set<string>();
+				for (const marker of [...(state?.acceptanceRuns ?? [])]) if (kept.has(marker.nodeId)) retainRunIds.add(marker.runId);
+				for (const runId of [...retainedAcceptanceRunIds]) if (!retainRunIds.has(runId)) retainedAcceptanceRunIds.delete(runId);
+				for (const runId of retainRunIds) retainedAcceptanceRunIds.add(runId);
 				// End every stale marker except the kept ones: markers of
 				// closed or missing nodes are inert and are cleaned as
 				// before.
