@@ -337,9 +337,21 @@ export function requestSummary(state: SmartTodoState, args: RequestSummaryArgs =
 	};
 }
 
+/** Delta findings 2+4 (#218): drop the deferred-resend intent. The
+ *  completion lifecycle moved on — an attempt is outgoing (the resend is
+ *  no longer deferred) or the completion is invalidated — and a stale
+ *  intent must never re-trigger a dispatch. */
+function clearDeferredResend(completion: SmartTodoCompletion): SmartTodoCompletion {
+	if (completion.deferredResend === undefined) return completion;
+	const next = { ...completion };
+	delete next.deferredResend;
+	return next;
+}
+
 /** Persist an outgoing attempt on a `requested` completion without sending
  *  it (recovery resend path): the new attemptId/runId are durable before
- *  the dispatch, so a second crash still restores the pending attempt. */
+ *  the dispatch, so a second crash still restores the pending attempt.
+ *  The deferred-resend intent dies here: the attempt IS the resend. */
 export function bindOutgoingAttempt(state: SmartTodoState, args: { attemptId: string; runId?: string }): CompletionActionResult {
 	const attemptId = nonEmpty(args.attemptId);
 	if (!attemptId) return { ok: false, state, reason: "outgoing attempt requires a non-empty attemptId" };
@@ -347,6 +359,7 @@ export function bindOutgoingAttempt(state: SmartTodoState, args: { attemptId: st
 	const next = cloneState(state);
 	next.completion.attemptId = attemptId;
 	if (nonEmpty(args.runId)) next.completion.runId = nonEmpty(args.runId);
+	next.completion = clearDeferredResend(next.completion);
 	return { ok: true, state: next };
 }
 
@@ -415,7 +428,11 @@ export function invalidateCompletion(state: SmartTodoState, opts: { completionVe
 	const next = cloneState(state);
 	next.versions.completionVersion = opts.completionVersion ?? state.versions.completionVersion + 1;
 	const advanced = advanceSummaryState(next.completion, { type: "completion_invalidated" });
-	next.completion = { ...advanced, completionVersion: next.versions.completionVersion };
+	// Delta findings 2+4: the invalidation terminalizes the whole
+	// completion lifecycle — the deferred-resend intent dies with it
+	// (advanceSummaryState's spread would otherwise carry it into the
+	// fresh `none` cycle).
+	next.completion = { ...clearDeferredResend(advanced), completionVersion: next.versions.completionVersion };
 	return { ok: true, state: next };
 }
 

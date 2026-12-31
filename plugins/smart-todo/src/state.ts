@@ -1401,6 +1401,11 @@ function isStateV3(data: unknown): data is SmartTodoState {
 	if (!isPlainObject(data.control) || !CONTROL_MODES.includes(data.control.mode as string) || (data.control.setBy !== "owner" && data.control.setBy !== "system") || typeof data.control.inputId !== "string" || !counter(data.control.seq) || typeof data.control.reason !== "string" || !Array.isArray(data.control.allowedActions) || !Array.isArray(data.control.forbiddenActions)) return false;
 	if (data.onboarding !== null && !isDraftShape(data.onboarding)) return false;
 	if (!isPlainObject(data.completion) || !SUMMARY_STATES.includes(data.completion.summaryState as string) || !counter(data.completion.completionVersion) || !counter(data.completion.attempts) || typeof data.completion.acknowledged !== "boolean" || typeof data.completion.summaryFailed !== "boolean") return false;
+	// Delta findings 2+4 (#218): optional-tolerant — snapshots written
+	// before the deferred-resend intent existed stay valid (absent = no
+	// intent); a present field must be the boolean marker the runtime
+	// writes.
+	if (data.completion.deferredResend !== undefined && typeof data.completion.deferredResend !== "boolean") return false;
 	const cycle = data.cycle;
 	if (cycle !== null && (!isPlainObject(cycle) || !isNonEmptyString(cycle.cycleId) || !["owner_input", "goal_change", "reopen"].includes(cycle.startedBy as string) || !Array.isArray(cycle.actionsSent)
 		|| ["maxAutoWakes", "maxJudgeRetries", "noProgressLimit", "maxJudgeCalls", "maxRejudge", "maxAutoActions", "noProgress", "wakesSent", "judgeRetries", "judgeCalls", "rejudgeCalls", "autoActions"].some((key) => cycle[key] !== undefined && !counter(cycle[key])))) return false;
