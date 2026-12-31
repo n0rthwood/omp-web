@@ -66,34 +66,37 @@ test("Seventh-2: natural-language owner events carry the active draft binding at
 	assert.equal(followUp.draftVersion, draft.draftVersion, "the event records the active draft's version");
 });
 
-// (Seventh review 14) The admission's queueId is the authoritative
-// delivery identity: a queueId matching no live announcement binds
-// NOTHING (no text fallback), and a queueId-less before_agent_start with
-// several identical announcements pending skips owner acceptance instead
-// of cross-binding a stale identical announcement by FIFO.
-test("Seventh-14: queueId is authoritative — no text fallback, no ambiguous FIFO binding", async () => {
+// (Seventh review 14, re-scoped by #218-13/B2f) The admission's queueId
+// is the authoritative delivery identity AT THE CONSUMPTION RECEIPT:
+// before_agent_start records no owner authority at all (an abandoned
+// run's message never reaches the transcript), and the message_end
+// receipt binds by the queueId exactly — no text fallback while a
+// queueId is present, so an identical stale announcement never
+// cross-binds.
+test("Seventh-14: queueId is authoritative at the receipt — no text fallback, no ambiguous FIFO binding", async () => {
 	const f = await started({}, GOAL);
 	await tick();
 	await f.emit("input", { type: "input", text: "继续推进", source: "rpc", queueId: "QA" });
 	await f.emit("input", { type: "input", text: "继续推进", source: "rpc", queueId: "QB" });
-	// A before_agent_start carrying an unknown queueId binds nothing: no
-	// owner authority is recorded for a message never delivered.
+	// A before_agent_start — even one carrying an unknown queueId —
+	// records no owner authority: the hook layer only pre-binds.
 	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "继续推进", systemPrompt: [], queueId: "QZ" });
-	assert.equal(ownerInputEvents(f).some((e) => e.text === "继续推进"), false, "an unmatched queueId records no owner authority");
-	// The exact identity binds and records under its own admission id.
-	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "继续推进", systemPrompt: [], queueId: "QA" });
+	assert.equal(ownerInputEvents(f).some((e) => e.text === "继续推进"), false, "the run-start hook records no owner authority");
+	// The exact identity binds at the receipt and records under its own
+	// admission id.
+	await f.emit("message_end", { type: "message_end", message: { role: "user", content: "继续推进" }, queueId: "QA" });
 	await tick();
-	assert.equal(ownerInputEvents(f).at(-1)?.inputEventId, "QA", "the exact admission records the owner event");
+	assert.equal(ownerInputEvents(f).at(-1)?.inputEventId, "QA", "the exact admission records the owner event at its receipt");
 	assert.equal(ownerInputEvents(f).some((e) => e.text === "继续推进" && e.inputEventId === "QB"), false, "the stale identical announcement was never bound");
 	// A queueId-less start with two identical announcements pending is
-	// ambiguous: owner acceptance is skipped instead of FIFO cross-binding.
+	// ambiguous at the FIFO layer: it records nothing either.
 	await f.emit("input", { type: "input", text: "同样的话", source: "rpc", queueId: "QC" });
 	await f.emit("input", { type: "input", text: "同样的话", source: "rpc", queueId: "QD" });
 	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "同样的话", systemPrompt: [] });
 	assert.equal(ownerInputEvents(f).some((e) => e.text === "同样的话"), false, "an ambiguous queueId-less start records no owner authority");
-	// With the delivery identity present, the exact admission binds even
-	// though an identical stale one exists.
-	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "同样的话", systemPrompt: [], queueId: "QD" });
+	// With the delivery identity present at the receipt, the exact
+	// admission binds even though an identical stale one exists.
+	await f.emit("message_end", { type: "message_end", message: { role: "user", content: "同样的话" }, queueId: "QD" });
 	await tick();
 	assert.equal(ownerInputEvents(f).at(-1)?.inputEventId, "QD", "the exact admission binds over the stale sibling");
 });
@@ -185,6 +188,15 @@ test("Seventh-5: a restart re-dispatches a waiting thread judgement", async () =
 	await tick(12);
 	const decision = f.state().decisions.find((d) => d.id === "d1");
 	assert.equal(decision.status, "waiting_agent", "the deferred answer leaves the decision waiting for agent action");
+	// Crash window (#218-3): the judge's classification never landed —
+	// strip it from the persisted state so the thread carries the owner
+	// reply with no judge note behind it. #218-3 re-judges ONLY such
+	// unconsumed replies; a reply the judge already classified is never
+	// re-judged (pinned by issue218-b2ab.test.mjs B2b).
+	const st = structuredClone(f.state());
+	const crashed = st.decisions.find((x) => x.id === "d1");
+	crashed.thread = crashed.thread.filter((m) => m.role !== "judge");
+	f.entries[f.entries.findLastIndex((e) => e.customType === "smart-todo-state")] = { type: "custom", customType: "smart-todo-state", data: st };
 	const before = f.state().obligations.filter((o) => o.kind === "thread" && o.subjectId === "d1").length;
 	// Restart: the restored decision carries the owner reply but no live
 	// thread record — the judge must be re-dispatched.

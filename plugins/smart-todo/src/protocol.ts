@@ -758,6 +758,18 @@ export interface SmartTodoCompletion {
 	runId?: string;
 	inputWatermark?: number;
 	summaryFailed: boolean;
+	/** Delta findings 2+4 (#218): a DURABLE deferred-resend intent. The
+	 *  terminated attempt's bounded resend was gated by a blocker and
+	 *  left the completion in `requested` WITHOUT an attemptId — a
+	 *  restart used to reconstruct no pending attempt and nothing ever
+	 *  re-evaluated the resend. The intent survives the restart: it is
+	 *  consumed (dispatch when ready, kept when still blocked) at the
+	 *  withdrawal re-evaluation, the rebuild reconstruction and every
+	 *  blocker-clear point, and cleared when the attempt actually goes
+	 *  out (bindOutgoingAttempt) or the completion is invalidated.
+	 *  Optional-tolerant: snapshots written before this field carry no
+	 *  intent (absent = nothing deferred). */
+	deferredResend?: boolean;
 }
 
 export const MAX_SUMMARY_ATTEMPTS = 2;
@@ -802,9 +814,15 @@ export function advanceSummaryState(current: SmartTodoCompletion, event: Summary
 		case "host_rejected": {
 			if (current.summaryState !== "requested") return current;
 			const attempts = current.attempts + 1;
+			// Round-3 P1 (#218): the rejected dispatch is dead — the
+			// bounded-resend branch drops the attempt identity with it
+			// (mirroring attempt_terminated). Retaining it made the
+			// deferred-resend intent unreachable (deferredResendIntent
+			// requires an absent attemptId) and let a restart re-charge
+			// the same rejected attempt against the budget.
 			return attempts >= MAX_SUMMARY_ATTEMPTS
 				? { ...current, summaryState: "failed", attempts, summaryFailed: true }
-				: { ...current, attempts };
+				: { ...current, attempts, attemptId: undefined, runId: undefined };
 		}
 		case "ack": {
 			if (current.summaryState !== "waiting_ack") return current;

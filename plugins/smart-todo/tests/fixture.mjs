@@ -59,7 +59,7 @@ export const tick = async (rounds = 6) => {
  * `raw: true` hands every model call to `judge` unbridged (kind = the focused type).
  */
 /** `models`: spec → stub model, for tests that need two tiers (default: the role aliases used by the default settings — "@task" for the deep tier, "@smol" for the fast tier, plus "@default" and the legacy "@judge" — all resolve to one stub model, so both tiers share it unless a test supplies its own map). */
-export function fixture({ builtin = false, settings = {}, judge = () => undefined, raw = false, sessionId, kind = "main", pi: reuse, querySummaryAttempt, models = { "@task": { provider: "stub", id: "judge" }, "@smol": { provider: "stub", id: "judge" }, "@default": { provider: "stub", id: "judge" }, "@judge": { provider: "stub", id: "judge" } } } = {}) {
+export function fixture({ builtin = false, settings = {}, judge = () => undefined, raw = false, sessionId, kind = "main", pi: reuse, querySummaryAttempt, loadSettings, models = { "@task": { provider: "stub", id: "judge" }, "@smol": { provider: "stub", id: "judge" }, "@default": { provider: "stub", id: "judge" }, "@judge": { provider: "stub", id: "judge" } } } = {}) {
   const entries = [], events = {}, sent = [], widgets = [], statuses = [], notices = [], timers = new Map(), calls = [], questions = [];
   const answer = raw ? judge : legacyJudge(judge, { onJudgement: call => calls.push(call), onQuestion: q => questions.push(q) });
   const clock = { t: 1_000_000 };
@@ -107,7 +107,13 @@ export function fixture({ builtin = false, settings = {}, judge = () => undefine
       complete,
       resolveModel: spec => models[spec],
       getAuth: async () => ({ ok: true, apiKey: "test-only" }),
-      loadSettings: async (_cwd, isBuiltin) => settingsFor({ builtin: isBuiltin, user: settings }),
+      // Round-6 (#218): a test may replace the settings loader to CONTROL
+      // the await ordering inside rebuild (the cancel-boundary race pins
+      // need a settle to land between queue.cancel() and the snapshot
+      // restore). The default reads `settings` at call time, so a test
+      // that mutates its settings object changes what the next rebuild
+      // loads without any hook.
+      loadSettings: loadSettings ?? (async (_cwd, isBuiltin) => settingsFor({ builtin: isBuiltin, user: settings })),
       now: () => clock.t,
       ...(querySummaryAttempt ? { querySummaryAttempt } : {}),
     },
