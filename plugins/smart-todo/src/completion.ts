@@ -5,11 +5,16 @@
 // Wrappers over the frozen `advanceSummaryState` sub-state machine. Two
 // rules this module exists to enforce (A.1):
 // - "Plugin decides to send" is NOT "host accepted": `requestSummary` only
-//   moves `none -> requested` and echoes a dispatch descriptor; the state
-//   binds `attemptId`/`runId` exclusively through `hostAccepted`. The ack
+//   moves `none -> requested` and PERSISTS the outgoing `attemptId`/`runId`
+//   so a crash before acceptance can be rebuilt, but the ack-binding
+//   (`waiting_ack`) happens exclusively through `hostAccepted`. The ack
 //   is valid only from the final assistant text of THAT attempt — tool
 //   calls, progress notes, cancellations, errors and other questions never
-//   ack, and `completionVersion` invalidation clears the ack.
+//   ack, and `completionVersion` invalidation clears the ack. The SDK
+//   assistant message carries no id/runId/isFinal, so the caller must
+//   supply provenance from the durable journal entry id plus the
+//   plugin-tracked run identity and affirmative terminal finality; a
+//   candidate missing any of those is NOT an ack.
 // - Summary timeout is not "undelivered": recovery first consults the host
 //   by `attemptId`. A running or indeterminate host state waits; only a
 //   host-confirmed terminal attempt counts toward MAX_SUMMARY_ATTEMPTS, so
@@ -253,8 +258,8 @@ function bind(
  * `manual: true`), attempts under the cap. From `none` a new
  * `completionVersion` is minted; from a manual resend the existing
  * completion identity is reused. The returned descriptor is what the
- * scheduler must deliver through exactly ONE channel; the state still
- * holds `attemptId: undefined` until `hostAccepted` binds it.
+ * scheduler must deliver through exactly ONE channel; the outgoing
+ * attemptId/runId are persisted in the returned state before sending.
  */
 export function requestSummary(state: SmartTodoState, args: RequestSummaryArgs = {}): RequestSummaryResult {
 	const completion = state.completion;
@@ -281,9 +286,12 @@ export function requestSummary(state: SmartTodoState, args: RequestSummaryArgs =
 		if (resent === state) {
 			return { ok: false, state, reason: "manual resend not allowed in summaryState " + completion.summaryState, blockers };
 		}
+		const outgoing = cloneState(resent);
+		if (nonEmpty(args.attemptId)) outgoing.completion.attemptId = nonEmpty(args.attemptId);
+		if (nonEmpty(args.runId)) outgoing.completion.runId = nonEmpty(args.runId);
 		return {
 			ok: true,
-			state: resent,
+			state: outgoing,
 			completionId: nonEmpty(args.completionId) ?? resent.completion.completionId ?? "",
 			completionVersion: resent.completion.completionVersion,
 			attemptId: nonEmpty(args.attemptId),
@@ -307,6 +315,10 @@ export function requestSummary(state: SmartTodoState, args: RequestSummaryArgs =
 		return { ok: false, state, reason: "ready event rejected in summaryState " + completion.summaryState, blockers };
 	}
 	next.completion = advanced;
+	// Persist the outgoing attempt BEFORE the caller sends anything, so a
+	// crash between request and host acceptance is recoverable by attemptId.
+	if (nonEmpty(args.attemptId)) next.completion.attemptId = nonEmpty(args.attemptId);
+	if (nonEmpty(args.runId)) next.completion.runId = nonEmpty(args.runId);
 	return {
 		ok: true,
 		state: next,
@@ -317,6 +329,19 @@ export function requestSummary(state: SmartTodoState, args: RequestSummaryArgs =
 		inputWatermark: next.completion.inputWatermark,
 		delivery,
 	};
+}
+
+/** Persist an outgoing attempt on a `requested` completion without sending
+ *  it (recovery resend path): the new attemptId/runId are durable before
+ *  the dispatch, so a second crash still restores the pending attempt. */
+export function bindOutgoingAttempt(state: SmartTodoState, args: { attemptId: string; runId?: string }): CompletionActionResult {
+	const attemptId = nonEmpty(args.attemptId);
+	if (!attemptId) return { ok: false, state, reason: "outgoing attempt requires a non-empty attemptId" };
+	if (state.completion.summaryState !== "requested") return { ok: false, state, reason: `outgoing attempt not allowed in summaryState ${state.completion.summaryState}` };
+	const next = cloneState(state);
+	next.completion.attemptId = attemptId;
+	if (nonEmpty(args.runId)) next.completion.runId = nonEmpty(args.runId);
+	return { ok: true, state: next };
 }
 
 export interface HostAcceptedArgs {
@@ -425,6 +450,11 @@ const NON_FINAL_STOP_REASONS: Record<string, true> = {
 export function isSummaryAckFor(state: SmartTodoState, candidate: SummaryAckCandidate): boolean {
 	const completion = state.completion;
 	if (completion.summaryState !== "waiting_ack") return false;
+	// Affirmative provenance, never leniency: the SDK assistant message has
+	// no id/runId/isFinal, so the caller must have built the candidate
+	// from a durable journal entry id (messageId), the plugin-tracked
+	// run identity (runId, bound by hostAccepted), and affirmative
+	// terminal finality. Missing any of these is a rejection, not a guess.
 	if (typeof candidate?.messageId !== "string" || candidate.messageId.trim().length === 0) return false;
 	if (candidate.role !== "assistant") return false;
 	if (typeof candidate.text !== "string" || candidate.text.trim().length === 0) return false;
@@ -434,8 +464,9 @@ export function isSummaryAckFor(state: SmartTodoState, candidate: SummaryAckCand
 	if (attachedCalls > 0) return false;
 	if (candidate.completionId !== completion.completionId) return false;
 	if (candidate.attemptId !== completion.attemptId || candidate.attemptId === undefined) return false;
-	if (completion.runId !== undefined && candidate.runId !== completion.runId) return false;
-	if (candidate.isFinal === false) return false;
+	if (!nonEmpty(completion.runId) || !nonEmpty(candidate.runId) || candidate.runId !== completion.runId) return false;
+	if (candidate.isFinal !== true) return false;
+	if (candidate.stopReason !== "stop") return false;
 	if (candidate.isProgress === true) return false;
 	if (candidate.kind !== undefined && PROGRESS_KINDS[candidate.kind] === true) return false;
 	if (candidate.stopReason !== undefined && NON_FINAL_STOP_REASONS[candidate.stopReason] === true) return false;
@@ -566,18 +597,24 @@ export function summaryAttemptTimedOut(state: SmartTodoState, args: { now: strin
 // ---------------------------------------------------------------------------
 
 export interface T0CloseArgs {
-	/** The owner explicitly ended the goal (a real owner message/UI event —
-	 *  the caller must have verified the source; agents may not assert it). */
+	/** The owner explicitly ended the goal. Only honoured together with a
+	 *  recorded, applied owner input event id (`ownerEventId`) — a bare
+	 *  agent-supplied flag is never authority. */
 	ownerEnded?: boolean;
+	ownerEventId?: string;
 }
 
 /** t0 may close only after the completion is acked (`completed`), or when
- *  the owner explicitly ended the goal (4.4). Never just because work is
- *  clear: an unacked completion keeps t0 open. */
+ *  an authenticated owner-end event (recorded applied owner input) is
+ *  cited. Never just because work is clear, and never on a bare
+ *  `ownerEnded: true` flag: an unacked completion keeps t0 open. */
 export function shouldCloseRootT0(state: SmartTodoState, args: T0CloseArgs = {}): boolean {
 	const root = (state.nodes ?? []).find((n) => n.id === "t0");
 	if (!root) return false;
-	if (args.ownerEnded === true) return true;
+	if (args.ownerEnded === true && nonEmpty(args.ownerEventId)) {
+		const recorded = (state.inputs ?? []).find((e) => e.eventId === args.ownerEventId && e.state === "applied");
+		if (recorded) return true;
+	}
 	return state.completion.summaryState === "acked" && state.completion.acknowledged === true;
 }
 

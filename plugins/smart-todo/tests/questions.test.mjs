@@ -258,6 +258,27 @@ test("concurrency cap: each tier warms with one call, then never exceeds its cap
 	assert.deepEqual(cold.peak, { fast: 2, deep: 7 }, "without warming every place is used at once");
 });
 
+test("exhaustive final check: no scope question, every requirement checked (BLOCKER 7)", () => {
+	const d = delivery(30);
+	const questions = Q.decompose(d, { judgement: "j1", exhaustive: true });
+	assert.equal(questions.some((q) => q.key === "SCOPE"), false);
+	assert.deepEqual(questions.filter((q) => q.type === "requirement").map((q) => q.key).sort(), d.requirements.map((r) => r.id).sort());
+	assert.equal(Q.scopeOf(d, "j1", true), undefined);
+	assert.equal(Q.dueRequirements(d, { asked: true, ids: ["R1"] }, true).length, 30);
+});
+
+test("provisional: a done verdict with failed/pending questions is not complete (BLOCKER 8)", () => {
+	const failed = { key: "M2", type: "audit", subject: "cost accounting", tier: "deep", state: "failed", error: "invalid output", ms: 9, queuedMs: 0, spend };
+	const j = judged(2, [check("R1", "satisfied"), check("R2", "satisfied"), failed, ...allNone(["M2"])]);
+	assert.equal(j.verdict, "done");
+	assert.equal(j.complete, false);
+	assert.equal(Q.stopOutput(j).provisional, true);
+	assert.equal(Q.stopOutput(j).complete, false);
+	const pending = judged(1, [check("R1", "satisfied"), none("M1")]);
+	assert.equal(pending.complete, false);
+	assert.equal(pending.pending.length, 6);
+});
+
 test("a long ledger: the scope question runs first on the fast tier and decides which checks follow", async () => {
 	const long = delivery(30, { requirements: Array.from({ length: 30 }, (_, i) => requirement(i + 1, i === 29 ? { recent: true } : {})) });
 	const h = harness((q) => (q.type === "scope" ? { in_scope: ["R2", "R7"], reasoning: "The request builds on these." } : quiet(q)));

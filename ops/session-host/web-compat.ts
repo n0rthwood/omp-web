@@ -617,6 +617,36 @@ export function smartTodoAttemptStatusFromEntries(entries: readonly unknown[], a
   return "running";
 }
 
+/** Smart TODO execution arbiter for native-goal continuation. The SDK's
+ *  RpcGoalController (`modes/rpc/rpc-goal.ts`) decides continuation solely
+ *  from the native goal's enabled/active state — it has no Smart TODO
+ *  view. The host therefore arbitrates at the only reachable seam: when
+ *  the latest journalled Smart TODO state blocks execution (active
+ *  onboarding draft, non-active control, disabled, terminal root, or a
+ *  failed summary), the host pauses the native goal, which flips
+ *  `enabled`/`status` so the SDK's own `continuationWanted()` gate
+ *  suppresses the next continuation. No journalled state = no arbiter. */
+const SMART_TODO_ACTIVE_DRAFT_STATUSES: Record<string, true> = {
+  draft_grounding: true, draft_clarifying: true, draft_planning: true,
+  draft_review: true, draft_publishing: true, draft_proposed: true, draft_blocked: true,
+};
+export function smartTodoAllowsNativeContinuation(entries: readonly unknown[]): boolean {
+  let state: unknown;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as { type?: unknown; customType?: unknown; data?: unknown } | null;
+    if (entry && typeof entry === "object" && entry.type === "custom" && entry.customType === "smart-todo-state" && entry.data && typeof entry.data === "object") { state = entry.data; break; }
+  }
+  if (!state || typeof state !== "object") return true;
+  const st = state as { disabled?: unknown; onboarding?: { status?: unknown } | null; control?: { mode?: unknown }; nodes?: Array<{ id?: unknown; status?: unknown }>; completion?: { summaryFailed?: unknown } };
+  if (st.disabled === true) return false;
+  if (st.onboarding && typeof st.onboarding.status === "string" && SMART_TODO_ACTIVE_DRAFT_STATUSES[st.onboarding.status]) return false;
+  if (st.control && typeof st.control.mode === "string" && st.control.mode !== "active") return false;
+  if (st.completion?.summaryFailed === true) return false;
+  const root = (st.nodes ?? []).find((n) => n.id === "t0");
+  if (root && (root.status === "completed" || root.status === "dropped")) return false;
+  return true;
+}
+
 /** The `deps.querySummaryAttempt` callback the session host passes to the
  *  Smart TODO built-in factory (`ops/session-host/main.ts`), so plugin
  *  rebuilds query the host's full-journal view instead of deriving the
@@ -775,7 +805,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // from waiting to interrupted. Each entry carries the run generation
   // (incremented per agent_start) so a late end from an old run cannot
   // clear a new run's wait.
-  const waitToolStarts = new Map<string, { startedAt: number; runId: number }>();
+  const waitToolStarts = new Map<string, { startedAt: number; runId: number }[]>();
   // Smart TODO v2: an accepted answer/start starts work that finishes
   // asynchronously (the thread judge may run its own turn). The sync
   // broadcast at command time is joined by a second, async one emitted
@@ -808,6 +838,20 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
    *  active native goal. Returns null when there is nothing to drain or
    *  the payload is already deduped; throws when the goal is not active
    *  (callers that auto-drain swallow that, the explicit command does not). */
+  // Per-completion drain serialization: concurrent drains (get_state
+  // auto-drain + explicit command) chain on the same completionId, so a
+  // second drain can never pass the dedupe check before the first one
+  // records success durably.
+  const drainChains = new Map<string, Promise<unknown>>();
+  function drainSmartTodoCompletionSerialized(explicit?: NativeGoalCompletionPayload): Promise<{ completed: boolean; goalId: string; completionId: string; deduped?: boolean } | null> {
+    const key = explicit?.completionId ?? `journal-${completedNativeGoalCompletions.size}`;
+    const previous = drainChains.get(key) ?? Promise.resolve();
+    const run = previous.catch(() => {}).then(() => drainSmartTodoCompletion(explicit));
+    const stored = run.catch(() => {});
+    drainChains.set(key, stored);
+    void stored.then(() => { if (drainChains.get(key) === stored) drainChains.delete(key); });
+    return run;
+  }
   async function drainSmartTodoCompletion(explicit?: NativeGoalCompletionPayload): Promise<{ completed: boolean; goalId: string; completionId: string; deduped?: boolean } | null> {
     let payload = explicit;
     if (!payload) {
@@ -826,8 +870,16 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       return { completed: true, deduped: true, goalId: payload.goalId, completionId: payload.completionId };
     }
     const active = session.getGoalModeState();
-    if (!active || active.goal.id !== payload.goalId || active.goal.status === "complete" || active.goal.status === "dropped") {
-      throw new Error("smart_todo_complete_goal: payload goal is not the active native goal");
+    if (!active || !active.enabled || active.goal.id !== payload.goalId || active.goal.status !== "active") {
+      throw new Error("smart_todo_complete_goal: payload goal is not an enabled active native goal");
+    }
+    // Explicit payloads must match a committed acknowledgment: the
+    // plugin's `smart-todo-completion` journal entry written only after
+    // an ack. Shape alone is never sufficient.
+    if (explicit) {
+      const entries = sessionManager.getEntries() as Array<{ type?: unknown; customType?: unknown; data?: unknown }>;
+      const committed = entries.some((e) => e?.type === "custom" && e.customType === "smart-todo-completion" && e.data && typeof e.data === "object" && (e.data as { payload?: unknown }).payload && typeof (e.data as { payload: { completionId?: unknown; goalId?: unknown } }).payload === "object" && (e.data as { payload: { completionId?: unknown; goalId?: unknown } }).payload.completionId === payload.completionId && (e.data as { payload: { completionId?: unknown; goalId?: unknown } }).payload.goalId === payload.goalId);
+      if (!committed) throw new Error("smart_todo_complete_goal: no committed Smart TODO acknowledgment for this completion");
     }
     const goal = await session.goalRuntime.completeGoalFromTool();
     await recordDurableNativeGoalCompletion(payload);
@@ -1381,11 +1433,11 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       // §10: active waits for reload / re-attach recovery (explicit [],
       // never omitted, so clients can distinguish "no waits" from an
       // older host that carries no set at all).
-      activeWaits: [...waitToolStarts.entries()].map(([toolCallId, entry]) => ({
+      activeWaits: [...waitToolStarts.entries()].flatMap(([toolCallId, stack]) => stack.map((entry) => ({
         toolCallId,
         startedAt: entry.startedAt,
         runId: entry.runId,
-      })),
+      }))),
       autoCompactionEnabled: session.autoCompactionEnabled,
       autoRetryEnabled: session.autoRetryEnabled,
       model: model ? { id: model.id, provider: model.provider } : undefined,
@@ -1815,12 +1867,20 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
                 for (let i = entries.length - 1; i >= 0; i--) {
                   const entry = entries[i];
                   if (entry?.type !== "custom" || entry.customType !== "smart-todo-state" || typeof entry.data !== "object" || entry.data === null) continue;
-                  const state = entry.data as { decisions?: unknown; versions?: { threadVersion?: unknown } };
+                  const state = entry.data as { decisions?: unknown; versions?: { threadVersion?: unknown }; branchId?: unknown; goalId?: unknown };
+                  // Branch/goal scope, fail closed: a state carrying
+                  // scope that the request does not name (or names
+                  // differently) cannot prove this commit.
+                  if (typeof state.branchId === "string" && state.branchId && meta.branchId !== state.branchId) return null;
+                  if (typeof state.goalId === "string" && state.goalId && meta.goalId !== state.goalId) return null;
                   const decision = Array.isArray(state.decisions) ? state.decisions.find((d): d is { id?: unknown; thread?: unknown } => typeof d === "object" && d !== null && (d as { id?: unknown }).id === decisionId) : undefined;
                   if (decision && Array.isArray(decision.thread)) {
                     for (const message of decision.thread) {
                       if (typeof message !== "object" || message === null) continue;
-                      const m = message as { seq?: unknown; evidence?: unknown; inputEventId?: unknown };
+                      const m = message as { seq?: unknown; evidence?: unknown; inputEventId?: unknown; role?: unknown };
+                      // Only an owner-role thread message is a committed
+                      // owner answer; agent/judge text is not evidence.
+                      if (m.role !== undefined && m.role !== "owner") continue;
                       if (typeof m.seq === "number" && Number.isFinite(m.seq) && ((typeof m.evidence === "string" && keys.has(m.evidence)) || (typeof m.inputEventId === "string" && keys.has(m.inputEventId)))) {
                         return {
                           threadMessageId: `${decisionId}:${Math.floor(m.seq)}`,
@@ -1894,7 +1954,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
               if (raw !== undefined && !isNativeGoalCompletionPayload(raw)) {
                 throw new Error("smart_todo_complete_goal: invalid or unacked completion payload");
               }
-              const drained = await drainSmartTodoCompletion(raw as NativeGoalCompletionPayload | undefined);
+              const drained = await drainSmartTodoCompletionSerialized(raw as NativeGoalCompletionPayload | undefined);
               if (!drained) throw new Error("smart_todo_complete_goal: no acked Smart TODO completion payload");
               return drained;
             });
@@ -1913,7 +1973,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
             // last settle must close the native goal without a separate
             // command. Best effort — a not-yet-active goal leaves the
             // payload unconsumed for a later boundary.
-            void drainSmartTodoCompletion().catch(() => {});
+            void drainSmartTodoCompletionSerialized().catch(() => {});
             respondSuccess(id, type, buildWebState());
             return;
           case "get_subagents":
@@ -2154,6 +2214,17 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       waitRunSeq += 1;
     } else if (type === "agent_end") {
       recap.arm();
+      // Native-continuation arbitration (see smartTodoAllowsNativeContinuation):
+      // the SDK continuation gate only reads the native goal, so pause it
+      // when Smart TODO state blocks execution; the SDK then suppresses
+      // its own continuation. Resume stays an explicit owner action.
+      try {
+        const goalState = session.getGoalModeState();
+        const runtime = session.goalRuntime as { pauseGoal?: () => Promise<unknown> } | undefined;
+        if (goalState?.enabled && goalState.goal.status === "active" && typeof runtime?.pauseGoal === "function" && !smartTodoAllowsNativeContinuation(sessionManager.getEntries())) {
+          void runtime.pauseGoal().catch(() => {});
+        }
+      } catch { /* arbitration is best-effort; the goal gate still applies */ }
     } else if (type === "agent_settled" || type === "session_settled") {
       // §10: confirmed termination — any wait not ended by its own
       // tool_execution_end is stale; drop it so get_state never restores
@@ -2180,7 +2251,12 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
       if (toolCallId && toolName === "wait") {
         if (type === "tool_execution_start") {
           const entry = { startedAt: Date.now(), runId: waitRunSeq };
-          waitToolStarts.set(toolCallId, entry);
+          // FIFO per toolCallId (SHOULD-FIX 25): a reused id queues
+          // generations; an end consumes the OLDEST start, so a stale
+          // end from a previous run cannot delete the new entry.
+          const stack = waitToolStarts.get(toolCallId) ?? [];
+          stack.push(entry);
+          waitToolStarts.set(toolCallId, stack);
           const waitingFrame: HostWaitToolFrame = {
             type: "host_wait_tool",
             status: "waiting",
@@ -2190,8 +2266,9 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
           };
           transport.emitHostFrame(waitingFrame);
         } else {
-          const entry = waitToolStarts.get(toolCallId);
-          waitToolStarts.delete(toolCallId);
+          const stack = waitToolStarts.get(toolCallId);
+          const entry = stack?.shift();
+          if (stack && stack.length === 0) waitToolStarts.delete(toolCallId);
           const endedFrame: HostWaitToolFrame = {
             type: "host_wait_tool",
             status: "ended",
@@ -2273,7 +2350,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
         flushAsyncStateChanges();
         // Auto-drain an acked Smart TODO completion payload at this host
         // boundary (once, deduped durably by completionId).
-        void drainSmartTodoCompletion().catch(() => {});
+        void drainSmartTodoCompletionSerialized().catch(() => {});
       }
       emitSessionInfo();
       return;

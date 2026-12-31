@@ -131,7 +131,7 @@ test("case 0: full happy path through the tool — grounding, plan, review, one 
 		phases: [{ title: "Port", purpose: "Port the build", acceptance: "Jetson port runs" }],
 		requirements: [{ text: "Jetson port runs" }],
 	});
-	await f.tool({ op: "goal_review", verdict: "accept", reasoning: "sound" });
+	await f.tool({ op: "goal_review", verdict: "accept", reasoning: "sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" });
 	const proposalsBefore = f.sent.filter((s) => s.payload.customType === "smart-todo:goal-proposal").length;
 	await f.tool({ op: "goal_propose" });
 	const proposalsAfter = f.sent.filter((s) => s.payload.customType === "smart-todo:goal-proposal").length;
@@ -417,7 +417,7 @@ test("case 1: non-empty valid ledger, all verifications pass, no open obligation
 	const accepted = C.hostAccepted(first.state, { attemptId: "a1", runId: "run-1" });
 	assert.equal(accepted.ok, true);
 	assert.equal(C.requestSummary(accepted.state, { attemptId: "a3", now: AT }).ok, false, "still exactly one in-flight attempt");
-	const ack = C.applySummaryAck(accepted.state, { messageId: "m-final", role: "assistant", text: "All verified; goal complete.", toolCalls: [], isFinal: true, completionId: first.state.completion.completionId, attemptId: "a1", runId: "run-1" });
+	const ack = C.applySummaryAck(accepted.state, { messageId: "m-final", role: "assistant", text: "All verified; goal complete.", toolCalls: [], isFinal: true, stopReason: "stop", completionId: first.state.completion.completionId, attemptId: "a1", runId: "run-1" });
 	assert.equal(ack.ok, true, ack.ok ? "" : ack.reason);
 	assert.equal(C.shouldCloseRootT0(ack.state), true);
 });
@@ -482,7 +482,7 @@ test("case 3: only the bound final assistant text acks; tool calls, progress, ca
 		assert.equal(C.isSummaryAckFor(waiting, candidate), false, JSON.stringify(candidate));
 		assert.equal(C.applySummaryAck(waiting, candidate).ok, false);
 	}
-	const ack = C.applySummaryAck(waiting, { ...base, role: "assistant", text: "All verified; goal complete.", toolCalls: [], isFinal: true });
+	const ack = C.applySummaryAck(waiting, { ...base, role: "assistant", text: "All verified; goal complete.", toolCalls: [], isFinal: true, stopReason: "stop" });
 	assert.equal(ack.ok, true);
 });
 
@@ -491,7 +491,7 @@ test("case 3: restart recovery queries the host by attemptId and never duplicate
 	const req = C.requestSummary(state, { attemptId: "a1", runId: "run-1", now: AT });
 	const waiting = C.hostAccepted(req.state, { attemptId: "a1", runId: "run-1" }).state;
 	// Host already produced the final message: recovery acks, does not resend.
-	const recovered = C.recoverSummaryAttempt(waiting, { attemptId: "a1", hostStatus: "completed", finalMessage: { messageId: "m-final", role: "assistant", text: "All verified.", toolCalls: [], isFinal: true, completionId: req.state.completion.completionId, attemptId: "a1", runId: "run-1" }, now: AT });
+	const recovered = C.recoverSummaryAttempt(waiting, { attemptId: "a1", hostStatus: "completed", finalMessage: { messageId: "m-final", role: "assistant", text: "All verified.", toolCalls: [], isFinal: true, stopReason: "stop", completionId: req.state.completion.completionId, attemptId: "a1", runId: "run-1" }, now: AT });
 	assert.equal(recovered.action, "ack");
 	assert.equal(recovered.state.completion.summaryState, "acked");
 	// Unknown host state after a timeout waits; it does not resend blindly.

@@ -173,6 +173,10 @@ test("ownerConfirmationValid: only delivered, post-delivery, applied, explicit, 
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ state: "withdrawn" })), false);
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "好" })), false);
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "继续" })), false);
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "需要确认吗？" })), false, "an interrogative asks whether to confirm; it never confirms");
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "是否按这个计划开始？" })), false);
+	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "Should I confirm the plan?" })), false);
+	assert.equal(P.isExplicitConfirmation(ownerEvent({ text: "确认，按这个计划开始" })), true, "affirmative statement still confirms");
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ text: "开始 smart todo" })), false);
 	assert.equal(P.ownerConfirmationValid(proposal(), confirmation(), ownerEvent({ kind: "ui", text: "" })), true, "UI confirm event is explicit");
 });

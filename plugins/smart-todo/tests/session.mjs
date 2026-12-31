@@ -52,7 +52,7 @@ async function complete(_model, context) {
   const user = context.messages[0].content;
   const question = questionOf(user);
   if (question) questions.push(question);
-  const kind = system.includes("Maintain the requirements ledger") ? "ledger" : question ? question.type : "other";
+  const kind = system.includes("Maintain the requirements ledger") ? "ledger" : system.includes("review the initial plan") ? "plan" : question ? question.type : "other";
   const output = await answer(kind, user, {});
   return { role: "assistant", content: [{ type: "text", text: typeof output === "string" ? output : JSON.stringify(output) }], api: "stub", provider: "stub", model: "judge", usage, stopReason: "stop", timestamp: Date.now() };
 }
@@ -151,7 +151,7 @@ await runOnboarding({
   phases: [{ title: "Inspect the board", purpose: "Know whether the board can run the detector", acceptance: "The detector runs on the Jetson" }],
   requirements: [{ text: "The detector runs on the Jetson", quote: "run on the Jetson" }],
 });
-await runOnboarding({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" });
+await runOnboarding({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" });
 await runOnboarding({ op: "goal_propose" });
 await action.handler("confirm 确认，按这个计划开始", runner.createContext());
 assert.equal(judged.filter(j => j.kind === "ledger").length, 0, "no goal-time ledger seed under onboarding");
@@ -199,7 +199,7 @@ assert.ok(existsSync(traceFile), traceFile);
 const trace = readFileSync(traceFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
 // The single calls and the events (a judgement finished, a verdict applied) are lines;
 // each focused question is its own file under the judgement's id.
-assert.deepEqual(trace.filter(t => !t.event).map(t => t.kind), ["ledger"]);
+assert.deepEqual(trace.filter(t => !t.event).map(t => t.kind), ["plan", "ledger"], "draft plan review (judge) runs before the first ledger call");
 assert.ok(trace.filter(t => !t.event).every(t => t.model === "stub/judge" && typeof t.user === "string" && t.attempts.length === 1 && t.tier === "fast"), "the prompt ledger call runs on the fast tier");
 assert.equal(trace.filter(t => t.event === "judgement").length, 2);
 const judgementDirs = readdirSync(join(process.env.SMART_TODO_TRACE_DIR, session.sessionId));

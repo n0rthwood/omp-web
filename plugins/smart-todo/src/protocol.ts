@@ -467,6 +467,12 @@ export function isExplicitConfirmation(event: OwnerEvent): boolean {
 	if (event.kind === "ui") return true;
 	const text = (event.text ?? "").trim();
 	if (text === "" || VAGUE_CONFIRM_RE.test(text)) return false;
+	// A question is never a confirmation: interrogatives ("需要确认吗？",
+	// "是否按这个计划开始？", "Should I confirm?") ask whether to confirm,
+	// they do not confirm. Only an affirmative imperative/statement counts.
+	if (/[?？]\s*$/.test(text) || /[?？]/.test(text) || /吗\s*$/.test(text)) return false;
+	if (/^(是否|是不是|要不要|能不能|可不可以|需要|应该|shall|should|do you want|is it (ok|okay)|confirm\?)/i.test(text)) return false;
+	if (/(需要|是否|是不是|要不要|能不能|可不可以|应该|要).{0,14}(确认|同意|初始化|批准|开始|吗)/.test(text) && /吗/.test(text)) return false;
 	const match = EXPLICIT_CONFIRM_RE.exec(text);
 	if (!match) return false;
 	// A confirm word negated in the preceding window is ambiguous/refusal.
@@ -615,6 +621,14 @@ export interface SmartTodoGoalReview {
 	draftVersion: number;
 	reviewedAt: string;
 	note?: string;
+	/** Independent reviewer provenance: "judge" only when an independent
+	 *  review result was supplied; "agent" marks a self-asserted record. */
+	reviewedBy?: "judge" | "agent";
+	/** Control/input dependencies the review was bound to at review time. */
+	controlVersion?: number;
+	inputWatermark?: number;
+	/** Independent review evidence (verdict id / judge result id) when supplied. */
+	reviewEvidence?: string;
 }
 
 export interface SmartTodoGoalDraft {

@@ -3,6 +3,27 @@ import test from "node:test";
 import { started, tick } from "./fixture.mjs";
 import { buildBrief, findMarker, htmlToText, isIncomplete, parseEnvelopes, parseReport, REPORT_HEADINGS, taskItems } from "../src/dispatch.ts";
 import { judgeQueue } from "../src/judge-queue.ts";
+import { createSmartTodo, settingsFor } from "./fixture.mjs";
+
+test("registered tool schema: add kind accepts task/subgoal, view uses lookupKind (SHOULD-FIX 23)", async () => {
+  let registered;
+  const pi = {
+    on() {}, registerTool(t) { registered = t; }, registerCommand() {},
+    getActiveTools: () => [], setActiveTools: async () => {},
+    appendEntry() {}, sendMessage() {}, events: { on: () => () => {} },
+  };
+  createSmartTodo({ deps: { loadSettings: async () => settingsFor({ user: {} }) } })(pi);
+  const props = registered.parameters.properties;
+  const kindValues = new Set((props.kind.anyOf ?? []).flatMap((branch) => branch.enum ?? []));
+  for (const value of ["subgoal", "task", "requirement", "node", "report", "verdict", "thread", "history", "deliverable", "stop", "plan"]) {
+    assert.ok(kindValues.has(value), `registered kind schema accepts ${value}`);
+  }
+  assert.deepEqual(props.lookupKind.enum, ["requirement", "node", "report", "verdict", "thread", "history"]);
+  const allows = (value) => (props.kind.anyOf ?? []).some((branch) => branch.enum?.includes(value));
+  assert.equal(allows("task"), true);
+  assert.equal(allows("subgoal"), true);
+  assert.equal(allows("nonsense"), false);
+});
 
 const EN_REPORT = `Work log that precedes the report.
 
@@ -428,11 +449,15 @@ test("ask is never blocked: the question is filed, the dialog's answer closes it
     content: [{ type: "text", text: "choice: Jetson first, but keep x86 as a fallback" }] });
   await tick(12);
   state = f.state();
-  assert.equal(state.decisions[0].status, "resolved");
+  // Ask answers are append-only first: the dialog answer is recorded on
+  // the thread and deferred to the thread judge — it never resolves the
+  // decision directly (a refusal/explanation must not unlock work).
+  assert.equal(state.decisions[0].status, "waiting_agent");
   assert.equal(state.decisions[0].answer, "choice: Jetson first, but keep x86 as a fallback");
-  assert.equal(state.decisions[0].resolution.by, "owner");
-  assert.equal(state.decisions[0].resolution.text, "choice: Jetson first, but keep x86 as a fallback");
-  assert.deepEqual(state.decisions[0].thread.at(-1), { seq: state.decisions[0].thread.at(-1).seq, role: "owner", text: "choice: Jetson first, but keep x86 as a fallback", messageId: `d1:${state.decisions[0].thread.at(-1).seq}`, createdAt: "" });
+  assert.equal(state.decisions[0].resolution, undefined);
+  const ownerEntry = [...state.decisions[0].thread].reverse().find((m) => m.role === "owner");
+  assert.equal(ownerEntry?.text, "choice: Jetson first, but keep x86 as a fallback");
+  assert.ok(ownerEntry?.inputEventId, "ask answer carries a recorded owner input id");
   assert.deepEqual(state.requirements.map(r => [r.text, r.quote, r.origin]), [["Ship the Jetson port", "Ship the Jetson port", "owner"], ["Keep x86 as the fallback", "keep x86 as a fallback", "judge"]], "seeded plan requirement first, then the ledger judge's addition");
   const asked = f.calls.find(c => c.kind === "ledger" && c.user.includes("Owner's answer"));
   assert.match(asked.user, /Question the agent asked the owner/);

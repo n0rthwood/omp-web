@@ -121,3 +121,29 @@ test("command: /smart-todo btw runs the fast tier and files a side-track answer,
 	assert.equal(draft.goalText, "How warm does the Jetson get under load?");
 	assert.equal(draft.status, "draft_grounding");
 });
+
+test("BTW promote persists source identity and pauses the old goal; cancel leaves it paused but resumable (BLOCKER 18)", async () => {
+	const f = await started({
+		judge: (kind) => (kind === "btw" ? { reasoning: "from the question", answer: "It peaks at 62 C." } : undefined),
+	}, "Ship the Jetson port", [
+		{ ref: "port", title: "Port the detector", kind: "subgoal", purpose: "Run on Jetson", whyHere: "Phase 1" },
+	]);
+	await f.slash("btw How warm does the Jetson get under load?");
+	await tick(20);
+	await f.slash("promote b1");
+	const promoted = f.state();
+	assert.equal(promoted.control.mode, "paused_by_owner", "old goal paused on promotion");
+	assert.equal(promoted.goalChangePending, true);
+	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+	assert.equal(draft.btwSourceId, "b1");
+	assert.equal(draft.replacedGoalId, promoted.goalId);
+	assert.equal(draft.status, "draft_grounding");
+	const cancel = await f.slash("cancel");
+	await tick(2);
+	const cancelled = f.state();
+	assert.equal(cancelled.goalChangePending, false, "cancel clears goalChangePending");
+	assert.equal(cancelled.control.mode, "paused_by_owner", "old goal stays paused after cancel");
+	// Explicit resume works: the paused old goal is resumable.
+	await f.prompt("继续");
+	assert.equal(f.state().control.mode, "active", "old goal is explicitly resumable after BTW cancel");
+});

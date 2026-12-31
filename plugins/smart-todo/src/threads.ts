@@ -388,8 +388,14 @@ export interface ResolveDecisionInput {
 	/** explicit_authorization: an OwnerAuthorization id. */
 	authorizationId?: string;
 	/** The concrete action being authorized (exact match against the
-	 *  authorization's action/scope — never a prefix). */
+	 *  authorization's action/scope — never a prefix). Required for
+	 *  explicit_authorization: an absent action never matches. */
 	action?: string;
+	/** Exact target the authorization must be bound to. When the decision
+	 *  carries a requirement/node binding, the authorization target must
+	 *  match that binding canonically (bare id, `node:<id>`,
+	 *  `requirement:<id>` or the decision id). */
+	target?: string;
 	/** Required for explicit_authorization: the authorization must be
 	 *  active, exactly scoped, and bound to sourceOwnerMessageId. */
 	authorizations?: readonly OwnerAuthorization[];
@@ -426,9 +432,27 @@ function validateResolution(decision: SmartTodoOwnerDecision, input: ResolveDeci
 			if (input.authorizations === undefined) {
 				throw new TypeError("explicit_authorization requires the authorization store to validate the authorization");
 			}
+			if ((input.action ?? "").trim() === "") {
+				throw new TypeError("explicit_authorization requires an exact action (absent action never matches)");
+			}
 			const auth = input.authorizations.find((a) => a.id === authId);
 			if (!auth || !authorizationActive([...input.authorizations], authId, input.action)) {
 				throw new TypeError("explicit_authorization authorization is not active (revoked, expired, judge-sourced or out of scope)");
+			}
+			if (input.target !== undefined && input.target.trim() !== "" && input.target !== auth.target) {
+				throw new TypeError("explicit_authorization target does not match the authorization target exactly");
+			}
+			// A decision bound to a requirement/node may only be released by
+			// an authorization targeting exactly that requirement/node.
+			if (decision.requirementId || decision.nodeId) {
+				const canonical = new Set([
+					decision.id,
+					...(decision.requirementId ? [decision.requirementId, `requirement:${decision.requirementId}`] : []),
+					...(decision.nodeId ? [decision.nodeId, `node:${decision.nodeId}`] : []),
+				]);
+				if (!canonical.has(auth.target)) {
+					throw new TypeError(`explicit_authorization target ${auth.target || "(empty)"} does not match decision binding ${[...canonical].join(" / ")}`);
+				}
 			}
 			if (auth.ownerMessageId !== ownerId) {
 				throw new TypeError("authorization is not bound to the cited owner message");
@@ -512,8 +536,8 @@ export function shouldTriggerThreadJudge(decision: SmartTodoOwnerDecision, event
 }
 
 export type ThreadJudgeOutput =
-	| { type: "satisfied"; text: string; reasoning: string; evidence?: string; sourceOwnerMessageId?: string; authorizationId?: string; action?: string }
-	| { type: "resolved"; text: string; reasoning: string; evidence?: string; sourceOwnerMessageId?: string; authorizationId?: string; action?: string }
+	| { type: "satisfied"; text: string; reasoning: string; evidence?: string; sourceOwnerMessageId?: string; authorizationId?: string; action?: string; target?: string }
+	| { type: "resolved"; text: string; reasoning: string; evidence?: string; sourceOwnerMessageId?: string; authorizationId?: string; action?: string; target?: string }
 	| { type: "needs_agent"; text: string; reasoning: string; evidence?: string; nodeId?: string; taskId?: string }
 	| { type: "needs_owner"; text: string; reasoning: string }
 	| { type: "authorization"; text: string; reasoning: string; authorizationId: string };
@@ -556,6 +580,7 @@ export function applyThreadJudgeOutput(
 				sourceOwnerMessageId: output.sourceOwnerMessageId,
 				authorizationId: output.authorizationId,
 				action: output.action,
+				target: output.target ?? (decision.requirementId ? `requirement:${decision.requirementId}` : decision.nodeId ? `node:${decision.nodeId}` : undefined),
 				authorizations,
 				seq,
 				now,
@@ -609,6 +634,9 @@ export interface ObligationClaim {
 	by: "owner" | "agent" | "judge";
 	messageId?: string;
 	authorizationId?: string;
+	/** Exact action/target the claim must be bound to (when supplied). */
+	action?: string;
+	target?: string;
 	evidence?: string;
 	/** Thread seq of the evidence/agent claim. Evidence pre-dating a
 	 *  later owner counter-report is refuted (d7: the earlier HTTP-200
@@ -642,7 +670,9 @@ function claimSatisfies(decision: SmartTodoOwnerDecision, claim: ObligationClaim
 			if (authId === "") return false;
 			if (authorizations !== undefined) {
 				const auth = authorizations.find((a) => a.id === authId);
-				if (!auth || !authorizationActive([...authorizations], authId)) return false;
+				if (!auth || !authorizationActive([...authorizations], authId, claim.action)) return false;
+				if (claim.action !== undefined && claim.action !== "" && claim.action !== auth.action && !auth.scope.includes(claim.action)) return false;
+				if (claim.target !== undefined && claim.target !== "" && claim.target !== auth.target) return false;
 				const source = findThreadMessage(decision, auth.ownerMessageId);
 				if (source === undefined || source.role !== "owner") return false;
 			}

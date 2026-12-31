@@ -72,10 +72,34 @@ export async function POST(
 		if (!decision) {
 			return NextResponse.json({ error: `Unknown owner decision: ${parsed.decisionId}` }, { status: 404 });
 		}
+		// Scope BEFORE idempotency (BLOCKER 19): a duplicate delivery is
+		// only a duplicate for the exact branch/goal it was written
+		// against. A stale tab on a replacement goal gets a 409, never
+		// the previous goal's committed message.
+		const scope = stateScope(snapshotState);
+		if (parsed.branchId !== undefined && !scope.branchId) {
+			return NextResponse.json({ error: `branchId has no matching state identity for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "state carries no branch identity" } }, { status: 409 });
+		}
+		if (parsed.goalId !== undefined && !scope.goalId) {
+			return NextResponse.json({ error: `goalId has no matching state identity for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "state carries no goal identity" } }, { status: 409 });
+		}
+		if (scope.branchId !== undefined && parsed.branchId === undefined) {
+			return NextResponse.json({ error: `branchId is required for ${parsed.decisionId}: state is branch-scoped`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "missing branchId" } }, { status: 409 });
+		}
+		if (scope.goalId !== undefined && parsed.goalId === undefined) {
+			return NextResponse.json({ error: `goalId is required for ${parsed.decisionId}: state is goal-scoped`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "missing goalId" } }, { status: 409 });
+		}
+		if (parsed.branchId !== undefined && scope.branchId && scope.branchId !== parsed.branchId) {
+			return NextResponse.json({ error: `branchId mismatch for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "branchId mismatch", stateBranchId: scope.branchId } }, { status: 409 });
+		}
+		if (parsed.goalId !== undefined && scope.goalId && scope.goalId !== parsed.goalId) {
+			return NextResponse.json({ error: `goalId mismatch for ${parsed.decisionId}`, conflict: { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, reason: "goalId mismatch", stateGoalId: scope.goalId } }, { status: 409 });
+		}
 		const ownerMessageId = parsed.ownerMessageId ?? parsed.inputEventId;
-		// Idempotency first: a re-delivered inputEventId whose thread
-		// message is already committed returns that commit, even though
-		// the decision has since moved on to waiting_agent / resolved.
+		// Idempotency, scope-verified: a re-delivered inputEventId whose
+		// thread message is already committed returns that commit, even
+		// though the decision has since moved on to waiting_agent /
+		// resolved.
 		const committed = findCommittedAnswer(decision, parsed.inputEventId, ownerMessageId);
 		if (committed) {
 			const threadVersion = stateThreadVersion(snapshotState);
@@ -90,16 +114,6 @@ export async function POST(
 					...(threadVersion !== undefined ? { threadVersion } : {}),
 				},
 			});
-		}
-		// Scope is checked against every identity the state carries, so an
-		// old tab answering d1 at seq 0 on a replacement goal is a 409
-		// even when the thread seq coincidentally still matches.
-		const scope = stateScope(snapshotState);
-		if (parsed.branchId !== undefined && scope.branchId && scope.branchId !== parsed.branchId) {
-			return NextResponse.json({ error: `branchId mismatch for ${parsed.decisionId}` }, { status: 409 });
-		}
-		if (parsed.goalId !== undefined && scope.goalId && scope.goalId !== parsed.goalId) {
-			return NextResponse.json({ error: `goalId mismatch for ${parsed.decisionId}` }, { status: 409 });
 		}
 		if (!isAnswerableDecision(decision)) {
 			const status = decisionStatus(decision);
@@ -157,7 +171,11 @@ async function answerResponse(result: unknown, parsed: SmartTodoAnswerBody, file
 	}
 	if (host.committed === false) {
 		const message = typeof host.error === "string" && host.error ? host.error : `Smart TODO did not commit an answer for ${parsed.decisionId}`;
-		return NextResponse.json({ error: message }, { status: hostFailureStatus(message) });
+		const status = hostFailureStatus(message);
+		// Structured reducer conflict (BLOCKER 19): callers can tell a
+		// stale-scope / stale-seq conflict apart from a generic failure.
+		const conflict = status === 409 ? { decisionId: parsed.decisionId, inputEventId: parsed.inputEventId, ...(parsed.branchId ? { branchId: parsed.branchId } : {}), ...(parsed.goalId ? { goalId: parsed.goalId } : {}), ...(parsed.expectedThreadSeq !== undefined ? { expectedThreadSeq: parsed.expectedThreadSeq } : {}), reason: message } : undefined;
+		return NextResponse.json({ error: message, ...(conflict ? { conflict } : {}) }, { status });
 	}
 	const data: Record<string, unknown> = {
 		decisionId: parsed.decisionId,

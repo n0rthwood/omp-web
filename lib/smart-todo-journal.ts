@@ -14,9 +14,9 @@
 // separately, so a draft-only session (no committed state / t0 yet)
 // still renders.
 
-import { open, readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { open, stat } from "node:fs/promises";
+import { basename } from "node:path";
+import { readStoreForBranch } from "../plugins/smart-todo/src/store";
 
 const STATE = "smart-todo-state";
 const SWITCH = "smart-todo-switch";
@@ -69,19 +69,27 @@ export function emptyHistory(): SmartTodoHistory {
   return { verdicts: [], earlierVerdicts: [], archived: { completed: 0, dropped: 0 }, totals: { nodes: 0, verdicts: 0, decisions: 0, requirements: 0 } };
 }
 
-/** Durable-store snapshot for a session (best effort, non-throwing). */
-async function readStoreSnapshot(sessionId: string): Promise<{ verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; archived?: { completed: number; dropped: number } } | undefined> {
+/** Durable-store history for a session (best effort, non-throwing).
+ *  Delegates to the store's branch/goal-scoped reader, which replays
+ *  the checkpoint tail over the event log — `snapshot.json` alone is
+ *  never trusted (BLOCKER 20). With a branch named, only that
+ *  branch's history is returned; unscoped history is never combined
+ *  across branches. */
+function readStoreSnapshot(sessionId: string, branchId?: string): { verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; archived?: { completed: number; dropped: number } } | undefined {
   try {
-    const base = process.env.SMART_TODO_STORE_DIR?.trim() || join(homedir(), ".omp", "agent", "smart-todo");
-    const raw = await readFile(join(base, sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128), "snapshot.json"), "utf8");
-    const parsed = JSON.parse(raw) as { verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; state?: { nodes?: { archived?: { completed?: number; dropped?: number } }[] } };
-    if (!parsed || typeof parsed !== "object") return undefined;
+    const base = process.env.SMART_TODO_STORE_DIR?.trim() || undefined;
+    const stored = readStoreForBranch(sessionId, branchId ? { branchId } : {}, base);
+    if (!stored) return undefined;
     const archived = { completed: 0, dropped: 0 };
-    for (const node of parsed.state?.nodes ?? []) {
+    for (const node of stored.snapshot.state?.nodes ?? []) {
       archived.completed += node.archived?.completed ?? 0;
       archived.dropped += node.archived?.dropped ?? 0;
     }
-    return { verdicts: Array.isArray(parsed.verdicts) ? parsed.verdicts : undefined, totals: parsed.totals, archived };
+    return {
+      verdicts: stored.snapshot.verdicts as unknown[],
+      totals: { nodes: stored.snapshot.totals.nodes, verdicts: stored.snapshot.totals.verdicts, decisions: stored.snapshot.totals.decisions, requirements: stored.snapshot.totals.requirements },
+      archived,
+    };
   } catch {
     return undefined;
   }
@@ -140,6 +148,7 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   let spend: unknown;
   let dispatchSeen = false;
   let found = false;
+  let newestScoped = false;
   let wanted = new Set<string>();
   let history = 0;
   let historyBytes = 0;
@@ -195,6 +204,7 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
     } else if (type === STATE && isRecord(data) && Array.isArray(data.nodes)) {
       if (!found) {
         found = true;
+        newestScoped = smartTodoRecordBranchId(data) !== undefined;
         // A spend entry newer than the state carries the judge usage booked since.
         snapshot.state = spend !== undefined ? { ...data, spend } : data;
         if (timestamp) snapshot.updatedAt = timestamp;
@@ -210,17 +220,21 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
       }
       // Older entry: a verdict present here is at least this old, and one the
       // newest state has already trimmed is still judge history worth showing.
-      if (Array.isArray(data.verdicts)) {
-        for (const verdict of data.verdicts) {
-          if (!isRecord(verdict) || typeof verdict.id !== "string") continue;
-          // Complete history: every distinct verdict, never capped by the
-          // projection ring (which only bounds the live state).
-          if (!seenVerdicts.has(verdict.id)) seenVerdicts.set(verdict.id, verdict);
-          if (!wanted.has(verdict.id)) {
-            wanted.add(verdict.id);
-            snapshot.earlierVerdicts.push(verdict);
+      // When the caller asked for one branch and the newest state is
+      // scoped, unscoped older records may belong to another branch
+      // reusing local ids: do not merge their verdict history in.
+      const recordBranch = smartTodoRecordBranchId(data);
+      if (!(branchId && newestScoped && recordBranch === undefined)) {
+        if (Array.isArray(data.verdicts)) {
+          for (const verdict of data.verdicts) {
+            if (!isRecord(verdict) || typeof verdict.id !== "string") continue;
+            if (!seenVerdicts.has(verdict.id)) seenVerdicts.set(verdict.id, verdict);
+            if (!wanted.has(verdict.id)) {
+              wanted.add(verdict.id);
+              snapshot.earlierVerdicts.push(verdict);
+            }
+            if (timestamp) snapshot.verdictTimes[verdict.id] = timestamp;
           }
-          if (timestamp) snapshot.verdictTimes[verdict.id] = timestamp;
         }
       }
       if (Array.isArray(data.nodes)) for (const node of data.nodes) if (isRecord(node) && typeof node.id === "string") seenNodes.add(node.id);
@@ -256,7 +270,7 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   // Journal files are `<timestamp>_<sessionId>.jsonl`; the store is keyed by
   // the real session id (the UUID), not the timestamped filename.
   const sessionId = /_([0-9a-f-]{36})\.jsonl$/i.exec(basename(filePath))?.[1] ?? basename(filePath).replace(/\.jsonl$/i, "");
-  const stored = await readStoreSnapshot(sessionId);
+  const stored = readStoreSnapshot(sessionId, branchId);
   if (stored) {
     if (stored.verdicts?.length) {
       const known = new Set(snapshot.history.verdicts.map((v) => (isRecord(v) ? v.id : undefined)));

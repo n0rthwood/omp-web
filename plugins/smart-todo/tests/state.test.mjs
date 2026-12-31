@@ -315,6 +315,13 @@ test("invariant: the user and an owner-quoted ledger verdict can waive and modif
 	assert.equal(req(judged.state, "R1").text, "Switch to Jetson Orin NX");
 	assert.equal(req(judged.state, "R2").status, "waived");
 	assert.equal(judged.state.requirements.length, 2, "requirements are never deleted");
+	// A ledger waive persists a versioned owner-sourced waiver record and
+	// a matching verification — status alone is not a waiver.
+	assert.ok(req(judged.state, "R2").waiver, "ledger waive records a waiver");
+	assert.equal(req(judged.state, "R2").waiver.action, "waive");
+	assert.deepEqual(req(judged.state, "R2").waiver.scope, ["R2"]);
+	assert.equal(req(judged.state, "R2").waiver.version, judged.state.versions.requirementVersion);
+	assert.ok(judged.state.verifications.some((v) => v.requirementId === "R2" && v.status === "waived" && v.verifiedBy === "owner"));
 });
 
 test("invariant: an agent requirement needs a verbatim quote and a source kind", () => {
@@ -384,10 +391,12 @@ test("invariant: a plugin root completes only when nothing blocks completion", (
 	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "e" }), /cannot complete the goal: requirement R1 is not met/);
 	state = agent(state, { op: "req_met", id: "R1", evidence: "p95 12 ms", nodes: ["t1"] });
 	state = agent(state, { op: "verification", requirementId: "R1", kind: "deliverable", status: "verified", verifiedBy: "evidence", verifiedAt: "2026-12-30T00:00:00Z", validForGoalVersion: state.versions.goalVersion, validForEvidenceVersion: state.versions.evidenceVersion, requirementVersion: state.versions.requirementVersion, evidenceRefs: [{ id: "bench", kind: "artifact", locator: "p95 12 ms" }] });
-	// Root close needs an acked summary, or the explicit owner-ended exception.
+	// Root close needs an acked summary. A bare agent-supplied
+	// ownerEnded flag is never authority, and t0 cannot be dropped.
 	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "everything delivered" }), /summary is not acked/);
-	const closed = checked(agent(state, { op: "done", id: "t0", evidence: "everything delivered", ownerEnded: true }));
-	assert.equal(node(closed, "t0").status, "completed");
+	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "everything delivered", ownerEnded: true }), /summary is not acked/);
+	assert.throws(() => agent(state, { op: "done", id: "t0", evidence: "everything delivered", ownerEnded: true, ownerEventId: "evt-unrecorded" }), /summary is not acked/);
+	assert.throws(() => agent(state, { op: "drop", id: "t0", rationale: "done" }), /cannot drop the root/);
 });
 
 test("invariant: decide rejects without a reason, drops with the rationale, and accepts to pending", () => {
@@ -461,7 +470,15 @@ test("invariant: owner-check work is closed by the owner, not by the agent or th
 	state = agent(state, { op: "owner", question: "Is this footage good?", why: "Taste", nodeId: "t3" });
 	assert.throws(() => agent(state, { op: "req_met", id: "R3", evidence: "e", decisionId: "d1" }), /needs the owner's check/);
 	state = user(state, { op: "answer", id: "d1", answer: "yes" });
+	// A resolved decision alone never unlocks owner-check work: an active
+	// owner authorization targeting the exact node/requirement is required.
+	assert.throws(() => agent(state, { op: "done", id: "t3", evidence: "owner approved in d1" }), /needs the owner's check/);
+	state = user(state, { op: "authorization", action: "approve", target: "node:t3", scope: ["approve"], ownerMessageId: "m-owner-check", inputEventId: "evt-owner-check", source: "owner" });
 	state = checked(agent(state, { op: "done", id: "t3", evidence: "owner approved in d1" }));
+	// The node grant does not satisfy the requirement: it needs its own
+	// grant targeting R3.
+	assert.throws(() => agent(state, { op: "req_met", id: "R3", evidence: "owner approved", decisionId: "d1", nodes: ["t3"] }), /no active owner authorization/);
+	state = user(state, { op: "authorization", action: "approve", target: "requirement:R3", scope: ["approve"], ownerMessageId: "m-owner-check", inputEventId: "evt-owner-check", source: "owner" });
 	state = checked(agent(state, { op: "req_met", id: "R3", evidence: "owner approved", decisionId: "d1", nodes: ["t3"] }));
 	assert.equal(req(state, "R3").status, "met");
 	assert.equal(req(user(tree(), { op: "req_met", id: "R1", evidence: "owner says done" }), "R1").status, "met");
@@ -1258,4 +1275,25 @@ test("scenario: 'Jetson is 4.7x slower' cannot end the goal while the owner's pu
 	state = checked(syncGoal(state, { id: "goal-jetson", objective: "evaluate moving to Jetson", status: "complete" }));
 	assert.equal(node(state, "t0").status, "completed");
 	assert.ok(bytes(recap(state)) <= MAX_RECAP_BYTES);
+});
+
+test("obligation cap retires terminal records instead of refusing fresh judgements (BLOCKER 10)", () => {
+	let state = checked(agent(tree(), { op: "focus", id: "t1" }));
+	const deps = () => ({
+		kind: "committed", sessionId: state.sessionId ?? "s1", branchId: state.branchId ?? "b1",
+		goalId: state.goalId, goalVersion: state.versions.goalVersion, controlVersion: state.versions.controlVersion,
+		inputWatermark: state.versions.inputWatermark, requirementVersion: state.versions.requirementVersion,
+		evidenceVersion: state.versions.evidenceVersion, threadVersion: state.versions.threadVersion,
+		completionVersion: state.versions.completionVersion,
+	});
+	for (let i = 0; i < 64; i++) state = agent(state, { op: "obligation", action: "enqueue", kind: "stop", subjectId: "stop", judgementId: `j${i}`, dependencies: deps() });
+	assert.equal(state.obligations.length, 64);
+	const first = state.obligations[0].id;
+	state = agent(state, { op: "obligation", action: "start", id: first });
+	state = agent(state, { op: "obligation", action: "finish", id: first });
+	assert.equal(state.obligations.find((o) => o.id === first).status, "done");
+	state = agent(state, { op: "obligation", action: "enqueue", kind: "stop", subjectId: "stop", judgementId: "j65", dependencies: deps() });
+	assert.equal(state.obligations.length, 64, "terminal record retired, fresh enqueue accepted");
+	assert.equal(state.obligations.some((o) => o.id === first), false);
+	assert.ok(state.obligations.some((o) => o.judgementId === "j65"));
 });

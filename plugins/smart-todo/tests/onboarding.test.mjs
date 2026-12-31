@@ -343,6 +343,29 @@ test("case 0b: owner-evidence ops reject agent fabrication (answer/revise/cancel
 	const cancelledByAgent = P.goalCancel(ask.draft, {}, agentCtx(6, "t6"));
 	assert.equal(cancelledByAgent.ok, false);
 	assert.equal(cancelledByAgent.blocked, true);
+	// Owner-evidence ctx but invented clarification text: the answer must
+	// be grounded in the recorded owner event's text.
+	const invented = P.goalAnswer(ask.draft, { answers: [{ id: "q?", answer: "编造的答案", ownerMessageId: "om-invented" }] }, ownerCtx(7, "in-7", "真实回答：不包含"));
+	assert.equal(invented.ok, false, "clarification text not in the recorded owner event is rejected");
+});
+
+test("goal_review accept is bound to the original draft/version and carries control/input dependencies", () => {
+	let d = P.goalStart(null, { goalText: "g", draftId: "gdR" }, ownerCtx(1, "in-1", "启动")).draft;
+	d = P.goalGround(d, { facts: [FACT] }, agentCtx(2, "t2")).draft;
+	d = P.goalPlan(d, {
+		vision: { original: "g", successCriteria: ["s"], constraints: [] },
+		phases: [{ title: "t", purpose: "p", acceptance: "a" }],
+		requirements: [{ text: "s" }],
+	}, agentCtx(3, "t3")).draft;
+	const stale = P.goalReview(d, { verdict: "accept", reasoning: "sound", draftVersion: d.draftVersion + 1 }, agentCtx(4, "t4"));
+	assert.equal(stale.ok, false, "review for another draftVersion is stale");
+	const bound = P.goalReview(d, { verdict: "accept", reasoning: "sound", reviewer: "judge", reviewEvidence: "judge-verdict-1", controlVersion: 2, inputWatermark: 7 }, agentCtx(4, "t4"));
+	assert.ok(bound.ok, bound.error);
+	assert.equal(bound.draft.review.draftVersion, d.draftVersion);
+	assert.equal(bound.draft.review.reviewedBy, "judge");
+	assert.equal(bound.draft.review.controlVersion, 2);
+	assert.equal(bound.draft.review.inputWatermark, 7);
+	assert.equal(bound.draft.review.reviewEvidence, "judge-verdict-1");
 });
 
 // ---------------------------------------------------------------------------
@@ -603,6 +626,45 @@ test("transition guards: ops outside their phase are refused without state chang
 	assert.match(doubleStart.error, /进行中的草案/);
 	const badFact = P.goalGround(d, { facts: [{ claim: "c", source: "gossip", locator: "l" }] }, agentCtx(2, "t2"));
 	assert.equal(badFact.ok, false);
+});
+
+test("t7.2.28.2: goal_plan enqueues a plan judge; accept arrives as reviewer=judge with reviewEvidence", async () => {
+	const { fixture, tick, ownerInput } = await import("./fixture.mjs");
+	const f = fixture({
+		judge: (kind) => (kind === "plan" ? { reasoning: "structure is sound", verdict: "accept" } : undefined),
+	});
+	await f.emit("session_start");
+	const inputEventId = await ownerInput(f, "把以下作为 goal 启动 smart todo: Ship the Jetson port");
+	const start = await f.tool({ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: inputEventId, inputEventId });
+	assert.equal(start.isError, undefined, start.content[0].text);
+	await f.tool({ op: "goal_ground", facts: [{ claim: "Jetson present", source: "document", locator: "fixture" }] });
+	const planned = await f.tool({
+		op: "goal_plan",
+		vision: { original: "Ship the Jetson port", successCriteria: ["runs"], constraints: [] },
+		phases: [{ title: "Port", purpose: "Port it", acceptance: "runs" }],
+		requirements: [{ text: "runs", quote: "Ship the Jetson port" }],
+	});
+	assert.equal(planned.isError, undefined, planned.content[0].text);
+	await tick(12);
+	const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
+	assert.equal(draft.review?.status, "passed", "plan judge accepted the draft");
+	assert.equal(draft.review?.reviewedBy, "judge");
+	assert.ok(draft.review?.reviewEvidence?.startsWith("judge-plan:"), `reviewEvidence is judge-issued: ${draft.review?.reviewEvidence}`);
+	// Agent-asserted accept without independent evidence is rejected.
+	const f2 = fixture({ judge: (kind) => (kind === "plan" ? { reasoning: "sound", verdict: "accept" } : undefined) });
+	await f2.emit("session_start");
+	const id2 = await ownerInput(f2, "把以下作为 goal 启动 smart todo: Other goal");
+	await f2.tool({ op: "goal_start", goalText: "Other goal", ownerMessageId: id2, inputEventId: id2 });
+	await f2.tool({ op: "goal_ground", facts: [{ claim: "x", source: "document", locator: "fixture" }] });
+	await f2.tool({
+		op: "goal_plan",
+		vision: { original: "Other goal", successCriteria: ["done"], constraints: [] },
+		phases: [{ title: "Do", purpose: "Do it", acceptance: "done" }],
+		requirements: [{ text: "done", quote: "Other goal" }],
+	});
+	const self = await f2.tool({ op: "goal_review", verdict: "accept", reasoning: "I think it is fine" });
+	assert.equal(self.isError, true, "agent-asserted accept is rejected");
+	assert.match(self.content[0].text, /reviewer=judge/);
 });
 
 test("GOAL_ONBOARDING_RULES covers the frozen A.7 talking points", () => {

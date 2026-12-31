@@ -110,6 +110,15 @@ export function requireAnswerScope(parsed: SmartTodoAnswerBody, state: unknown):
 	if (!isV3) return;
 	if (!parsed.branchId) throw new SmartTodoAnswerValidationError("branchId is required for v3 answers", 400);
 	if (!parsed.goalId) throw new SmartTodoAnswerValidationError("goalId is required for v3 answers", 400);
+	if (parsed.expectedThreadSeq === undefined) throw new SmartTodoAnswerValidationError("expectedThreadSeq is required for v3 answers", 400);
+	// Fail closed: a scoped answer against a state that does not carry
+	// the same identity is a conflict, never a wildcard match.
+	const scope = stateScope(state);
+	if (!scope.branchId || !scope.goalId) {
+		throw new SmartTodoAnswerValidationError("state carries no branch/goal identity for a v3 answer", 409);
+	}
+	if (parsed.branchId !== scope.branchId) throw new SmartTodoAnswerValidationError(`branchId mismatch for v3 answer: state is ${scope.branchId}`, 409);
+	if (parsed.goalId !== scope.goalId) throw new SmartTodoAnswerValidationError(`goalId mismatch for v3 answer: state is ${scope.goalId}`, 409);
 }
 
 /** The decision in the newest journal state, or null when there is no
@@ -175,7 +184,10 @@ export function threadMessageIdFor(decisionId: string, seq: number): string {
 
 /** The thread message previously committed for this owner input, matched
  *  by the owner source identity recorded as thread `evidence` (the
- *  reducer stores `ownerMessageId` there). Null when not yet committed. */
+ *  reducer stores `ownerMessageId` there). Only owner-role thread
+ *  messages count (BLOCKER 19): an agent/judge message carrying the
+ *  same evidence string is not a committed owner answer. Null when
+ *  not yet committed. */
 export function findCommittedAnswer(
 	decision: Record<string, unknown>,
 	inputEventId: string,
@@ -183,6 +195,7 @@ export function findCommittedAnswer(
 ): { threadMessageId: string; threadMessageSeq: number; text: string } | null {
 	const keys = new Set([inputEventId, ...(ownerMessageId ? [ownerMessageId] : [])]);
 	for (const message of threadMessages(decision)) {
+		if (message.role !== undefined && message.role !== "owner") continue;
 		const evidence = typeof message.evidence === "string" ? message.evidence : undefined;
 		const inputEventId = typeof message.inputEventId === "string" ? message.inputEventId : undefined;
 		if (((evidence !== undefined && keys.has(evidence)) || (inputEventId !== undefined && keys.has(inputEventId)))

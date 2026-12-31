@@ -21,7 +21,7 @@ async function onboard(f, goalText = "Ship the Jetson port") {
 		requirements: [{ text: "Jetson port runs", quote: goalText }],
 	});
 	assert.equal(out.isError, undefined, out.content[0].text);
-	out = await f.tool({ op: "goal_review", verdict: "accept", reasoning: "plan is sound" });
+	out = await f.tool({ op: "goal_review", verdict: "accept", reasoning: "plan is sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" });
 	assert.equal(out.isError, undefined, out.content[0].text);
 	out = await f.tool({ op: "goal_propose" });
 	assert.equal(out.isError, undefined, out.content[0].text);
@@ -120,12 +120,24 @@ test("completion request -> ack -> t0 close; non-ack does not close", async () =
 	// A tool-carrying assistant message must not ack.
 	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "summary", systemPrompt: [] });
 	assert.equal(f.state().completion.summaryState, "waiting_ack");
-	await f.emit("message_end", { type: "message_end", message: { role: "assistant", id: "m-tool", content: [{ type: "toolCall", name: "bash" }] } });
+	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "toolCall", name: "bash" }] } });
+	await f.entries.push({ type: "message", id: "entry-tool", message: { role: "assistant", stopReason: "stop", content: [{ type: "toolCall", name: "bash" }] } });
+	await f.emit("agent_end", { messages: [] });
 	assert.equal(f.state().completion.summaryState, "waiting_ack");
-	// The bound final text acks and closes t0.
-	await f.emit("message_end", { type: "message_end", message: { role: "assistant", id: "m-final", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	// The bound final text acks only via its durable journal entry at a
+	// terminal agent_end (SDK messages carry no id/runId/isFinal).
+	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	assert.equal(f.state().completion.summaryState, "waiting_ack", "message_end alone never acks");
+	f.entries.push({ type: "message", id: "entry-final-1", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	await f.emit("agent_end", { messages: [] });
 	assert.equal(f.state().completion.summaryState, "acked");
+	assert.equal(f.state().completion.summaryMessageId, "entry-final-1");
 	assert.equal(f.state().nodes[0].status, "completed");
+	// Synthetic text with no journal entry cannot ack a new attempt.
+	const sentBefore = f.sent.filter((x) => x.payload.customType === "smart-todo:complete").length;
+	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	await f.emit("agent_end", { messages: [] });
+	assert.equal(f.sent.filter((x) => x.payload.customType === "smart-todo:complete").length, sentBefore);
 });
 
 test("report raw-first capture + by-id view", async () => {
@@ -157,7 +169,7 @@ test("goal_confirm: one state commit, draft_confirmed journaled, old goalHistory
 		{ op: "goal_start", goalText: "Ship the Jetson port", ownerMessageId: start2Id, inputEventId: start2Id },
 		{ op: "goal_ground", facts: [{ claim: "Jetson board present", source: "repo", locator: "boards/jetson" }], assumptions: [] },
 		{ op: "goal_plan", vision: { original: "Ship the Jetson port", successCriteria: ["Jetson port runs"], constraints: [] }, phases: [{ title: "Port", purpose: "Port the build", acceptance: "Jetson port runs" }], requirements: [{ text: "Jetson port runs", quote: "Ship the Jetson port" }] },
-		{ op: "goal_review", verdict: "accept", reasoning: "plan is sound" },
+		{ op: "goal_review", verdict: "accept", reasoning: "plan is sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" },
 		{ op: "goal_propose" },
 	];
 	for (const step of steps) {
@@ -225,7 +237,9 @@ test("native goal completion: payload recorded exactly once, only after ack", as
 	await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "All done." } });
 	assert.equal(completions().length, 0, "no payload before ack");
 	await f.emit("before_agent_start", { type: "before_agent_start", reason: "prompt", prompt: "summary", systemPrompt: [] });
-	await f.emit("message_end", { type: "message_end", message: { role: "assistant", id: "m-final", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	await f.emit("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	f.entries.push({ type: "message", id: "entry-native-final", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All verified. Goal complete." }] } });
+	await f.emit("agent_end", { messages: [] });
 	assert.equal(f.state().completion.summaryState, "acked");
 	assert.equal(completions().length, 1, "exactly one completion payload after ack");
 	const payload = completions()[0].data.payload;
@@ -378,6 +392,8 @@ test("B2: stop judgement pages through every due requirement beyond 24", async (
 	assert.equal(out, undefined);
 	const verified = new Set(f.state().verifications.filter((v) => v.status === "verified").map((v) => v.requirementId));
 	assert.equal(verified.size, f.state().requirements.length, `every due requirement must be verified, got ${[...verified].join(",")}`);
+	// After the final successful page the summary is requested immediately.
+	assert.ok(f.sent.some((s) => s.payload.customType === "smart-todo:complete"), "paginated final check requests the summary");
 });
 
 // ---------------------------------------------------------------------------
@@ -426,12 +442,31 @@ test("rebuild: host completed with a valid final text acks exactly that attempt"
 	assert.equal(f.state().completion.summaryMessageId, "m-final-host");
 });
 
+test("rebuild: crash before host acceptance recovers and re-dispatches the persisted attempt", async () => {
+	const f = await started({ querySummaryAttempt: () => "not_found" }, "Ship the Jetson port", [{ title: "Only task" }]);
+	await tick();
+	const base = f.state();
+	// The outgoing attempt was persisted by requestSummary BEFORE sending;
+	// the host never accepted it (crash before acceptance).
+	f.pi.appendEntry("smart-todo-state", {
+		...base, revision: base.revision + 1,
+		completion: { ...base.completion, summaryState: "requested", completionId: "completion-crash", completionVersion: base.completion.completionVersion + 1, attemptId: "att-crash", runId: "run-crash", attempts: 0, acknowledged: false, summaryFailed: false, requestedAt: "2026-12-30T10:00:00Z" },
+	});
+	const sentBefore = f.sent.filter((x) => x.payload.customType === "smart-todo:complete").length;
+	await f.emit("session_start");
+	assert.equal(f.state().completion.summaryState, "requested");
+	assert.equal(f.state().completion.attempts, 1);
+	assert.notEqual(f.state().completion.attemptId, "att-crash", "a fresh outgoing attempt is persisted");
+	assert.equal(f.sent.filter((x) => x.payload.customType === "smart-todo:complete").length, sentBefore + 1, "recovery actually resends, not just transitions");
+});
+
 test("rebuild: host completed without a deliverable final text resends once, bounded", async () => {
 	const { f } = await startedWithPendingAttempt(() => "completed");
 	await f.emit("session_start");
 	assert.equal(f.state().completion.summaryState, "requested", "completed without a valid ack must not wait forever");
 	assert.equal(f.state().completion.attempts, 1);
-	assert.equal(f.state().completion.attemptId, undefined);
+	assert.notEqual(f.state().completion.attemptId, "att-host", "recovery resend persists a fresh outgoing attempt");
+	assert.ok(f.sent.some((x) => x.payload.customType === "smart-todo:complete"), "recovery resend actually re-dispatches");
 });
 
 test("rebuild: host completed but final text is for another run does not ack", async () => {
@@ -495,4 +530,27 @@ test("B2: tight judge budget rejects calls without leaking reservations", async 
 	const out2 = await f.emit("session_stop", { last_assistant_message: { role: "assistant", content: "Stopping again." } });
 	assert.equal(typeof out2 === "undefined" || out2.continue === true, true);
 	assert.ok(f.state(), "state survives budget-rejected judge calls");
+});
+
+test("native onboarding: goal_updated draft keeps native id through owner confirm", async () => {
+	const f = fixture();
+	await f.emit("session_start");
+	await f.emit("goal_updated", { goal: { id: "g-native-9", objective: "Ship the native thing", status: "active" } });
+	assert.equal(draftOf(f)?.draftId, "gd-native-g-native-9", "native draft carries the native goal id");
+	assert.equal(draftOf(f)?.baseGoalId, "g-native-9");
+	assert.equal(f.state(), undefined, "no committed state before confirmation");
+	for (const step of [
+		{ op: "goal_ground", facts: [{ claim: "native goal present", source: "repo", locator: "goal" }], assumptions: [] },
+		{ op: "goal_plan", vision: { original: "Ship the native thing", successCriteria: ["native thing ships"], constraints: [] }, phases: [{ title: "Ship", purpose: "Ship it", acceptance: "native thing ships" }], requirements: [{ text: "native thing ships", quote: "Ship the native thing" }] },
+		{ op: "goal_review", verdict: "accept", reasoning: "sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" },
+		{ op: "goal_propose" },
+	]) {
+		const out = await f.tool(step);
+		assert.equal(out.isError, undefined, out.content[0].text);
+	}
+	await f.slash("confirm 确认，按这个计划开始");
+	const state = f.state();
+	assert.equal(state.goal.source, "native", "confirmed native draft commits a native goal, not plugin");
+	assert.equal(state.goal.nativeGoalId, "g-native-9");
+	assert.equal(state.goalId, "g-native-9");
 });

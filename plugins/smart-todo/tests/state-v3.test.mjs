@@ -363,7 +363,7 @@ test("input op accepts an explicit action:\"append\" (and still rejects other ac
 	assert.equal(state.inputs.length, 0, "input does not mutate its input");
 	const omitted = agent(state, { op: "input", eventId: "in-omitted", text: "x", state: "queued", arrivedAt: "t" });
 	assert.equal(omitted.inputs.at(-1).eventId, "in-omitted");
-	assert.throws(() => agent(state, { op: "input", action: "replace", eventId: "in-x", text: "x", state: "applied", arrivedAt: "t" }), /must be append or withdraw/);
+	assert.throws(() => agent(state, { op: "input", action: "replace", eventId: "in-x", text: "x", state: "applied", arrivedAt: "t" }), /must be append, withdraw or apply/);
 	const withdrawn = agent(appended, { op: "input", action: "withdraw", eventId: "in-append" });
 	assert.equal(withdrawn.inputs.at(-1).state, "withdrawn");
 });
@@ -623,10 +623,12 @@ test("bare met claims block completion and root close needs ack or ownerEnded", 
 test("answer validates branch/goal scope when provided and accepts 10000-char owner answers", () => {
 	const base = agent(seed(), { op: "owner", question: "Buy?", why: "w" });
 	const state = { ...structuredClone(base), branchId: "b1", goalId: "goal-1" };
-	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "buy", branchId: "b-other", inputEventId: "e-scope" }, LIMITS, "user"), /does not match current branch/);
-	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "buy", goalId: "goal-other", inputEventId: "e-scope" }, LIMITS, "user"), /does not match current goal/);
+	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "buy", branchId: "b-other", goalId: "goal-1", inputEventId: "e-scope" }, LIMITS, "user"), /does not match current branch/);
+	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "buy", branchId: "b1", goalId: "goal-other", inputEventId: "e-scope" }, LIMITS, "user"), /does not match current goal/);
 	const long = "x".repeat(10000);
 	const answered = mutate(state, { op: "answer", id: "d1", answer: long, branchId: "b1", goalId: "goal-1", inputEventId: "e-long" }, LIMITS, "user");
-	assert.equal(answered.decisions[0].thread.at(-1).text.length, 10000, "owner answer stored untruncated");
-	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "x".repeat(10001), inputEventId: "e-toolong" }, LIMITS, "user"), /exceeds 10000 chars/);
+	assert.ok(answered.decisions[0].thread.at(-1).text.length <= 4000, "live thread keeps a bounded projection");
+	assert.equal(answered.decisions[0].thread.at(-1).truncated, true, "projection marks truncation");
+	assert.equal(answered.decisions[0].thread.at(-1).fullTextRef, "e-long", "full authoritative text is referenced, not duplicated");
+	assert.throws(() => mutate(state, { op: "answer", id: "d1", answer: "x".repeat(10001), branchId: "b1", goalId: "goal-1", inputEventId: "e-toolong" }, LIMITS, "user"), /exceeds 10000 chars/);
 });

@@ -196,7 +196,7 @@ export async function confirmDraft(f, goal = "Ship the Jetson port", items) {
     phases,
     requirements: [{ text: goal, quote: goal }],
   }, "goal_plan");
-  await must({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" }, "goal_review");
+  await must({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" }, "goal_review");
   await must({ op: "goal_propose" }, "goal_propose");
   const draft = f.entries.filter((e) => e.customType === "smart-todo-onboarding").at(-1)?.data.draft;
   if (!draft?.proposal) throw new Error("goal_propose did not deliver a proposal");

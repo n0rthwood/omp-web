@@ -156,7 +156,7 @@ async function start() {
     ],
     requirements: [{ text: "Make the probe run", quote: "Make the probe run" }],
   });
-  await run({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound" });
+  await run({ op: "goal_review", verdict: "accept", reasoning: "fixture plan is sound", reviewer: "judge", reviewEvidence: "fixture-plan-review" });
   await run({ op: "goal_propose" });
   await action.handler("confirm 确认，按这个计划开始", session.extensionRunner.createContext());
   current = session;

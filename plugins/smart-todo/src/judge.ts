@@ -807,6 +807,10 @@ const DECISION: Shape = {
 	why: { type: "string", max: 400, required: true },
 	options: { type: "strings", max: 200, maxItems: 6, required: true },
 	recommendation: { type: "string", max: 300 },
+	// Source identity for mixed verdicts: a decision bound to a specific
+	// requirement/node dedupes by that binding, not by question text.
+	requirementId: { type: "id" },
+	nodeId: { type: "id" },
 };
 const QUOTE: Field = { type: "string", max: 400, required: true, verbatim: true };
 
@@ -820,12 +824,17 @@ const LISTS: Record<Exclude<JudgeKind, FocusedKind>, Record<string, { shape: Sha
 			shape: { id: { type: "id", required: true, known: "drop" }, text: { type: "string", max: 300, required: true }, quote: QUOTE },
 			maxItems: 12,
 		},
-		waive: { shape: { id: { type: "id", required: true, known: "drop" }, quote: QUOTE }, maxItems: 12 },
+		waive: { shape: { id: { type: "id", required: true, known: "drop" }, quote: QUOTE, inputEventId: { type: "id" }, ownerMessageId: { type: "id" } }, maxItems: 12 },
 		answers: {
 			shape: {
 				decisionId: { type: "id", required: true, known: "drop" },
 				answer: { type: "string", max: 400, required: true },
 				quote: QUOTE,
+				// Trusted owner input identity (supplied by the scheduler when
+				// the job is created; the state reducer only accepts answers
+				// bound to a recorded applied input event).
+				inputEventId: { type: "id" },
+				ownerMessageId: { type: "id" },
 			},
 			maxItems: 12,
 		},

@@ -69,7 +69,7 @@ function toWaitingAck(state, { attemptId = "a1", runId = "run-1", via } = {}) {
 
 const finalText = (over = {}) => ({
 	messageId: "m-final-1", role: "assistant", text: "All verified; no open risks. Goal complete.",
-	toolCalls: [], isFinal: true, ...over,
+	toolCalls: [], isFinal: true, stopReason: "stop", ...over,
 });
 
 // ---------------------------------------------------------------------------
@@ -89,7 +89,7 @@ test("case 1: request once, host binds the attempt, the final text acks, t0 may 
 	assert.equal(request.state.completion.summaryState, "requested");
 	assert.equal(request.state.completion.completionVersion, state.versions.completionVersion + 1);
 	assert.equal(request.state.completion.completionId, `completion-${state.versions.completionVersion + 1}`);
-	assert.equal(request.state.completion.attemptId, undefined, "dispatch is not yet host-bound");
+	assert.equal(request.state.completion.attemptId, "a1", "outgoing attempt is persisted before sending");
 	assert.equal(request.state.completion.requestedAt, "2026-12-30T10:00:00Z");
 	assert.equal(request.delivery, "smart-todo:complete");
 	assert.equal(request.attemptId, "a1");
@@ -286,6 +286,9 @@ test("case 3: tool calls, progress, cancel, failure and non-final messages never
 		emptyText: finalText({ ...bound, text: "   " }),
 		ownerRole: finalText({ ...bound, role: "owner" }),
 		noMessageId: finalText({ ...bound, messageId: "" }),
+		noFinality: finalText({ ...bound, isFinal: undefined, stopReason: undefined }),
+		noStopReason: finalText({ ...bound, stopReason: undefined }),
+		noRunId: finalText({ ...bound, runId: undefined }),
 	};
 	for (const [label, candidate] of Object.entries(refusals)) {
 		assert.equal(isSummaryAckFor(state, candidate), false, `${label} must not ack`);

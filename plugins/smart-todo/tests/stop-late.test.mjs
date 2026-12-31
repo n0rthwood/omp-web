@@ -194,19 +194,23 @@ test("budget: settled for the owner → a late gap is shown and stored, never re
 	assert.deepEqual(f.state().decisions.map((d) => d.status), ["waiting_owner"]);
 });
 
-test("budget: no late resume after a newer human message, nor while a run is active", async () => {
+test("budget: stale late results are audit-only — no resume, no node, no decision", async () => {
 	for (const interrupt of ["human", "run"]) {
 		const held = Promise.withResolvers();
 		const f = await session({ answers: { M7: () => held.promise } });
 		assert.equal(await budgetOut(f), undefined);
 		await settle(f);
+		const verdictsBefore = stopVerdicts(f).length;
 		if (interrupt === "human") await f.emit("message_end", { message: { role: "user", content: "Actually, look at the camera first." } });
 		else { f.setIdle(false); await f.emit("agent_start"); }
 		const before = f.sent.length;
 		held.resolve(GAP);
 		await tick(20);
 		assert.equal(resumes(f, before).length, 0, interrupt);
-		assert.equal(f.state().nodes.some((n) => n.title === "Compare the results on both boards"), true, "the finding itself is still on the map");
+		// BLOCKER 9: a late result superseded by newer input / a new run is
+		// audit-only — it must not create gaps or decisions on the map.
+		assert.equal(f.state().nodes.some((n) => n.title === "Compare the results on both boards"), false, interrupt);
+		assert.equal(stopVerdicts(f).length, verdictsBefore, interrupt);
 	}
 });
 
@@ -260,7 +264,7 @@ test("response time: what the main agent waited for is booked as blocking, per q
 	assert.equal(timing.judgement.n, 1);
 });
 
-test("a long ledger: one scope question on the fast list decides which requirements are checked; the newest request's are always checked", async () => {
+test("a long ledger: the final check is exhaustive — every due requirement is checked, no scope selection", async () => {
 	const texts = ["Run on the board", "Keep x86 working", "Reach thirty fps", "Report per-stage timings", "Use the release build", "Write the hand-off note"];
 	const later = { reasoning: "A new request.", add: [{ text: "Add a power measurement", quote: "measure the power" }], modify: [], waive: [], answers: [] };
 	const f = await started({
@@ -283,9 +287,10 @@ test("a long ledger: one scope question on the fast list decides which requireme
 	await f.emit("turn_start");
 	assert.equal(await f.emit("session_stop", stopEvent("All done.")), undefined);
 	const calls = asked(f);
-	assert.equal(calls.find((c) => c.q.key === "SCOPE").model.id, "fast");
-	assert.match(calls.find((c) => c.q.key === "SCOPE").user, /R8 \(from the newest request\): Add a power measurement/);
-	assert.deepEqual(calls.filter((c) => c.q.type === "requirement").map((c) => c.q.key).sort(), ["R3", "R8"], "the newest request's requirement and what the scope answer named");
+	// Exhaustive final check (BLOCKER 7): no scope question may omit older
+	// requirements — every open requirement gets its own check.
+	assert.equal(calls.some((c) => c.q.key === "SCOPE"), false);
+	assert.deepEqual(calls.filter((c) => c.q.type === "requirement").map((c) => c.q.key).sort(), open.sort(), "every due requirement is checked");
 	const verdict = stopVerdicts(f).at(-1);
-	assert.equal(verdict.findings.find((x) => x.question === "SCOPE").finding, `1 of ${open.length}`);
+	assert.equal(verdict.findings.some((x) => x.question === "SCOPE"), false);
 });

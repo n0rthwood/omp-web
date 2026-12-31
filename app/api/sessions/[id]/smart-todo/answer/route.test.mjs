@@ -85,7 +85,7 @@ function post(body) {
   });
 }
 
-const answer = (over = {}) => ({ decisionId: "d1", answer: "host A", inputEventId: "evt-1", branchId: "br-1", goalId: "g-1", ...over });
+const answer = (over = {}) => ({ decisionId: "d1", answer: "host A", inputEventId: "evt-1", expectedThreadSeq: 0, branchId: "br-1", goalId: "g-1", ...over });
 
 test("parseSmartTodoAnswerBody validates v3 fields", () => {
   assert.throws(() => parseSmartTodoAnswerBody(null), /JSON object/);
@@ -102,7 +102,8 @@ test("parseSmartTodoAnswerBody validates v3 fields", () => {
   assert.equal(parseSmartTodoAnswerBody(answer({ answer: "x".repeat(MAX_DECISION_ANSWER_CHARS) })).answer.length, MAX_DECISION_ANSWER_CHARS);
   const parsed = parseSmartTodoAnswerBody(answer({ expectedThreadSeq: 3, ownerMessageId: "m1", branchId: "b1", goalId: "g1" }));
   assert.deepEqual(parsed, { decisionId: "d1", answer: "host A", inputEventId: "evt-1", expectedThreadSeq: 3, ownerMessageId: "m1", branchId: "b1", goalId: "g1" });
-  assert.equal(parseSmartTodoAnswerBody(answer()).expectedThreadSeq, undefined);
+  assert.equal(parseSmartTodoAnswerBody({ decisionId: "d1", answer: "x", inputEventId: "e1" }).expectedThreadSeq, undefined, "expectedThreadSeq stays optional at parse level; v3 enforcement is in requireAnswerScope");
+  assert.equal(parseSmartTodoAnswerBody(answer()).expectedThreadSeq, 0);
 });
 
 test("decision helpers normalize v3 and legacy statuses", () => {
@@ -153,7 +154,7 @@ test("waiting_owner answer dispatches with inputEventId and returns the committe
     data: { decisionId: "d1", handled: true, inputEventId: "evt-1", threadMessageId: "d1:41", threadMessageSeq: 41, threadVersion: 6 },
   });
   assert.deepEqual(fixture.session.calls, [
-    { type: "smart_todo_answer", decisionId: "d1", answer: "host A", inputEventId: "evt-1", ownerMessageId: "evt-1", branchId: "br-1", goalId: "g-1" },
+    { type: "smart_todo_answer", decisionId: "d1", answer: "host A", inputEventId: "evt-1", ownerMessageId: "evt-1", expectedThreadSeq: 0, branchId: "br-1", goalId: "g-1" },
   ]);
 });
 

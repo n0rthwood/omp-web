@@ -211,6 +211,9 @@ export interface DecomposeOptions {
 	group?: number;
 	/** Audits to ask (default: all of `AUDITS`). */
 	audits?: readonly string[];
+	/** Final-check mode (BLOCKER 7): never scope-select; every requirement
+	 *  in the delivery is checked. The caller pages the due set. */
+	exhaustive?: boolean;
 }
 
 /** At most this many requirements get their own check in one judgement. */
@@ -225,10 +228,12 @@ function unique(requirements: readonly DeliveryRequirement[]): DeliveryRequireme
 	return requirements.filter((r) => typeof r?.id === "string" && r.id !== "" && !seen.has(r.id) && seen.add(r.id) !== undefined);
 }
 
-/** The scope question of a delivery, or undefined when the ledger is short enough to check in full. */
-export function scopeOf(delivery: Delivery, judgement: string): Question | undefined {
+/** The scope question of a delivery, or undefined when the ledger is short enough to check in full.
+ *  In exhaustive (final-check) mode there is never a scope question: every
+ *  requirement must be judged, so scope selection cannot omit older ones. */
+export function scopeOf(delivery: Delivery, judgement: string, exhaustive = false): Question | undefined {
 	const requirements = unique(delivery.requirements);
-	if (requirements.length <= SCOPE_ABOVE) return undefined;
+	if (exhaustive || requirements.length <= SCOPE_ABOVE) return undefined;
 	return {
 		key: "SCOPE", type: "scope", kind: "scope", tier: "fast", subject: "which requirements are due",
 		materials: { goal: delivery.goal, docs: delivery.docs, ids: requirements.map((r) => r.id), question: scopeQuestion(delivery, requirements, judgement), ...(delivery.language ? { language: delivery.language } : {}) },
@@ -241,8 +246,9 @@ export function scopeOf(delivery: Delivery, judgement: string): Question | undef
  * scope answer, the newest request alone (or the newest few when nothing is
  * marked). Recent ones first, capped at `MAX_REQUIREMENT_CHECKS`.
  */
-export function dueRequirements(delivery: Delivery, scope: { asked: boolean; ids?: readonly string[] }): DeliveryRequirement[] {
+export function dueRequirements(delivery: Delivery, scope: { asked: boolean; ids?: readonly string[] }, exhaustive = false): DeliveryRequirement[] {
 	const requirements = unique(delivery.requirements);
+	if (exhaustive) return requirements;
 	if (!scope.asked) return requirements.slice(0, MAX_REQUIREMENT_CHECKS);
 	const recent = requirements.filter((r) => r.recent);
 	const named = scope.ids ? requirements.filter((r) => !r.recent && scope.ids?.includes(r.id)) : [];
@@ -288,8 +294,8 @@ export function audits(delivery: Delivery, options: DecomposeOptions): Question[
  * ledger once the scope answer is in, and the owner-need question last.
  */
 export function decompose(delivery: Delivery, options: DecomposeOptions): Question[] {
-	const scope = scopeOf(delivery, options.judgement);
-	return [...(scope ? [scope] : requirementChecks(delivery, dueRequirements(delivery, { asked: false }), options)), ...audits(delivery, options)];
+	const scope = scopeOf(delivery, options.judgement, options.exhaustive === true);
+	return [...(scope ? [scope] : requirementChecks(delivery, dueRequirements(delivery, { asked: false }, options.exhaustive === true), options)), ...audits(delivery, options)];
 }
 
 export function ownerNeed(delivery: Delivery, items: readonly OpenItem[], judgement: string, round: number): Question {
@@ -369,6 +375,11 @@ export interface Judgement {
 	next?: string;
 	/** True when no method audit found a gap. */
 	methodOk: boolean;
+	/** False when any mandatory question failed, timed out or is still
+	 *  pending: the verdict is then PROVISIONAL (findings only) and must
+	 *  never authoritatively verify, complete an obligation or request a
+	 *  summary. A `done` verdict with `complete: false` is not complete. */
+	complete: boolean;
 }
 
 export const MAX_JUDGEMENT_GAPS = 12;
@@ -618,6 +629,7 @@ export function aggregate(input: AggregateInput): Judgement {
 
 	const more = Math.max(0, gaps.length - MAX_JUDGEMENT_GAPS);
 	gaps = gaps.slice(0, MAX_JUDGEMENT_GAPS);
+	const complete = failed.length === 0 && pending.length === 0;
 	const verdict = count.usable === 0 ? undefined : gaps.length > 0 ? "continue" : owner.length > 0 ? "owner" : "done";
 
 	const head = [
@@ -642,7 +654,7 @@ export function aggregate(input: AggregateInput): Judgement {
 
 	const first = gaps[0];
 	return {
-		id: input.id, ...(verdict ? { verdict } : {}), gaps, owner, satisfied, unmet: unmet.slice(0, 32), notJudged, findings, failed, pending, reasoning,
+		id: input.id, ...(verdict ? { verdict } : {}), gaps, owner, satisfied, unmet: unmet.slice(0, 32), notJudged, findings, failed, pending, reasoning, complete,
 		...(first ? { next: clip(`${first.title} — done when: ${first.acceptance}`, 600) } : owner.length > 0 && verdict === "owner" ? { next: clip(`Ask the owner: ${owner[0].question}`, 600) } : {}),
 		methodOk: count.auditGap === 0,
 	};
@@ -662,6 +674,9 @@ export function stopOutput(judgement: Judgement): Record<string, unknown> | unde
 	return {
 		verdict: judgement.verdict,
 		reasoning: judgement.reasoning,
+		complete: judgement.complete,
+		provisional: !judgement.complete,
+		methodOk: judgement.methodOk,
 		satisfied: judgement.satisfied,
 		unmet: judgement.unmet,
 		gaps: judgement.gaps,
@@ -722,6 +737,8 @@ export interface JudgementOptions {
 	audits?: readonly string[];
 	/** Ask the owner-need question over the gaps found (default true). */
 	ownerNeed?: boolean;
+	/** Final-check mode: no scope question; check every requirement. */
+	exhaustive?: boolean;
 	/**
 	 * After this long, classify the gaps found so far instead of waiting for
 	 * the last straggler: the synchronous stop check reads the aggregate at its
@@ -785,7 +802,7 @@ function pool(limit: number, warm: boolean) {
 export function startJudgement(delivery: Delivery, host: JudgementHost, options: JudgementOptions): JudgementRun {
 	const started = host.now();
 	const decomposition: DecomposeOptions = { judgement: options.id, ...(options.group !== undefined ? { group: options.group } : {}), ...(options.audits ? { audits: options.audits } : {}) };
-	const scope = scopeOf(delivery, options.id);
+	const scope = scopeOf(delivery, options.id, options.exhaustive === true);
 	const auditQuestions = audits(delivery, decomposition);
 	// Grows when the scope answer arrives: the requirement checks of a long ledger.
 	const questions: Question[] = [...(scope ? [scope] : []), ...auditQuestions];
@@ -879,7 +896,7 @@ export function startJudgement(delivery: Delivery, host: JudgementHost, options:
 				const named = answer?.state === "ok" && Array.isArray(answer.output?.in_scope) ? (answer.output.in_scope as unknown[]).filter((id): id is string => typeof id === "string") : undefined;
 				return checks(dueRequirements(delivery, { asked: true, ...(named ? { ids: named } : {}) }));
 			})
-			: checks(dueRequirements(delivery, { asked: false }));
+			: checks(dueRequirements(delivery, { asked: false }, options.exhaustive === true));
 		const stage1 = Promise.all([requirementsDone, ...auditQuestions.map(run)]);
 		let early: Promise<void> | undefined;
 		let timer: unknown;

@@ -181,7 +181,9 @@ test("no late resume after a newer human message, nor while a run is active", as
   a.held.resolve(LATE_CONTINUE);
   await tick(12);
   assert.equal(a.f.sent.slice(before).some(s => s.options?.triggerTurn), false);
-  assert.equal(a.f.state().nodes.some(n => n.title === "Profile the pipeline"), true, "the verdict itself is still applied");
+  // BLOCKER 9: a late verdict superseded by newer owner input is
+  // audit-only — it must not create the gap node on the map.
+  assert.equal(a.f.state().nodes.some(n => n.title === "Profile the pipeline"), false, "stale late verdict creates no node");
 
   const b = await timedOut([]);
   // Still streaming (no agent_end, not idle): never start a second run.
@@ -256,6 +258,24 @@ test("a waiting_agent decision does not block the deterministic stop; the agent'
   await f.emit("session_start");
   const out = await f.emit("session_stop", stopEvent("Stopping here."));
   assert.equal(out.continue, true, "waiting_agent is the agent's work, not an owner block");
+});
+
+test("paginated stop check is bounded per page: a hanging provider does not hold the stop hook (SHOULD-FIX 24)", async () => {
+  const held = Promise.withResolvers();
+  const f = await session(() => held.promise, { settings: { judgeTimeoutMs: 1000 } });
+  // 25 due requirements exceed the 24-per-page cap, so the stop hook
+  // pages; the first page's judge never settles.
+  for (let i = 0; i < 25; i++) {
+    const out = await f.tool({ op: "req_add", text: `Requirement ${i}`, quote: `req ${i}`, source: "goal" });
+    assert.equal(out.isError, undefined, out.content[0].text);
+  }
+  const pending = f.emit("session_stop", stopEvent("Stopping here."));
+  await tick();
+  assert.ok(f.fire((t) => t.delay === 1000) >= 1, "the per-page timeout timer fires");
+  const out = await pending;
+  assert.equal(out, undefined, "hook returns on the page timeout instead of hanging");
+  held.resolve({ verdict: "done", reasoning: "late", gaps: [], decisions: [] });
+  await tick(4);
 });
 
 test("the hook is inert unless the root is in progress, and an aborted settle pass changes nothing", async () => {

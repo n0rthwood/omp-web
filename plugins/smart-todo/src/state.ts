@@ -1603,7 +1603,7 @@ function runMutate(
 			const options = parseOptions(params.options, false);
 			const nodeId = params.nodeId === undefined ? undefined : requireNode(state, params.nodeId).id;
 			// Re-asking an open question is a no-op, not a second decision.
-			if (duplicateDecision(state, question)) return state;
+			if (duplicateDecision(state, question, nodeId !== undefined ? { nodeId } : undefined)) return state;
 			if (state.decisions.length >= MAX_DECISIONS) fail(`too many owner decisions (max ${MAX_DECISIONS})`);
 			const next = clone(state);
 			pushDecision(next, { question, why, options, recommendation, nodeId }, next.seq + 1);
@@ -1612,10 +1612,19 @@ function runMutate(
 		case "answer": {
 			rejectUnknown(params, ["op", "id", "answer", "ownerMessageId", "inputEventId", "expectedThreadSeq", "source", "deferResolution", "branchId", "goalId"]);
 			const id = checkString(params.id, "id", MAX_REF_CHARS, true);
-			// Atomic scope (A.5): when the caller binds branch/goal, they
-			// must match the state's current branch/goal.
-			if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId) fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
-			if (params.goalId !== undefined && state.goalId !== undefined && params.goalId !== state.goalId) fail(`answer goalId ${String(params.goalId)} does not match current goal ${state.goalId}`);
+		// Atomic scope (A.5), fail closed: a committed state that carries
+		// branch/goal identity requires the answer to carry the same
+		// identity; an answer carrying scope against a state that lacks
+		// it is rejected too (missing identity is never a wildcard).
+		if (params.branchId !== undefined && state.branchId === undefined) fail(`answer branchId ${String(params.branchId)} has no matching current branch: state carries no branch identity`);
+		if (params.goalId !== undefined && state.goalId === undefined) fail(`answer goalId ${String(params.goalId)} has no matching current goal: state carries no goal identity`);
+		if (state.branchId !== undefined && params.branchId === undefined) fail("answer branchId is required: current state is branch-scoped");
+		// goalId is auto-assigned on every init, so it only becomes a
+		// required scope marker once the state is branch-scoped
+		// (onboarding-confirmed identity).
+		if (state.branchId !== undefined && state.goalId !== undefined && params.goalId === undefined) fail("answer goalId is required: current state is goal-scoped");
+		if (params.branchId !== undefined && state.branchId !== undefined && params.branchId !== state.branchId) fail(`answer branchId ${String(params.branchId)} does not match current branch ${state.branchId}`);
+		if (params.goalId !== undefined && state.goalId !== undefined && params.goalId !== state.goalId) fail(`answer goalId ${String(params.goalId)} does not match current goal ${state.goalId}`);
 			const answer = checkString(params.answer, "answer", MAX_OWNER_ANSWER_CHARS, true);
 			const inputEventId = checkString(params.inputEventId, "inputEventId", 200, false);
 			const ownerMessageId = checkString(params.ownerMessageId, "ownerMessageId", 200, false);
@@ -1645,19 +1654,27 @@ function runMutate(
 			if (expectedThreadSeq !== undefined && expectedThreadSeq !== currentThreadSeq) {
 				fail(`stale expectedThreadSeq for ${id}: expected ${currentThreadSeq}`);
 			}
-			const next = clone(state);
-			const target = next.decisions.find((d) => d.id === id) as SmartTodoOwnerDecision;
-			const seq = next.seq + 1;
-			target.thread = [...target.thread, {
-				seq, role: "owner" as const, text: answer,
-				messageId: `${id}:${seq}`,
-				...(inputEventId !== undefined ? { evidence: inputEventId, inputEventId } : ownerMessageId !== undefined ? { evidence: ownerMessageId } : {}),
-				...(ownerMessageId !== undefined ? { sourceOwnerMessageId: ownerMessageId, ownerMessageId } : {}),
-				...(source !== undefined ? { source, via: source } : {}),
-				...(expectedThreadSeq !== undefined ? { expectedThreadSeq } : {}),
-				createdAt: "",
-			}];
-			target.answer = answer;
+		const next = clone(state);
+		const target = next.decisions.find((d) => d.id === id) as SmartTodoOwnerDecision;
+		const seq = next.seq + 1;
+		// Bounded working projection (BLOCKER 21): the live state is
+		// hard-capped at 48 KiB, so a 10k Chinese answer stored twice
+		// (thread + mirror) would overflow it. The thread/answer hold a
+		// 4000-char projection and the full authoritative text stays in
+		// the durable owner-input record (journal OWNER_INPUT entry /
+		// store owner_message), referenced by fullTextRef.
+		const projected = answer.length > 4000 ? clip(answer, 4000) : answer;
+		target.thread = [...target.thread, {
+			seq, role: "owner" as const, text: projected,
+			messageId: `${id}:${seq}`,
+			...(inputEventId !== undefined ? { evidence: inputEventId, inputEventId } : ownerMessageId !== undefined ? { evidence: ownerMessageId } : {}),
+			...(ownerMessageId !== undefined ? { sourceOwnerMessageId: ownerMessageId, ownerMessageId } : {}),
+			...(source !== undefined ? { source, via: source } : {}),
+			...(expectedThreadSeq !== undefined ? { expectedThreadSeq } : {}),
+			...(projected !== answer ? { truncated: true, fullTextRef: inputEventId ?? ownerMessageId } : {}),
+			createdAt: "",
+		}];
+		target.answer = projected;
 			if (params.deferResolution === true) {
 				target.status = "waiting_agent";
 			} else {
@@ -1805,7 +1822,7 @@ function requireNode(state: SmartTodoState, id: unknown): SmartTodoNode {
 
 function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op: string, origin: "agent" | "user"): SmartTodoState {
 	const fields: Record<string, string[]> = {
-		done: ["evidence", "ownerEnded"], drop: ["rationale", "evidence"], block: ["rationale"],
+		done: ["evidence", "ownerEnded", "ownerEventId"], drop: ["rationale", "evidence"], block: ["rationale"],
 		start: [], reopen: [], focus: [], note: ["text"],
 	};
 	rejectUnknown(params, ["op", "id", "priority", ...fields[op]]);
@@ -1860,16 +1877,23 @@ function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op:
 			if (openDescendants.length > 0) {
 				fail(`cannot complete ${node.id}: open descendants ${openDescendants.map((d) => `${d.id} (${d.status})`).join(", ")}`);
 			}
-			if (node.ownerCheck && origin === "agent" && !prev.decisions.some((d) => d.nodeId === node.id && decisionResolved(d))) {
+			if (node.ownerCheck && origin === "agent" && !prev.decisions.some((d) => d.nodeId === node.id && decisionResolved(d) && d.resolutionType !== "objective_evidence" && (d.resolutionType !== "explicit_authorization" || prev.authorizations.some((a) => a.status === "active" && a.source !== "judge" && (a.target === node.id || a.target === `node:${node.id}` || a.target === d.id))))) {
 				fail(`cannot complete ${node.id}: it needs the owner's check — prepare the material, file it with owner {nodeId: "${node.id}"} and wait for the answer`);
 			}
 			if (node.id === "t0") {
 				const blockers = completionBlockers(prev);
 				if (blockers.length > 0) fail(`cannot complete the goal: ${blockers.join("; ")}`);
 				// Root close needs acknowledged completion, except the
-				// explicit owner-ended exception (A.1).
-				if (prev.completion.summaryState !== "acked" && params.ownerEnded !== true) {
-					fail("cannot complete the goal: summary is not acked (complete the summary flow first, or pass ownerEnded:true for an explicit owner-ended goal)");
+				// authenticated owner-ended exception (A.1): only an
+				// owner-origin call citing a recorded APPLIED owner input
+				// event may use it. A bare agent-supplied ownerEnded flag
+				// is never authority.
+				if (prev.completion.summaryState !== "acked") {
+					const ownerEventId = typeof params.ownerEventId === "string" ? params.ownerEventId.trim() : "";
+					const recorded = ownerEventId ? prev.inputs.find((e) => e.eventId === ownerEventId && e.state === "applied") : undefined;
+					if (params.ownerEnded !== true || origin !== "user" || !recorded) {
+						fail("cannot complete the goal: summary is not acked (complete the summary flow first, or an owner must end the goal via a recorded owner input)");
+					}
 				}
 			}
 			target.status = "completed";
@@ -1878,6 +1902,10 @@ function mutateNodeOp(prev: SmartTodoState, params: Record<string, unknown>, op:
 			break;
 		}
 		case "drop": {
+			// The root is not a public drop target: dropping it would close
+			// the goal without completion authority. Native goals drop via
+			// the goal control; plugin goals close via acked completion.
+			if (node.id === "t0") fail("cannot drop the root: the goal closes only through acked completion or the native goal control");
 			if (node.status === "completed") fail(`cannot drop ${node.id}: node is completed (reopen it first)`);
 			if (params.evidence !== undefined) target.evidence = checkString(params.evidence, "evidence", MAX_EVIDENCE_CHARS, true);
 			if (node.status === "dropped") {
@@ -2003,11 +2031,29 @@ function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>
 				if (open.length > 0) fail(`requirement ${requirement.id} cannot be met while its nodes are open: ${open.join(", ")}`);
 			}
 			if (requirement.ownerCheck && origin === "agent") {
-				// Only the owner can judge it: the agent must cite the owner's answer.
+				// Only the owner can judge it: the agent must cite a resolved
+				// decision whose resolutionType is owner-backed AND, for an
+				// authorization decision, an active owner authorization
+				// targeting exactly this requirement. Any resolved decision
+				// (objective evidence, another requirement's grant, a refusal
+				// recorded as resolved) never suffices.
 				const decisionId = checkString(params.decisionId, "decisionId", MAX_REF_CHARS, false);
 				const decision = decisionId === undefined ? undefined : prev.decisions.find((d) => d.id === decisionId);
 				if (!decision || !decisionResolved(decision)) {
 					fail(`requirement ${requirement.id} needs the owner's check: file it with owner, then pass the answered decisionId`);
+				}
+				if (decision.requirementId !== undefined && decision.requirementId !== requirement.id) {
+					fail(`decision ${decision.id} is bound to requirement ${decision.requirementId}, not ${requirement.id}`);
+				}
+				if (decision.resolutionType === "objective_evidence") {
+					fail(`requirement ${requirement.id} needs the owner's check: objective_evidence resolution ${decision.id} is not an owner check`);
+				}
+				if (decision.resolutionType === "explicit_authorization") {
+					const targetOk = (t: string) => t === requirement.id || t === `requirement:${requirement.id}` || t === decision.id;
+					const grant = prev.authorizations.some((a) => a.status === "active" && a.source !== "judge" && targetOk(a.target) && (a.action.trim() !== "" || a.scope.length > 0));
+					if (!grant) {
+						fail(`requirement ${requirement.id} needs the owner's check: decision ${decision.id} has no active owner authorization targeting ${requirement.id}`);
+					}
 				}
 			}
 			requirement.status = "met";
@@ -2017,12 +2063,23 @@ function mutateRequirement(prev: SmartTodoState, params: Record<string, unknown>
 			break;
 		}
 		case "req_waive": {
-			rejectUnknown(params, ["op", "id", "reason"]);
+			rejectUnknown(params, ["op", "id", "reason", "ownerMessageId"]);
 			const requirement = requireRequirement(next, params.id);
 			const why = checkString(params.reason, "reason", MAX_EVIDENCE_CHARS, false);
-			requirement.status = "waived";
-			if (why !== undefined) requirement.evidence = why;
+			const sourceOwnerMessageId = checkString(params.ownerMessageId, "ownerMessageId", 200, false) ?? `owner-call:${requirement.id}`;
 			next.versions = bumpVersion(next.versions, "requirementVersion");
+			// A waive persists a versioned owner-sourced waiver record and a
+			// matching verification (verify.ts counts only such waivers).
+			const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [requirement.id], version: next.versions.requirementVersion };
+			requirement.status = "waived";
+			requirement.waiver = waiver;
+			if (why !== undefined) requirement.evidence = why;
+			next.verifications = [...next.verifications.filter((v) => v.requirementId !== requirement.id), {
+				requirementId: requirement.id, requirementVersion: waiver.version, kind: requirement.kind ?? "deliverable", status: "waived",
+				evidenceRefs: [{ id: sourceOwnerMessageId, kind: "owner_message", locator: sourceOwnerMessageId }],
+				counterEvidenceRefs: [], verifiedBy: "owner" as const, verifiedAt: "", waiver,
+				validForGoalVersion: next.versions.goalVersion, validForEvidenceVersion: next.versions.evidenceVersion,
+			}];
 			break;
 		}
 		case "req_edit": {
@@ -2166,7 +2223,8 @@ function mutateAuthorization(prev: SmartTodoState, params: Record<string, unknow
 		if (recordedInput && recordedInput.state !== "applied") fail("authorization input event is not applied");
 		if (origin !== "user" && !recordedInput) fail("authorization from a non-owner origin requires a recorded applied owner input event");
 	if (prev.authorizations.length >= MAX_AUTHORIZATIONS) fail(`too many authorizations (max ${MAX_AUTHORIZATIONS})`);
-	if (stringArrayParam(params, "scope").length === 0) fail("authorization requires a non-empty scope bound to the action and target");
+	const authScope = stringArrayParam(params, "scope");
+	if (authScope.length === 0) fail("authorization requires a non-empty scope bound to the action and target");
 	const next = clone(prev);
 	const seq = next.seq + 1;
 	const record: OwnerAuthorization = {
@@ -2212,7 +2270,7 @@ function mutateControl(prev: SmartTodoState, params: Record<string, unknown>, or
 
 function mutateInput(prev: SmartTodoState, params: Record<string, unknown>): SmartTodoState {
 	rejectUnknown(params, ["op", "action", "eventId", "text", "state", "messageId", "arrivedAt", "appliedAt"]);
-	const action = params.action === undefined || params.action === "append" ? "append" : params.action === "withdraw" ? "withdraw" : fail("input action must be append or withdraw");
+	const action = params.action === undefined || params.action === "append" ? "append" : params.action === "withdraw" ? "withdraw" : params.action === "apply" ? "apply" : fail("input action must be append, withdraw or apply");
 	const eventId = checkString(params.eventId, "eventId", 200, true);
 	const next = clone(prev);
 	if (action === "withdraw") {
@@ -2223,17 +2281,34 @@ function mutateInput(prev: SmartTodoState, params: Record<string, unknown>): Sma
 		next.versions = { ...next.versions, inputWatermark: next.inputs.filter((e) => e.state === "applied").reduce((max, e) => Math.max(max, e.seq), 0) };
 		return commit(next);
 	}
+	if (action === "apply") {
+		const target = next.inputs.find((e) => e.eventId === eventId);
+		if (!target) fail(`unknown input event id: ${eventId}`);
+		if (target.state === "withdrawn") fail(`input event ${eventId} is withdrawn and cannot be applied`);
+		if (target.state === "applied") return prev;
+		target.state = "applied";
+		target.appliedAt = isNonEmptyString(params.appliedAt) ? params.appliedAt as string : "";
+		next.versions = { ...next.versions, inputWatermark: Math.max(next.versions.inputWatermark, target.seq) };
+		if (next.cycle === undefined || next.cycle === null) next.cycle = nextCycleOnEvent(next.cycle ?? undefined, "owner_input", eventId);
+		return commit(next);
+	}
 	if (next.inputs.some((e) => e.eventId === eventId)) fail(`duplicate input event id: ${eventId}`);
 	if (next.inputs.length >= MAX_INPUTS) fail(`too many inputs (max ${MAX_INPUTS})`);
 	const state = ["queued", "applied", "withdrawn"].includes(params.state as string) ? params.state as SmartTodoInputEvent["state"] : fail("state must be queued, applied or withdrawn");
 	const seq = next.versions.inputSeq + 1;
 	next.versions = { ...next.versions, inputSeq: seq, inputWatermark: state === "applied" ? seq : next.versions.inputWatermark };
+	// Bounded working projection (BLOCKER 21): inputs longer than 4000
+	// chars are accepted, but the live record keeps a 4000-char
+	// projection with a fullTextRef; the full text is authoritative in
+	// the durable owner-input journal entry / store record.
+	const fullText = checkString(params.text, "text", 10000, true);
 	next.inputs.push({
-		eventId, seq, text: checkString(params.text, "text", 4000, true), state,
+		eventId, seq, text: fullText.length > 4000 ? clip(fullText, 4000) : fullText, state,
 		...(isNonEmptyString(params.messageId) && { messageId: params.messageId as string }),
 		arrivedAt: checkString(params.arrivedAt, "arrivedAt", 100, false) ?? "",
 		...(state === "applied" && { appliedAt: isNonEmptyString(params.appliedAt) ? params.appliedAt as string : "" }),
-	});
+		...(fullText.length > 4000 ? { fullTextRef: eventId, truncated: true } : {}),
+	} as SmartTodoInputEvent);
 	// A real applied owner input opens a new auto-advance cycle (A.4).
 	if (state === "applied") next.cycle = nextCycleOnEvent(next.cycle ?? undefined, "owner_input", eventId);
 	return commit(next);
@@ -2356,7 +2431,15 @@ function mutateObligation(prev: SmartTodoState, params: Record<string, unknown>)
 	const next = clone(prev);
 	if (action === "enqueue") {
 		const kind = JUDGEMENT_KINDS.includes(params.kind as string) ? params.kind as JudgementObligation["kind"] : fail("kind must be one of ledger, plan, triage, acceptance, stop, thread, owner_need");
-		if (prev.obligations.length >= MAX_OBLIGATIONS) fail(`too many judgement obligations (max ${MAX_OBLIGATIONS})`);
+		// Retire terminal obligations to durable history (the journal retains
+		// every transition) before refusing a new enqueue: done/stale/failed/
+		// timeout records are audit history, not live work, and must never
+		// permanently block fresh judgements at the cap.
+		while (next.obligations.length >= MAX_OBLIGATIONS) {
+			const terminalIndex = next.obligations.findIndex((o) => o.status === "done" || o.status === "stale" || o.status === "failed" || o.status === "timeout");
+			if (terminalIndex === -1) fail(`too many judgement obligations (max ${MAX_OBLIGATIONS})`);
+			next.obligations.splice(terminalIndex, 1);
+		}
 		const dependencies = parseDependencies(params.dependencies);
 		if (dependencies.kind === "committed") {
 			const required: Record<string, string[]> = {
@@ -2468,7 +2551,22 @@ function mutateOnboarding(prev: SmartTodoState, params: Record<string, unknown>,
 		// Atomic init: new goal/t0/requirements/tree in one reducer step.
 		const seq = next.seq + 1;
 		const goalText = draft.vision.original || draft.goalText;
-		next.goal = { source: "plugin", text: goalText };
+		// Native provenance: drafts adopted from a native goal carry its
+		// id in the draftId (`gd-native-<id>`, set by adoptNativeGoal and
+		// preserved through draft persistence/recovery). Confirming such
+		// a draft commits a NATIVE goal, not a plugin one, so completion
+		// can build the native-goal close for that exact goal.
+		const nativeGoalId = draft.draftId.startsWith("gd-native-") && draft.draftId.length > "gd-native-".length
+			? draft.draftId.slice("gd-native-".length) : undefined;
+		next.goal = nativeGoalId ? { source: "native", nativeGoalId, text: goalText } : { source: "plugin", text: goalText };
+		// Top-level session/branch identity for the confirmed goal
+		// (BLOCKER 19): answers and judgments scope against these,
+		// never against the goal text alone.
+		if (isNonEmptyString(confirmation.sessionId)) next.sessionId = confirmation.sessionId;
+		else if (isNonEmptyString(ownerEvent.sessionId)) next.sessionId = ownerEvent.sessionId;
+		if (isNonEmptyString(confirmation.branchId)) next.branchId = confirmation.branchId;
+		else if (isNonEmptyString(ownerEvent.branchId)) next.branchId = ownerEvent.branchId;
+		else if (draft.proposal?.branchId) next.branchId = draft.proposal.branchId;
 		// Never silently lose the goal being replaced: record it in history
 		// first when it is not already there, then record the new goal.
 		const history = [...next.goalHistory];
@@ -2481,10 +2579,14 @@ function mutateOnboarding(prev: SmartTodoState, params: Record<string, unknown>,
 		// The new goal gets its own identity: never reuse the replaced goal's
 		// id (or the draft's base goal) even if a draftId is reused.
 		const takenGoalIds = new Set([prev.goalId, draft.baseGoalId].filter((id): id is string => typeof id === "string" && id.length > 0));
+		if (nativeGoalId) {
+			next.goalId = nativeGoalId;
+		} else {
 		let newGoalId = `goal-${draft.draftId}`;
 		if (takenGoalIds.has(newGoalId)) newGoalId = `goal-${draft.draftId}-v${draft.draftVersion}`;
 		for (let n = 2; takenGoalIds.has(newGoalId); n += 1) newGoalId = `goal-${draft.draftId}-v${draft.draftVersion}-${n}`;
 		next.goalId = newGoalId;
+		}
 		next.mainline = { text: clip(goalText, MAX_MAINLINE_CHARS), seq };
 		next.nodes = [makeRoot(goalText, "user", seq, "in_progress")];
 		next.requirements = draft.plan.requirements.map((r, i) => ({
@@ -2519,26 +2621,37 @@ function mutateOnboarding(prev: SmartTodoState, params: Record<string, unknown>,
 }
 
 function mutateResolve(prev: SmartTodoState, params: Record<string, unknown>, origin: "agent" | "user" | "system" | "judge"): SmartTodoState {
-	rejectUnknown(params, ["op", "id", "text", "reasoning", "resolutionType", "by", "evidence", "authorizationId", "action"]);
+	rejectUnknown(params, ["op", "id", "text", "reasoning", "resolutionType", "by", "evidence", "authorizationId", "action", "target", "sourceOwnerMessageId"]);
 	const id = checkString(params.id, "id", MAX_REF_CHARS, true);
 	const decision = prev.decisions.find((d) => d.id === id);
 	if (!decision) fail(`unknown owner decision id: ${id}`);
 	if (decision.status !== "waiting_agent") fail(`owner decision ${id} is ${decision.status}, not waiting_agent`);
 	const by = params.by === "owner" || params.by === "judge" ? params.by : origin === "user" ? "owner" : "judge";
 	if (by === "owner" && origin !== "user") fail("only the owner can resolve a decision as the owner");
-	// Judge resolution needs backing evidence or an active authorization
-	// bound to the exact action; a bare decline/explanation never unlocks.
+	if (isNonEmptyString(params.resolutionType) && !RESOLUTION_TYPES.includes(params.resolutionType as string)) fail("resolutionType is invalid");
+	if (isNonEmptyString(params.resolutionType) && params.resolutionType !== decision.resolutionType) fail(`resolutionType ${String(params.resolutionType)} does not match decision ${id} (${decision.resolutionType})`);
+	// Judge resolution needs type-specific backing: objective evidence,
+	// an active authorization bound to the exact action AND target, or a
+	// real owner thread message for owner_action/subjective. Evidence
+	// alone never substitutes for an authorization.
 	if (by === "judge") {
 		const evidence = isNonEmptyString(params.evidence) ? params.evidence as string : undefined;
 		const authId = isNonEmptyString(params.authorizationId) ? params.authorizationId as string : undefined;
+		const canonical = new Set([decision.id, ...(decision.requirementId ? [decision.requirementId, `requirement:${decision.requirementId}`] : []), ...(decision.nodeId ? [decision.nodeId, `node:${decision.nodeId}`] : [])]);
+		const targetOk = (a: OwnerAuthorization) => (decision.requirementId || decision.nodeId || isNonEmptyString(params.target)) ? (isNonEmptyString(params.target) ? a.target === params.target : canonical.has(a.target)) : true;
 		const authOk = authId !== undefined && isNonEmptyString(params.action)
-			&& prev.authorizations.some((a) => a.id === authId && a.status === "active" && a.source !== "judge" && (a.action === params.action || a.scope.includes(params.action as string)));
-		if (!evidence && !authOk) fail("judge resolution requires backing evidence or an active authorization bound to the exact action");
+			&& prev.authorizations.some((a) => a.id === authId && a.status === "active" && a.source !== "judge" && (a.action === params.action || a.scope.includes(params.action as string)) && targetOk(a));
+		if (decision.resolutionType === "explicit_authorization") {
+			if (!authOk) fail("judge explicit_authorization resolution requires an active authorization bound to the exact action and target");
+		} else if (decision.resolutionType === "objective_evidence") {
+			if (!evidence) fail("judge objective_evidence resolution requires backing evidence");
+		} else if (!decision.thread.some((m) => m.role === "owner")) {
+			fail(`judge ${decision.resolutionType} resolution requires a real owner thread message`);
+		}
 	}
 	const next = clone(prev);
 	const target = next.decisions.find((d) => d.id === id) as SmartTodoOwnerDecision;
 	const seq = next.seq + 1;
-	if (RESOLUTION_TYPES.includes(params.resolutionType as string)) target.resolutionType = params.resolutionType as SmartTodoOwnerDecision["resolutionType"];
 	target.status = "resolved";
 	target.resolution = { by, text: checkString(params.text, "text", 1000, true), reasoning: checkString(params.reasoning, "reasoning", 1000, true), seq };
 	next.versions = bumpVersion(next.versions, "threadVersion");
@@ -2563,9 +2676,18 @@ function parseOptions(raw: unknown, lenient: boolean): string[] {
 	if (out.length > MAX_DECISION_OPTIONS) fail(`at most ${MAX_DECISION_OPTIONS} options`);
 	return out;
 }
-function duplicateDecision(state: SmartTodoState, question: string): SmartTodoOwnerDecision | undefined {
+function duplicateDecision(state: SmartTodoState, question: string, binding?: { requirementId?: string; nodeId?: string }): SmartTodoOwnerDecision | undefined {
+	// Mixed verdicts preserve source identity: a bound decision dedupes by
+	// intentKey (requirement/node), never by question text alone — two
+	// distinct requirements asked in similar words stay distinct, and the
+	// same binding re-asked in different words is one thread.
 	const key = normalizeKey(question);
-	return state.decisions.find((d) => decisionOpen(d) && normalizeKey(d.question) === key);
+	const hasBinding = (d: SmartTodoOwnerDecision) => d.requirementId !== undefined || d.nodeId !== undefined;
+	const bindingMatches = (d: SmartTodoOwnerDecision) => !!binding && (binding.requirementId !== undefined || binding.nodeId !== undefined) && d.requirementId === binding.requirementId && d.nodeId === binding.nodeId;
+	// IntentKey match first; question text matches only when the two
+	// bindings do not conflict (a different requirement/node asked in
+	// identical words is a different decision).
+	return state.decisions.find((d) => decisionOpen(d) && (bindingMatches(d) || (normalizeKey(d.question) === key && !(hasBinding(d) && binding && (binding.requirementId !== undefined || binding.nodeId !== undefined) && !bindingMatches(d)))));
 }
 function pushDecision(
 	next: SmartTodoState,
@@ -2757,10 +2879,12 @@ function fileDecision(ctx: VerdictContext, raw: unknown, label: string, nodeId?:
 		const why = lenientString(raw.why ?? fallback.why, "why", MAX_DECISION_WHY_CHARS, true);
 		const recommendation = lenientString(raw.recommendation, "recommendation", MAX_DECISION_QUESTION_CHARS, false);
 		const options = parseOptions(raw.options, true);
-		const duplicate = duplicateDecision(ctx.next, question);
+		const requirementId = isNonEmptyString(raw.requirementId) && ctx.next.requirements.some((r) => r.id === raw.requirementId) ? raw.requirementId : undefined;
+		const boundNodeId = isNonEmptyString(raw.nodeId) && findNode(ctx.next, raw.nodeId) ? raw.nodeId : nodeId;
+		const duplicate = duplicateDecision(ctx.next, question, { ...(requirementId ? { requirementId } : {}), ...(boundNodeId ? { nodeId: boundNodeId } : {}) });
 		if (duplicate) fail(`duplicate of open decision ${duplicate.id}`);
 		if (ctx.next.decisions.length >= MAX_DECISIONS) fail(`too many owner decisions (max ${MAX_DECISIONS})`);
-		const decision = pushDecision(ctx.next, { question, why, options, recommendation, nodeId }, ctx.seq);
+		const decision = pushDecision(ctx.next, { question, why, options, recommendation, ...(requirementId ? { requirementId } : {}), ...(boundNodeId ? { nodeId: boundNodeId } : {}) }, ctx.seq);
 		ctx.applied.push(`${label}: filed owner decision ${decision.id}`);
 		return decision.id;
 	} catch (error) {
@@ -3085,9 +3209,26 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 	}, byId);
 	each("waive", (raw, quote) => {
 		const target = requirement(raw);
-		target.status = "waived";
-		target.evidence = clip(`waived by the owner: ${quote}`, MAX_EVIDENCE_CHARS);
+		// Persist a versioned owner-sourced waiver record (verify.ts counts
+		// only such waivers) plus the matching verification, instead of
+		// flipping status alone. The owner source is the trusted input
+		// identity when supplied, else the verdict source ref, else the
+		// verbatim owner quote itself.
+		const cited = isNonEmptyString(raw.inputEventId) ? raw.inputEventId as string : isNonEmptyString(raw.ownerMessageId) ? raw.ownerMessageId as string : undefined;
+		const recorded = cited === undefined ? undefined : next.inputs.find((e) => e.eventId === cited || e.messageId === cited);
+		if (cited !== undefined && (!recorded || recorded.state !== "applied")) fail("ledger waive needs a recorded applied owner input event");
+		const sourceOwnerMessageId = recorded?.eventId ?? source.ref ?? `quote:${quote.slice(0, 80)}`;
 		next.versions = bumpVersion(next.versions, "requirementVersion");
+		const waiver: RequirementWaiver = { sourceOwnerMessageId, action: "waive", scope: [target.id], version: next.versions.requirementVersion };
+		target.status = "waived";
+		target.waiver = waiver;
+		target.evidence = clip(`waived by the owner: ${quote}`, MAX_EVIDENCE_CHARS);
+		next.verifications = [...next.verifications.filter((v) => v.requirementId !== target.id), {
+			requirementId: target.id, requirementVersion: waiver.version, kind: target.kind ?? "deliverable", status: "waived",
+			evidenceRefs: [{ id: sourceOwnerMessageId, kind: "owner_message", locator: sourceOwnerMessageId }],
+			counterEvidenceRefs: [], verifiedBy: "owner" as const, verifiedAt: "", waiver,
+			validForGoalVersion: next.versions.goalVersion, validForEvidenceVersion: next.versions.evidenceVersion,
+		}];
 		return "waived by the owner";
 	}, byId);
 	// Judge-supplied free text is never an owner answer: only an answer
@@ -3101,7 +3242,7 @@ function applyLedger(ctx: VerdictContext, output: Record<string, unknown>, sourc
 		const recorded = cited === undefined ? undefined : next.inputs.find((e) => e.eventId === cited || e.messageId === cited);
 		if (!recorded || recorded.state !== "applied") fail("ledger answer needs a recorded applied owner input event");
 		const answer = lenientString(raw.answer, "answer", MAX_OWNER_ANSWER_CHARS, true);
-		decision.thread = [...decision.thread, { seq, role: "owner" as const, text: answer, inputEventId: recorded.eventId, evidence: recorded.eventId, createdAt: "" }];
+		decision.thread = [...decision.thread, { seq, role: "owner" as const, text: answer, inputEventId: recorded.eventId, evidence: recorded.eventId, ...(recorded.messageId ? { ownerMessageId: recorded.messageId, sourceOwnerMessageId: recorded.messageId } : {}), createdAt: "" }];
 		decision.answer = answer;
 		decision.status = "waiting_agent";
 		next.versions = bumpVersion(next.versions, "threadVersion");

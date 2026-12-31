@@ -205,6 +205,21 @@ test("explicit_authorization: owner source message + bound active authorization;
 		sourceOwnerMessageId: "m-unknown",
 		seq: 5, now: NOW, authorizations: [auth],
 	}), TypeError, "cited owner message must exist in the thread");
+	// Absent action never matches, and a mismatched target never matches.
+	assert.throws(() => T.resolveDecision(d1, {
+		resolutionType: "explicit_authorization",
+		resolution: { by: "owner", text: "批准", reasoning: "owner approved" },
+		authorizationId: "a-1",
+		sourceOwnerMessageId: "m-yes",
+		seq: 5, now: NOW, authorizations: [auth],
+	}), TypeError, "explicit_authorization without an exact action never unlocks");
+	assert.throws(() => T.resolveDecision(d1, {
+		resolutionType: "explicit_authorization",
+		resolution: { by: "owner", text: "批准", reasoning: "owner approved" },
+		authorizationId: "a-1", action: "release_approval", target: "node:other",
+		sourceOwnerMessageId: "m-yes",
+		seq: 5, now: NOW, authorizations: [auth],
+	}), TypeError, "target mismatch never unlocks");
 	assert.throws(() => T.resolveDecision(d1, {
 		resolutionType: "explicit_authorization",
 		resolution: { by: "owner", text: "批准", reasoning: "owner approved" },
@@ -231,6 +246,7 @@ test("explicit_authorization: owner source message + bound active authorization;
 		resolutionType: "explicit_authorization",
 		resolution: { by: "owner", text: "批准上线", reasoning: "owner message m-yes explicitly approves release" },
 		authorizationId: "a-1",
+		action: "release_approval",
 		sourceOwnerMessageId: "m-yes",
 		seq: 5, now: NOW, authorizations: [auth],
 	});
@@ -245,6 +261,7 @@ test("explicit_authorization: owner source message + bound active authorization;
 		resolutionType: "explicit_authorization",
 		resolution: { by: "judge", text: "owner authorized in m-yes2", reasoning: "authorization a-2 detected, granted from owner message m-yes2" },
 		authorizationId: "a-2",
+		action: "release_approval",
 		sourceOwnerMessageId: "m-yes2",
 		seq: 5, now: NOW, authorizations: [auth2],
 	});
@@ -317,7 +334,7 @@ test("resolutionType must match the decision; a resolved decision is never reope
 	const resolved = T.resolveDecision(d1, {
 		resolutionType: "explicit_authorization",
 		resolution: { by: "owner", text: "批准", reasoning: "r" },
-		authorizationId: "a-1", sourceOwnerMessageId: "m-1",
+		authorizationId: "a-1", action: "release_approval", sourceOwnerMessageId: "m-1",
 		seq: 5, now: NOW, authorizations: [auth],
 	});
 	assert.throws(() => T.resolveDecision(resolved, {
@@ -353,7 +370,7 @@ test("a resolved decision never reopens: old question re-delivery and late answe
 	const resolved = T.resolveDecision(d1, {
 		resolutionType: "explicit_authorization",
 		resolution: { by: "owner", text: "批准", reasoning: "r" },
-		authorizationId: "a-1", sourceOwnerMessageId: "m-1",
+		authorizationId: "a-1", action: "release_approval", sourceOwnerMessageId: "m-1",
 		seq: 5, now: NOW, authorizations: [auth],
 	});
 	// Verbatim re-delivery of the decision's own question (replay of the old ask).
@@ -424,7 +441,7 @@ test("judge 'resolved' without backing degrades; judge cannot resolve approval o
 	const auth = T.createOwnerAuthorization({ role: "owner", messageId: "m-yes", inputEventId: "ev-yes", seq: 1, text: "同意上线" }, ["release_approval"], { id: "a-1" });
 	const ok = T.applyThreadJudgeOutput(withOwner, {
 		type: "resolved", text: "owner authorized", reasoning: "authorization a-1 from owner message m-yes",
-		authorizationId: "a-1", sourceOwnerMessageId: "m-yes",
+		authorizationId: "a-1", sourceOwnerMessageId: "m-yes", action: "release_approval",
 	}, 2, NOW, [auth]);
 	assert.equal(ok.status, "resolved");
 	const withStatement = ownerAppend(decision({ id: "d-b", resolutionType: "owner_action", question: "owner 登录了吗？" }), "已登录", { messageId: "m-in", inputEventId: "ev-in" }).decision;
@@ -677,11 +694,11 @@ test("d8/d9: duplicate confirmation is deduped by intentKey; explicit consent re
 	assert.equal(route.decision.id, "d8", "the FIRST open decision on the intent receives the answer; d9 is a duplicate");
 	// Consent resolves that question only, with a bound authorization.
 	const { decision: d8Answered, message } = ownerAppend(d8, "同意", { messageId: "m-d8-yes", inputEventId: "ev-consent" });
-	const auth = T.createOwnerAuthorization({ role: "owner", messageId: message.messageId, inputEventId: "ev-consent", seq: message.seq, text: "同意" }, ["approve_fix_plan"], { id: "a-d8" });
+	const auth = T.createOwnerAuthorization({ role: "owner", messageId: message.messageId, inputEventId: "ev-consent", seq: message.seq, text: "同意" }, ["approve_fix_plan"], { id: "a-d8", target: "requirement:R-fix" });
 	const d8Resolved = T.resolveDecision(d8Answered, {
 		resolutionType: "explicit_authorization",
 		resolution: { by: "owner", text: "同意修复方案", reasoning: "explicit consent m-d8-yes" },
-		authorizationId: "a-d8", sourceOwnerMessageId: message.messageId,
+		authorizationId: "a-d8", action: "approve_fix_plan", target: "requirement:R-fix", sourceOwnerMessageId: message.messageId,
 		seq: d8Answered.seq + 1, now: NOW, authorizations: [auth],
 	});
 	assert.equal(d8Resolved.status, "resolved");

@@ -103,6 +103,13 @@ export interface OnboardingOpParams {
 	// goal_review
 	verdict?: "accept" | "changes_requested" | "failed";
 	reasoning?: string;
+	reviewId?: string;
+	reviewer?: "judge" | "agent";
+	controlVersion?: number;
+	inputWatermark?: number;
+	reviewEvidence?: string;
+	draftId?: string;
+	draftVersion?: number;
 	// goal_propose
 	proposalId?: string;
 	messageId?: string;
@@ -409,6 +416,13 @@ export function goalAnswer(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 		if (!q) return failOp("goal_answer", ctx, prev, `未知问题 id：${a.id}`, true);
 		if (nonEmpty(q.answer)) return failOp("goal_answer", ctx, prev, `问题 ${a.id} 已有回答`, true);
 		if (!nonEmpty(a.answer) || !nonEmpty(a.ownerMessageId)) return failOp("goal_answer", ctx, prev, `问题 ${a.id} 的回答与 ownerMessageId 必填`, true);
+		// The recorded owner event is the only authority: the clarification
+		// text must be grounded in that event's text (not caller-invented),
+		// and the inner ownerMessageId must be a real id, not empty.
+		const ownerText = ctx.ownerEvent?.text ?? "";
+		if (ownerText.trim() !== "" && !(ownerText.includes(a.answer) || a.answer.includes(ownerText))) {
+			return failOp("goal_answer", ctx, prev, `问题 ${a.id} 的回答不在记录的 owner 事件中（ownerMessageId=${a.ownerMessageId}）`, true);
+		}
 		q.answer = a.answer;
 	}
 	const allAnswered = next.ownerQuestions.every((q) => nonEmpty(q.answer));
@@ -492,13 +506,21 @@ export function goalReview(prev: SmartTodoGoalDraft, params: OnboardingOpParams,
 	if (prev.status !== "draft_planning" && prev.status !== "draft_review") {
 		return failOp("goal_review", ctx, prev, `goal_review 只能在 draft_planning/draft_review 阶段（当前 ${prev.status}）`);
 	}
+	// Review is bound to the original draft/version: a result for another
+	// draftVersion (or carried review evidence for another draft) is stale.
+	if (params.draftId !== undefined && params.draftId !== prev.draftId) return failOp("goal_review", ctx, prev, "review draftId 与当前草案不一致", true);
+	if (params.draftVersion !== undefined && params.draftVersion !== prev.draftVersion) return failOp("goal_review", ctx, prev, "review draftVersion 已过期：只接受当前草案版本", true);
 	const review: SmartTodoGoalDraft["review"] = {
-		reviewId: `rev-${prev.draftId}-v${prev.draftVersion}`,
+		reviewId: nonEmpty(params.reviewId) ? params.reviewId! : `rev-${prev.draftId}-v${prev.draftVersion}`,
 		status: verdict === "accept" ? "passed" : verdict === "changes_requested" ? "changes_requested" : "failed",
 		draftId: prev.draftId,
 		draftVersion: prev.draftVersion,
 		reviewedAt: ctx.at,
 		...(nonEmpty(params.reasoning) ? { note: params.reasoning } : {}),
+		...(params.reviewer ? { reviewedBy: params.reviewer } : { reviewedBy: "agent" as const }),
+		...(typeof params.controlVersion === "number" ? { controlVersion: params.controlVersion } : {}),
+		...(typeof params.inputWatermark === "number" ? { inputWatermark: params.inputWatermark } : {}),
+		...(nonEmpty(params.reviewEvidence) ? { reviewEvidence: params.reviewEvidence } : {}),
 	};
 	const withReview: SmartTodoGoalDraft = { ...clone(prev), review, updatedAt: ctx.at };
 	if (verdict === "accept") {

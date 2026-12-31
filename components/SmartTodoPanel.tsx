@@ -70,9 +70,22 @@ function toPayload(value: unknown): Payload | null {
   const historyTotal = history && isRecord(history.totals) && typeof history.totals.verdicts === "number" ? history.totals.verdicts : undefined;
   // Draft-only journal: no committed state yet, but the newest onboarding
   // draft renders on its own (parseSmartTodoModel handles nodes-less input).
-  const state = value.state == null && isRecord(value.onboarding)
-    ? { nodes: [], onboarding: value.onboarding }
-    : value.state;
+  // A standalone draft NEWER than the committed state's onboarding wins
+  // for the draft section (merged over the committed state, which keeps
+  // the tree): an old committed state must not mask a fresh proposal.
+  const standaloneOnboarding = isRecord(value.onboarding) ? value.onboarding : undefined;
+  const stateOnboarding = isRecord(value.state) && isRecord((value.state as Record<string, unknown>).onboarding)
+    ? (value.state as Record<string, unknown>).onboarding as Record<string, unknown>
+    : undefined;
+  const standaloneNewer = standaloneOnboarding !== undefined
+    && (stateOnboarding === undefined
+      || typeof standaloneOnboarding.draftVersion === "number" && typeof stateOnboarding.draftVersion === "number" && standaloneOnboarding.draftVersion > stateOnboarding.draftVersion
+      || typeof standaloneOnboarding.updatedAt === "string" && typeof stateOnboarding.updatedAt === "string" && standaloneOnboarding.updatedAt > stateOnboarding.updatedAt);
+  const state = value.state == null && standaloneOnboarding
+    ? { nodes: [], onboarding: standaloneOnboarding }
+    : value.state != null && standaloneNewer && standaloneOnboarding
+      ? { ...(value.state as Record<string, unknown>), onboarding: standaloneOnboarding }
+      : value.state;
   return {
     state,
     running: Array.isArray(value.running) ? value.running.filter((id): id is string => typeof id === "string") : [],
@@ -636,7 +649,7 @@ export function OnboardingDraftView({ model, onPrefill }: { model: SmartTodoMode
         <button type="button" className="stodo-btn" data-primary="true" data-smart-todo-draft-confirm="true" disabled={!delivered} title={delivered ? undefined : t("smartTodo.onboarding.confirmNeedsDelivery")} onClick={() => onPrefill?.(`/smart-todo confirm ${draft.proposal?.proposalId ?? draft.draftId} v${draft.draftVersion} `)}>
           {t("smartTodo.onboarding.confirm")}
         </button>
-        <button type="button" className="stodo-btn" data-smart-todo-draft-revise="true" onClick={() => onPrefill?.(`/smart-todo goal_revise ${draft.draftId} v${draft.draftVersion} `)}>{t("smartTodo.onboarding.modify")}</button>
+        <button type="button" className="stodo-btn" data-smart-todo-draft-revise="true" onClick={() => onPrefill?.(`/smart-todo revise ${draft.draftId} v${draft.draftVersion} `)}>{t("smartTodo.onboarding.modify")}</button>
         <button type="button" className="stodo-btn" data-smart-todo-draft-cancel="true" onClick={() => onPrefill?.(`/smart-todo cancel ${draft.draftId} v${draft.draftVersion} `)}>{t("smartTodo.onboarding.cancel")}</button>
       </div>
       {!delivered && draft.proposal && <div className="stodo-dim" style={{ fontSize: 11 }}>{t("smartTodo.onboarding.waitingDelivery")}</div>}

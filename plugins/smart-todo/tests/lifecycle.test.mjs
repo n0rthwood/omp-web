@@ -43,8 +43,8 @@ test("real isolated AgentSession: disabled built-in is invisible; enabled, a too
     const result = JSON.parse(readFileSync(resultFile, "utf8"));
     assert.equal(result.providerCalls, 3, "the judge's gap, then the undecided node, then the cap");
     // The plan seeds R1; the first owner message updates the ledger (live#3).
-    assert.deepEqual(result.judged, ["ledger", "stop", "stop"]);
-    assert.equal(result.traceLines, 3, "one ledger call plus two judgement events");
+    assert.deepEqual(result.judged, ["plan", "ledger", "stop", "stop"], "draft plan review (judge) precedes the ledger seed");
+    assert.equal(result.traceLines, 4, "plan review plus one ledger call plus two judgement events");
   } finally {
     rmSync(home.home, { recursive: true, force: true });
     rmSync(home.cwd, { recursive: true, force: true });

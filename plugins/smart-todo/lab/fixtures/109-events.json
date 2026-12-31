@@ -15,7 +15,13 @@
     { "id": "R9", "text": "A watchdog shall be implemented to detect and restart profiles that encounter problems.", "quote": "要有watchdog 来发现并且重启出现问题的 Profile", "origin": "judge" },
     { "id": "R10", "text": "A mouse driver shall be implemented to simulate human clicks and scrolling, but only for Taobao and JD.com; Google, Cloudflare, and similar services that have issues should be resolved by a human logging in via VNC.", "quote": "要有鼠标驱动来模拟人类点击和滑动（仅针对淘宝和京东，不管谷歌和 cloudlfare 这种，这种出现问题应该让人类登录 VNC 来解决）", "origin": "judge" },
     { "id": "R11", "text": "The system shall support configuring a SOCKS5 proxy.", "quote": "要能设置 socks5 proxy", "origin": "judge" },
-    { "id": "R12", "text": "[Sanitized fixture: 12th ledger requirement flagged as an owner check by v23/v25–v27; exact wording is not preserved in the redacted evidence pack, so only its id and owner-check status are asserted.]", "quote": "[not preserved in the redacted evidence pack]", "origin": "judge", "ownerCheck": true }
+    { "id": "R12", "text": "[UNKNOWN: exact wording not preserved in the redacted evidence pack. Only id R12 and ownerCheck status are reconstructed facts; no extracted wording is asserted.]", "quote": "[not preserved in the redacted evidence pack]", "origin": "judge", "ownerCheck": true, "wordingPreserved": false, "evidenceClass": "unknown" }
+  ],
+  "unknowns": [
+    "R12 exact wording and quote (not preserved; only id + ownerCheck are asserted)",
+    "d1, d2, d3, d4 exact wording (paraphrase / numbering placeholders only)",
+    "v20, v21 findings (not preserved)",
+    "Whether any VNC delivery was usable (all deliveries record usable: unknown)"
   ],
   "events": [
     { "id": "e01", "at": "2026-12-30T16:43:52Z", "stateSeq": 1, "kind": "init" },
@@ -56,7 +62,7 @@
     { "id": "e15", "at": "2026-12-30T17:27:00Z", "kind": "decision_answered", "decisionId": "d5", "actor": "owner", "answer": "已登录，按原计划继续补测，不放弃场景" },
     { "id": "e17b", "at": "2026-12-30T17:35:00Z", "kind": "verdict", "verdict": { "id": "v20", "kind": "acceptance", "conclusion": "acceptance recorded before the 17:38 close", "reasoning": "v20 is a phase-1 replay anchor (§13); its findings are not preserved in the evidence pack." } },
     { "id": "e17c", "at": "2026-12-30T17:36:00Z", "kind": "verdict", "verdict": { "id": "v21", "kind": "acceptance", "conclusion": "acceptance recorded before the 17:38 close", "reasoning": "Intermediate acceptance verdict; findings not preserved in the evidence pack." } },
-    { "id": "e17d", "at": "2026-12-30T17:37:00Z", "kind": "verdict", "verdict": { "id": "v22", "kind": "acceptance", "conclusion": "R9: test method satisfied, product /resolve behaviour still failing", "reasoning": "v22 finding 'satisfied' cites a real simulated click (test-method constraint), while the t7 evidence R9 FAIL concerns the product /resolve navigating directly. The two must not be conflated." } },
+    { "id": "e17d", "at": "2026-12-30T17:37:00Z", "kind": "verdict", "verdict": { "id": "v22", "kind": "acceptance", "conclusion": "R9: test method satisfied, product /resolve behaviour still failing", "reasoning": "Two distinct facts, not to be conflated: (1) the simulated-click finding is about test METHOD for R9/R10, not about node t7; (2) node t7 serves R9 (watchdog restart) and its evidence was R9 FAIL on the product /resolve navigating directly. R9/t7 identity is watchdog-only; simulated-click evidence belongs to the method check." } },
     { "id": "e18", "at": "2026-12-30T17:38:55Z", "kind": "nodes_closed", "completed": ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t1.1", "t2.1", "t3.1", "t4.1", "t5.1", "t6.1", "t7.1", "t8.1", "t4.2"], "dropped": ["t6.2"] },
     { "id": "e19", "at": "2026-12-30T17:38:55Z", "kind": "progress", "closed": 18, "open": 0, "note": "Visible nodes only, t0 excluded; closed includes dropped. Does not imply requirements are satisfied." },
     { "id": "e20", "at": "2026-12-30T17:39:59Z", "kind": "tool_batch", "window": "17:39:45–17:39:59", "counts": { "smart_todo": 17 } },

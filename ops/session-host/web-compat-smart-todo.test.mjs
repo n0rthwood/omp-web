@@ -447,3 +447,73 @@ test("wait tool start/end surface host_wait_tool with elapsed", async (t) => {
   compat.handleOutboundFrame({ type: "tool_execution_start", toolCallId: "t2", toolName: "read" });
   assert.equal(frames.length, before);
 });
+
+test("wait generation: a stale end from a previous run does not delete the new entry (SHOULD-FIX 25)", async (t) => {
+  const { compat, frames } = makeCompat(t);
+  compat.handleOutboundType("agent_start");
+  compat.handleOutboundFrame({ type: "tool_execution_start", toolCallId: "t1", toolName: "wait" });
+  // New run generation reuses the same toolCallId.
+  compat.handleOutboundType("agent_start");
+  compat.handleOutboundFrame({ type: "tool_execution_start", toolCallId: "t1", toolName: "wait" });
+  const waiting = frames.filter((f) => f.type === "host_wait_tool" && f.status === "waiting");
+  assert.equal(waiting.length, 2);
+  assert.equal(waiting[1].runId, waiting[0].runId + 1);
+  // The old generation's end frame arrives late: FIFO consumes the
+  // OLDEST start (runId of the first wait), leaving the new entry.
+  compat.handleOutboundFrame({ type: "tool_execution_end", toolCallId: "t1", toolName: "wait" });
+  const firstEnded = frames.filter((f) => f.type === "host_wait_tool" && f.status === "ended");
+  assert.equal(firstEnded.length, 1);
+  assert.equal(firstEnded[0].runId, waiting[0].runId, "stale end is attributed to its own generation");
+  // The new generation's end is then reported against its own start.
+  compat.handleOutboundFrame({ type: "tool_execution_end", toolCallId: "t1", toolName: "wait" });
+  const ended = frames.filter((f) => f.type === "host_wait_tool" && f.status === "ended");
+  assert.equal(ended.length, 2);
+  assert.equal(ended[1].runId, waiting[1].runId);
+});
+
+test("smart_todo_complete_goal: paused/disabled goals rejected, explicit payload needs committed ack", async (t) => {
+  const payload = { goalId: "g-1", completionId: "completion-1", completionVersion: 1, attemptId: "att-1", summaryMessageId: "m-1", acknowledged: true, source: "smart-todo:completion-acked", idempotencyKey: "completeGoal:completion-1:att-1" };
+  const committed = { type: "custom", customType: "smart-todo-completion", data: { payload } };
+  let calls = 0;
+  const runtime = { completeGoalFromTool: async () => { calls++; return { id: "g-1" }; } };
+  const paused = makeCompat(t, { goalState: { enabled: false, mode: "active", goal: { id: "g-1", status: "paused" } }, goalRuntime: runtime, entries: [committed] });
+  paused.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c1", payload });
+  await until(() => paused.frames.some((f) => f.type === "response" && f.id === "c1"), "paused response");
+  assert.equal(calls, 0, "paused goal must not complete");
+  // Explicit payload without a committed journal ack is shape-only: reject.
+  const uncommitted = makeCompat(t, { goalState: { enabled: true, mode: "active", goal: { id: "g-1", status: "active" } }, goalRuntime: runtime, entries: [] });
+  uncommitted.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c2", payload });
+  await until(() => uncommitted.frames.some((f) => f.type === "response" && f.id === "c2"), "uncommitted response");
+  assert.equal(calls, 0, "uncommitted explicit payload must not complete");
+  // Committed + enabled active drains exactly once.
+  const good = makeCompat(t, { goalState: { enabled: true, mode: "active", goal: { id: "g-1", status: "active" } }, goalRuntime: runtime, entries: [committed] });
+  good.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c3", payload });
+  await until(() => good.frames.some((f) => f.type === "response" && f.id === "c3"), "committed response");
+  assert.equal(calls, 1);
+  good.compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "c4", payload });
+  await until(() => good.frames.some((f) => f.type === "response" && f.id === "c4"), "second response");
+  assert.equal(calls, 1, "second drain dedupes after success recorded");
+});
+
+test("smart_todo_complete_goal: concurrent drains serialize to one completeGoal call", async (t) => {
+  const payload = { goalId: "g-2", completionId: "completion-2", completionVersion: 1, attemptId: "att-2", acknowledged: true, source: "smart-todo:completion-acked", idempotencyKey: "completeGoal:completion-2:att-2" };
+  let calls = 0;
+  const runtime = { completeGoalFromTool: async () => { calls++; await Bun.sleep(20); return { id: "g-2" }; } };
+  const { compat, frames } = makeCompat(t, { goalState: { enabled: true, mode: "active", goal: { id: "g-2", status: "active" } }, goalRuntime: runtime, entries: [{ type: "custom", customType: "smart-todo-completion", data: { payload } }] });
+  compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "d1", payload });
+  compat.handleInboundFrame({ type: "smart_todo_complete_goal", id: "d2", payload });
+  await until(() => frames.filter((f) => f.type === "response" && (f.id === "d1" || f.id === "d2")).length === 2, "both drains respond");
+  assert.equal(calls, 1, "concurrent drains must not double-fire");
+});
+
+test("native continuation arbitration: agent_end pauses goal when Smart TODO blocks execution", async (t) => {
+  let pauses = 0;
+  const runtime = { pauseGoal: async () => { pauses++; return {}; } };
+  const blocked = makeCompat(t, { goalState: { enabled: true, mode: "active", goal: { id: "g-3", status: "active" } }, goalRuntime: runtime, entries: [{ type: "custom", customType: "smart-todo-state", data: { disabled: false, onboarding: { status: "draft_planning" }, control: { mode: "active" }, nodes: [{ id: "t0", status: "in_progress" }], completion: { summaryFailed: false } } }] });
+  blocked.compat.handleOutboundType("agent_end");
+  await until(() => pauses === 1, "goal paused by arbiter");
+  const allowed = makeCompat(t, { goalState: { enabled: true, mode: "active", goal: { id: "g-3", status: "active" } }, goalRuntime: runtime, entries: [{ type: "custom", customType: "smart-todo-state", data: { disabled: false, onboarding: null, control: { mode: "active" }, nodes: [{ id: "t0", status: "in_progress" }], completion: { summaryFailed: false } } }] });
+  allowed.compat.handleOutboundType("agent_end");
+  await Bun.sleep(10);
+  assert.equal(pauses, 1, "active Smart TODO state does not pause the goal");
+});
