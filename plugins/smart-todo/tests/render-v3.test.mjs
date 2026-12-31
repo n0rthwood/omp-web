@@ -181,22 +181,20 @@ test("ownerMessagesText keeps a single huge message whole and marks dropped ones
 // Report records in judge materials: preview vs full
 // ---------------------------------------------------------------------------
 
-test("reportTextForNode renders preview records with a marker and full records whole", () => {
+test("reportTextForNode renders the caller-supplied full report, else the bounded node summary (#220-1)", () => {
 	const base = tree();
-	const withPreview = patched(base, (s) => {
+	const fullText = reportTextForNode(base, "t1", "## Result\nthe whole report");
+	assert.match(fullText, /the whole report/, "full report text is rendered whole");
+	// The dead state.reports record fallback is gone: without a caller-supplied
+	// full report only the node's bounded summary renders, never record markers.
+	const summary = reportTextForNode(base, "t1");
+	assert.ok(summary.length > 0, "the bounded node summary renders");
+	assert.doesNotMatch(summary, /PREVIEW ONLY|raw report \(full, untruncated\)/, "no record markers without a record");
+	// A legacy-injected reports key no longer influences rendering.
+	const withLegacy = patched(base, (s) => {
 		s.reports = [{ reportId: "report-t1-1", nodeId: "t1", rawText: "## Result\nhead only", summary: null, fullAvailable: false, previewOnly: true, version: 1, createdAt: "t" }];
 	});
-	const previewText = reportTextForNode(withPreview, "t1");
-	assert.match(previewText, /PREVIEW ONLY/, "preview is marked");
-	assert.match(previewText, /Availability|preview/, "availability stated");
-	assert.doesNotMatch(previewText, /raw report \(full, untruncated\)/, "preview is not presented as full");
-
-	const withFull = patched(base, (s) => {
-		s.reports = [{ reportId: "report-t1-1", nodeId: "t1", rawText: "## Result\nthe whole report", summary: null, fullAvailable: true, previewOnly: false, version: 2, createdAt: "t" }];
-	});
-	const fullText = reportTextForNode(withFull, "t1");
-	assert.match(fullText, /raw report \(full, untruncated\)/);
-	assert.match(fullText, /the whole report/);
+	assert.equal(reportTextForNode(withLegacy, "t1"), summary, "the dead field is ignored");
 });
 
 test("projection renders every constraint and every authorization with its status", () => {

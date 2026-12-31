@@ -109,7 +109,7 @@ test("migrateStateV2toV3: met claims become unverified, decisions become protoco
 	assert.equal(migrated.cycle, null);
 	assert.deepEqual(migrated.obligations, []);
 	assert.deepEqual(migrated.inputs, []);
-	assert.deepEqual(migrated.reports, []);
+	assert.equal(migrated.reports, undefined, "#220-1: the dead reports field is gone from migrated state");
 	assert.deepEqual(migrated.authorizations, []);
 	// R2 met -> explicit unverified claim; R1 waived -> waived record, never verified.
 	const met = migrated.verifications.find((v) => v.requirementId === "R2");
@@ -633,8 +633,6 @@ test("state completionBlockers: report after close blocks, clean state unaffecte
 	let partial = agent(undefined, { op: "init", goal: "Partial", items: [{ title: "x" }] });
 	partial = applyReport(partial, "t1", { result: "head only", evidence: "log", method: "ran", incomplete: true }, LIMITS).state;
 	assert.match(completionBlockers(partial).join("\n"), /unhandled incomplete report for node t1/);
-	const missing = { ...open, reports: [{ reportId: "rep-9", nodeId: "t9", fullAvailable: true, previewOnly: false, version: 1, createdAt: "2026-12-30T00:00:00Z" }] };
-	assert.match(completionBlockers(missing).join("\n"), /unhandled report rep-9 for unknown node t9/);
 	const clean = agent(agent(undefined, { op: "init", goal: "Clean", items: [{ title: "x" }] }), { op: "done", id: "t1", evidence: "e" });
 	assert.deepEqual(stateUnhandledReports(clean), []);
 	assert.equal(completionBlockers(clean).some((b) => b.includes("unhandled report")), false);
@@ -711,4 +709,31 @@ test("two long Chinese answers do not reject against the combined byte budget (B
 	assert.equal(second.decisions.length, 2);
 	assert.ok(second.decisions.every((d) => d.status === "resolved"));
 	assert.ok(JSON.stringify(second).length < 49152 + 1000, "serialized state stays near the cap");
+});
+
+// ---------------------------------------------------------------------------
+// #220-1: dead state.reports field removal + legacy snapshot migration
+// ---------------------------------------------------------------------------
+
+test("#220-1: a legacy v3 snapshot carrying a reports array loads; normalize strips the dead field", () => {
+	const legacy = JSON.parse(snapshot(seed()));
+	legacy.reports = [{ reportId: "rep-legacy", nodeId: "t1", fullAvailable: true, previewOnly: false, version: 1, createdAt: "2026-12-30T00:00:00Z" }];
+	assert.equal(isState(legacy), true, "the legacy shape still validates");
+	const normalized = normalizeState(legacy);
+	assert.ok(normalized, "normalizeState accepts the legacy snapshot");
+	assert.equal("reports" in normalized, false, "the dead reports field is stripped on load");
+	assert.equal(isState(normalized), true, "the stripped state still validates");
+	// The migrated state stays fully usable.
+	const enqueued = mutateInternal(normalized, { op: "obligation", action: "enqueue", kind: "ledger", subjectId: "t1", judgementId: "j-legacy", dependencies: ledgerDeps(normalized) }, LIMITS, "judge");
+	assert.equal(enqueued.obligations.at(-1).status, "pending");
+	// A snapshot WITHOUT the field passes through with no reports key invented.
+	const clean = JSON.parse(snapshot(seed()));
+	assert.equal("reports" in normalizeState(clean), false);
+});
+
+test("#220-1: the reducer-local obligation view carries no report identities — a report-bound obligation is stale there; runtime freshness is the durable store's job", () => {
+	const state = seed();
+	const enqueued = mutateInternal(state, { op: "obligation", action: "enqueue", kind: "ledger", subjectId: "t1", judgementId: "j-bound", dependencies: ledgerDeps(state), reportId: "rep-1", reportVersion: 1 }, LIMITS, "judge");
+	assert.equal(enqueued.obligations.at(-1).reportId, "rep-1", "the binding persists");
+	assert.throws(() => mutateInternal(enqueued, { op: "obligation", action: "start", id: enqueued.obligations.at(-1).id }, LIMITS, "judge"), /stale/, "no durable identity in the reducer view → bound report unknown → stale");
 });

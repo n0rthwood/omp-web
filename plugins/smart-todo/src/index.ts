@@ -1413,9 +1413,9 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// this node after this point stales the judgement at apply and
 			// fresh() time instead of letting an old report's triage accept
 			// or drop candidates newer than it.
-			// Seventh review 4: the source identity comes from the DURABLE
-			// store records (state.reports is never populated by the
-			// reducer) — a report B on this node after report A stales A's
+			// Seventh review 4 / #220-1: the source identity comes from the
+			// DURABLE store records (the reducer state carries no report
+			// records) — a report B on this node after report A stales A's
 			// pending triage instead of the binding staying vacuous.
 			const sourceReport = durableReportIdentities().byNode.get(nodeId);
 			const triageSubject: ObligationSubject = { subjectKey: `triage:${nodeId}`, ...(sourceReport ? { reportId: sourceReport.reportId, reportVersion: sourceReport.version } : {}), candidates: [...candidates] };
@@ -2303,12 +2303,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				goalId: state.goalId, goalVersion: state.versions.goalVersion, businessVersion: state.versions.businessVersion,
 				requirementVersion: state.versions.requirementVersion, evidenceVersion: state.versions.evidenceVersion,
 				threadVersion: state.versions.threadVersion, completionVersion: state.versions.completionVersion,
-				// Seventh review 4: the reducer never populates state.reports
-				// — the authoritative report records are the store's
-				// snapshot reports. Merging them keeps the report-identity
-				// dependency check (obligationFresh) meaningful instead of
-				// vacuously stale.
-				reports: { ...Object.fromEntries((state.reports ?? []).map((r) => [r.reportId, r.version])), ...durableReportIdentities().byReportId },
+				// Seventh review 4 / #220-1: the reducer state carries no
+				// report records — the authoritative source is the store's
+				// snapshot reports, which keeps the report-identity
+				// dependency check (obligationFresh) meaningful.
+				reports: durableReportIdentities().byReportId,
 			};
 		}
 		/** Durable report identities (Seventh review 4): the store's

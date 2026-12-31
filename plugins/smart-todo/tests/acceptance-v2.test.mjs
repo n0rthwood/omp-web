@@ -658,7 +658,7 @@ test("case 7: completed-state ambiguous request asks scope first; pause makes ol
 	const result = await f.tool({ op: "report", id: "t1", result: "late result", evidence: "log", method: "ran it" });
 	assert.equal(result.isError, undefined, result.content[0].text);
 	assert.equal(f.sent.slice(before).some((s) => s.options?.triggerTurn), false, "paused: no plugin auto-continue after a late result");
-	assert.ok(f.state().reports.length >= 0, "result recorded in state, not dispatched");
+	assert.equal(f.state().reports, undefined, "#220-1: dead reports field is gone");
 });
 
 test("case 7: /smart-todo start is blocked while paused and after completion scope is uncertain", async () => {
@@ -761,7 +761,7 @@ test("case 9: report-capture distinguishes preview-only, unavailable and full; l
 // lab/replay-state compatibility with v3 state (replay109 / lab-replay)
 // ===========================================================================
 
-test("lab replay-state: v3 state (control/onboarding/cycle/obligations/inputs/reports) replays without loss", async () => {
+test("lab replay-state: v3 state (control/onboarding/cycle/obligations/inputs) replays without loss", async () => {
 	const { readFileSync } = await import("node:fs");
 	const { loadReplayFixture, replayUpTo } = await import("../lab/replay-state.ts");
 	const { isState } = await import("../src/state.ts");
@@ -773,7 +773,7 @@ test("lab replay-state: v3 state (control/onboarding/cycle/obligations/inputs/re
 	// the fold must not drop the v3 control/completion plumbing (fields may
 	// be defaults, but isState validates the full shape).
 		assert.equal(typeof checkpoint.state.control?.mode, "string");
-		assert.ok(Array.isArray(checkpoint.state.obligations) && Array.isArray(checkpoint.state.inputs) && Array.isArray(checkpoint.state.reports));
+		assert.ok(Array.isArray(checkpoint.state.obligations) && Array.isArray(checkpoint.state.inputs));
 		assert.ok(checkpoint.state.completion && typeof checkpoint.state.completion === "object");
 	}
 });
