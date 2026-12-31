@@ -138,7 +138,7 @@ test("BTW promote persists source identity and pauses the old goal; cancel leave
 	assert.equal(draft.btwSourceId, "b1");
 	assert.equal(draft.replacedGoalId, promoted.goalId);
 	assert.equal(draft.status, "draft_grounding");
-	const cancel = await f.slash("cancel");
+	await f.slash("cancel");
 	await tick(2);
 	const cancelled = f.state();
 	assert.equal(cancelled.goalChangePending, false, "cancel clears goalChangePending");

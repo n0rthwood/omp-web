@@ -883,8 +883,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				if (!result.output) return result;
 				let output = result.output;
 				if (owner.ownerInputEventId) {
-					const inject = (list: unknown, kind: "answers" | "waive") => Array.isArray(list) ? list.map((item: unknown) => isRecord(item) && !isNonEmptyStr(item.inputEventId) && !isNonEmptyStr(item.ownerMessageId) ? { ...item, inputEventId: owner.ownerInputEventId, ...(owner.ownerMessageId ? { ownerMessageId: owner.ownerMessageId } : {}) } : item) : list;
-					output = { ...output, answers: inject(output.answers, "answers"), waive: inject(output.waive, "waive") };
+					const inject = (list: unknown) => Array.isArray(list) ? list.map((item: unknown) => isRecord(item) && !isNonEmptyStr(item.inputEventId) && !isNonEmptyStr(item.ownerMessageId) ? { ...item, inputEventId: owner.ownerInputEventId, ...(owner.ownerMessageId ? { ownerMessageId: owner.ownerMessageId } : {}) } : item) : list;
+					output = { ...output, answers: inject(output.answers), waive: inject(output.waive) };
 				}
 				const adds = output.add;
 				if (!goalText || source.kind === "goal" || !Array.isArray(adds)) return { ...result, output };
@@ -900,7 +900,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				timeoutMs: settings.judgeTimeoutMs,
 				source,
 				tag,
-				materials: () => { bound = state ? bindDependencies("ledger", obligationViewOf(ctx) ?? {}) : undefined; return state && running() ? ledgerMaterials(state, owner) : undefined; },
+				materials: () => { const view = obligationViewOf(ctx); bound = state && view ? bindDependencies("ledger", view) : undefined; return state && running() ? ledgerMaterials(state, owner) : undefined; },
 				fresh: () => born === epoch && state !== undefined && goalKey(state) === key && enabled(),
 				apply: (result: JudgeResult) => {
 					if (!boundFreshAtApply(ctx, "ledger", "ledger", bound)) return;
@@ -943,7 +943,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				void judging.queue.enqueue({
 					kind: "triage",
 					timeoutMs: settings.judgeTimeoutMs,
-					materials: () => { bound = state ? bindDependencies("triage", obligationViewOf(ctx) ?? {}) : undefined; return state && running() ? triageMaterials(state, nodeId, candidates, full()) : undefined; },
+					materials: () => { const view = obligationViewOf(ctx); bound = state && view ? bindDependencies("triage", view) : undefined; return state && running() ? triageMaterials(state, nodeId, candidates, full()) : undefined; },
 					fresh: () => born === epoch && state !== undefined && candidates.some((id) => state?.nodes.find((n) => n.id === id)?.status === "candidate"),
 					apply: (result) => {
 						if (!boundFreshAtApply(ctx, "triage", nodeId, bound)) return;
@@ -964,7 +964,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				timeoutMs: settings.judgeTimeoutMs * JUDGEMENT_TIMEOUT_FACTOR,
 				materials: () => ((delivery = state && running() && current() ? acceptanceDelivery(state, nodeId, full()) : undefined) ? DECOMPOSED : undefined),
 				run: async (signal, info) => {
-					bound = state ? bindDependencies("acceptance", obligationViewOf(ctx) ?? {}) : undefined;
+					const view = obligationViewOf(ctx);
+					bound = state && view ? bindDependencies("acceptance", view) : undefined;
 					if (!delivery) return { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
 					const run = judge(delivery, signal, info, "acceptance");
 					return judgementResult(run, await run.done, "acceptance");
@@ -998,7 +999,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			void judging.queue.enqueue({
 				kind: "plan",
 				timeoutMs: settings.judgeTimeoutMs,
-				materials: () => { bound = state ? bindDependencies("plan", obligationViewOf(ctx) ?? {}) : undefined; return state && running() ? planMaterials(state) : undefined; },
+				materials: () => { const view = obligationViewOf(ctx); bound = state && view ? bindDependencies("plan", view) : undefined; return state && running() ? planMaterials(state) : undefined; },
 				fresh: () => born === epoch && state !== undefined && state.nodes.length > 1,
 				apply: (result) => {
 					if (!boundFreshAtApply(ctx, "plan", "plan", bound)) return;
@@ -1386,12 +1387,6 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			else if (outcome.status === "stale") setObligationStatus(ctx, id, "stale");
 			else setObligationStatus(ctx, id, "failed");
 		}
-		/** Unbound results are stale, never fresh: an obligation id that is
-		 *  not in state was never bound to a live record. */
-		function obligationBound(ctx: ExtensionContext, obligationId?: string): boolean {
-			if (!obligationId || !state) return false;
-			return state.obligations.some((o) => o.id === obligationId);
-		}
 		/** Commit-time freshness: stale/late results are audit-only. A
 		 *  supplied id that is not in state is unbound → stale (BLOCKER 10),
 		 *  never fresh. No id means this path carries no obligation. */
@@ -1416,7 +1411,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (!bound || !state) return false;
 			const view = obligationViewOf(ctx);
 			if (!view) return false;
-			return validateObligationDependencies({ kind, subjectId, judgementId: "bound", dependencies: bound, status: "running", attempts: 0 }, view, { at: "commit" }).fresh;
+			return validateObligationDependencies({ id: "", kind, subjectId, judgementId: "bound", dependencies: bound, status: "running", attempts: 0 }, view, { at: "commit" }).fresh;
 		}
 		/** Dispatch the obligations a refill actually enqueued (BLOCKER 10):
 		 *  a requeued record is inert until its judge runs. Thread/ledger/plan
@@ -1538,7 +1533,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (!obligationFreshAtApply(ctx, obligationId)) return;
 			const findings = Array.isArray(output.findings) ? output.findings.filter(isRecord) : [];
 			const results: VerificationResultInput[] = [];
-			const ownerBacked = (req: (typeof state.requirements)[number]) => state.authorizations.find((a) => a.status === "active" && a.source !== "judge" && (a.target === req.id || a.scope.includes(req.id) || a.scope.includes(req.text)));
+			const currentState = state;
+			const ownerBacked = (req: (typeof currentState.requirements)[number]) => currentState.authorizations.find((a) => a.status === "active" && a.source !== "judge" && (a.target === req.id || a.scope.includes(req.id) || a.scope.includes(req.text)));
 			for (const f of findings) {
 				if (f.type !== "requirement" || typeof f.subject !== "string") continue;
 				const req = state.requirements.find((r) => r.id === f.subject);
@@ -2050,7 +2046,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			void enqueued.then((outcome) => {
 				if (outcome.status === "ok") return;
 				finishObligation(ctx, obligationId, outcome);
-				if (outcome.status === "timeout" || outcome.status === "failed" || outcome.status === "cancelled") threadJudgeBounded(ctx, decisionId, `thread judge ${outcome.status}`);
+				if (outcome.status === "timeout" || outcome.status === "cancelled") threadJudgeBounded(ctx, decisionId, `thread judge ${outcome.status}`);
 			}, () => {});
 		}
 		/** Every owner message: stable input event, classification, control

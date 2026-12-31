@@ -108,7 +108,6 @@ export interface OnboardingOpParams {
 	controlVersion?: number;
 	inputWatermark?: number;
 	reviewEvidence?: string;
-	draftId?: string;
 	draftVersion?: number;
 	// goal_propose
 	proposalId?: string;
