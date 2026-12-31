@@ -487,22 +487,65 @@ export function isSummaryAckFor(state: SmartTodoState, candidate: SummaryAckCand
 	return true;
 }
 
+/** Which phase of the completion protocol an ack-staleness check runs in
+ *  (#219-3):
+ *  - `pre_ack` (default): the ack is being applied while the summary is
+ *    still in flight — the full completion conditions are revalidated,
+ *    including the control mode (a summary is only valid while control
+ *    is `active`).
+ *  - `post_ack`: the ack is being re-checked AFTER the completion was
+ *    already applied (recovery ack, native finalize). The runtime syncs
+ *    `control.mode = "completed"` BEFORE the native finalize runs
+ *    (index.ts syncCompletedControl), so the `control` blocker is
+ *    expected here and must not read as staleness.
+ */
+export type AckStalenessPhase = "pre_ack" | "post_ack";
+
+export interface AckStalenessOptions {
+	phase?: AckStalenessPhase;
+	/** Live runtime guards that live OUTSIDE the state snapshot (the
+	 *  judgement queue size, queued unjudged inputs — index.ts
+	 *  requestCompletionIfReady checks). Injected by the caller so the
+	 *  pure module stays I/O-free; default is no-op (empty list). */
+	liveGuards?: () => readonly string[];
+}
+
 /**
- * Why an ack arriving NOW is stale (BLOCKER 8): the verification basis
- * the summary was built on no longer holds. A met requirement whose
- * verified record is no longer CURRENT — because `evidenceVersion` moved
- * while the summary was in flight (a bare report bumps the evidence
+ * Why an ack arriving NOW is stale (BLOCKER 8 + #219-3): the verification
+ * basis the summary was built on no longer holds, or the completion
+ * conditions changed while the summary was in flight. A met requirement
+ * whose verified record is no longer CURRENT — because `evidenceVersion`
+ * moved while the summary was in flight (a bare report bumps the evidence
  * basis), or `goalVersion` / `requirementVersion` moved — means the
  * summary text describes evidence the ledger no longer accepts, so the
- * ack is stale. An OPEN (never-met) requirement is NOT staleness: the
- * strict readiness gate in `requestSummary` never lets such a ledger
- * reach `waiting_ack`, so only the evidence-currency dimension is
- * revalidated here.
+ * ack is stale; unverified claims ALWAYS invalidate, in every phase.
+ *
+ * On top of that, every non-`summary_state` completion blocker is
+ * staleness: an open node added under the goal, a new pending obligation,
+ * an open owner decision, a paused control, an active onboarding draft —
+ * any of these means work the summary never saw landed after it was
+ * built. The `summary_state` blocker is the in-flight summary itself and
+ * is never staleness. In `post_ack` the `control` blocker is also
+ * tolerated when the control mode is `completed`: that is the runtime's
+ * own synced completed-control, set before the native finalize, not a
+ * condition change. An OPEN (never-met) requirement is NOT staleness:
+ * the strict readiness gate in `requestSummary` never lets such a ledger
+ * reach `waiting_ack`, so the requirement dimension is covered by the
+ * verification check above.
  */
-function ackStalenessReason(state: SmartTodoState): string | undefined {
+export function ackStalenessReason(state: SmartTodoState, opts: AckStalenessOptions = {}): string | undefined {
+	const phase = opts.phase ?? "pre_ack";
 	const verification = goalVerificationForState(state);
 	if (verification.unverifiedClaims.length > 0) {
 		return `verification basis is stale (${verification.unverifiedClaims.join(", ")}: a met requirement has no verified record current for goalVersion ${state.versions.goalVersion} / evidenceVersion ${state.versions.evidenceVersion})`;
+	}
+	for (const guard of opts.liveGuards?.() ?? []) {
+		if (typeof guard === "string" && guard.trim().length > 0) return `live completion guard failed: ${guard}`;
+	}
+	for (const blocker of completionBlockers(state)) {
+		if (blocker.kind === "summary_state") continue;
+		if (phase === "post_ack" && blocker.kind === "control" && state.control?.mode === "completed") continue;
+		return `completion conditions changed: ${blocker.reason}`;
 	}
 	return undefined;
 }
@@ -524,11 +567,11 @@ function ackStalenessReason(state: SmartTodoState): string | undefined {
  *  its final text; the conditions changed, the attempt did not fail.
  *  `ok: true` here means the ack path reached a terminal decision, NOT
  *  that the completion is acked. */
-export function applySummaryAck(state: SmartTodoState, candidate: SummaryAckCandidate): CompletionActionResult {
+export function applySummaryAck(state: SmartTodoState, candidate: SummaryAckCandidate, opts: AckStalenessOptions = {}): CompletionActionResult {
 	if (!isSummaryAckFor(state, candidate)) {
 		return { ok: false, state, reason: "message is not the ack for the bound summary attempt" };
 	}
-	const stale = ackStalenessReason(state);
+	const stale = ackStalenessReason(state, opts);
 	if (stale !== undefined) {
 		const invalidated = invalidateCompletion(state);
 		return {
@@ -563,6 +606,10 @@ export interface SummaryRecoveryArgs {
 	hostStatus: HostAttemptStatus;
 	/** Final message the host produced for that attempt, when completed. */
 	finalMessage?: SummaryAckCandidate;
+	/** #219-3: phase/liveGuards options threaded into the recovery ack
+	 *  re-check (recovery runs after a restart, where the runtime may
+	 *  have synced the completed control before the ack is re-applied). */
+	ackOptions?: AckStalenessOptions;
 }
 
 export type SummaryRecoveryAction = "wait" | "ack" | "resend" | "failed" | "none";
@@ -602,7 +649,7 @@ export function recoverSummaryAttempt(state: SmartTodoState, args: SummaryRecove
 		if (args.hostStatus === "completed") {
 			const finalMessage = args.finalMessage;
 			if (finalMessage && isSummaryAckFor(state, finalMessage)) {
-				const applied = applySummaryAck(state, finalMessage);
+				const applied = applySummaryAck(state, finalMessage, args.ackOptions);
 				if (applied.ok) {
 					return {
 						action: "ack",
@@ -699,6 +746,14 @@ export interface NativeGoalCompletionArgs {
 	/** completionIds the host already ran completeGoal for; a hit returns
 	 *  null so the same completion is never completed twice. */
 	alreadyCompleted?: readonly string[];
+	/** #219-3: staleness options for the re-check. This function is
+	 *  inherently a POST-ack call (it only fires on an acked
+	 *  completion), and the runtime syncs the completed control BEFORE
+	 *  finalize (syncCompletedControl), so the re-check defaults to
+	 *  `phase: "post_ack"` — the control blocker is then tolerated when
+	 *  the mode is `completed`, everything else still blocks. Callers
+	 *  may still override the phase explicitly. */
+	ackOptions?: AckStalenessOptions;
 }
 
 /**
@@ -717,8 +772,12 @@ export function buildNativeGoalCompletion(state: SmartTodoState, args: NativeGoa
 	// whose verification basis no longer holds. A stale ack is invalidated
 	// at apply time; this gate also catches an acked state whose evidence
 	// moved afterwards without an invalidation having landed (e.g. a missed
-	// counter-evidence path).
-	if (ackStalenessReason(state) !== undefined) return null;
+	// counter-evidence path). #219-3: this is a post-ack call and the
+	// runtime syncs the completed control BEFORE finalize, so the re-check
+	// defaults to phase "post_ack" — the control blocker is tolerated when
+	// the mode is `completed`, every other blocker still blocks.
+	const stale = ackStalenessReason(state, { phase: "post_ack", ...args.ackOptions });
+	if (stale !== undefined) return null;
 	const goalId = state.goal?.nativeGoalId ?? (state.goal?.source === "native" ? state.goalId : undefined);
 	if (!goalId) return null;
 	if ((args.alreadyCompleted ?? []).includes(completion.completionId)) return null;
