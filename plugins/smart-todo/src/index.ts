@@ -106,7 +106,6 @@ interface Delivered {
 }
 /** Stops answered with "wait for your children" in a row, before the session is left to settle. */
 const MAX_WAIT_NUDGES = 4;
-const LEDGER_WAIT_MS = 20_000;
 const INPUT_MATCH_MS = 120_000;
 /** Seventh review 13 (A.7): a draft plan review that cannot run or
  *  fails gets a bounded retry per draft version, then draft_blocked —
@@ -612,12 +611,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		function takePendingInput(text: string, queueId?: string) {
 			pendingInputs = pendingInputs.filter((entry) => now() - entry.at <= INPUT_MATCH_MS);
 			if (queueId !== undefined) {
-				// Seventh review 14: the admission's queueId is the
-				// authoritative delivery identity. A queueId matching no
-				// live announcement (expired or withdrawn) binds NOTHING —
-				// a text fallback would cross-bind a stale identical
-				// announcement and record OWNER_INPUT authority for a
-				// message never delivered under this id.
+				// Seventh review 14, re-scoped by #218-13 (B2f): the
+				// admission's queueId is the authoritative delivery
+				// identity. A queueId matching no live announcement here
+				// only means the announcement expired or was withdrawn —
+				// the run-start hook layer skips acceptance, and the
+				// consumption receipt (message_end) binds by the queueId
+				// itself (eventId === queueId by construction), never by
+				// text.
 				const index = pendingInputs.findIndex((entry) => entry.inputEventId === queueId);
 				return index < 0 ? undefined : pendingInputs.splice(index, 1)[0];
 			}
@@ -627,14 +628,14 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const index = pendingInputs.findIndex((entry) => squash(entry.text) === squash(text));
 			return index < 0 ? undefined : pendingInputs.splice(index, 1)[0];
 		}
-		/** Input id of the prompt currently being run, kept until its
-		 *  message_end so the message path reuses the same id. */
+		/** Non-authoritative pre-binding (#218-13): the input id of the
+		 *  prompt whose run is starting, kept until its message_end so
+		 *  a queueId-less consumption receipt reuses the same id. */
 		let currentPromptInputId: string | undefined;
 		/** Input ids whose classification/control effects have run:
-		 *  an input applied at before_agent_start still classifies
-		 *  exactly once at message_end. */
+		 *  an input applied at the consumption receipt still classifies
+		 *  exactly once. */
 		const classifiedInputIds = new Set<string>();
-		let ledgerHandled: string | undefined;
 		let seededFor: string | undefined;
 		/** A run started from a prompt nobody announced: the seed waits for its message (it may be the owner's). */
 		let seedDeferred = false;
@@ -4215,7 +4216,7 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				backoff = 1;
 				stopContinues = 0;
 				stopSerial++;
-				pendingInputs = []; ledgerHandled = ownStart = undefined;
+				pendingInputs = []; ownStart = undefined;
 				ownerStop = undefined;
 				fullReports.clear();
 				finishedSeen.clear();
@@ -4585,8 +4586,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		// (custom message `goal-continuation`), a background-job delivery or our
 		// own resume. The event carries no origin, and the message is not in the
 		// branch yet. A prompt counts as the owner's only when the host announced
-		// it through `input` (rpc / interactive) just before; every other human
-		// message is picked up at `message_end` and judged asynchronously.
+		// it through `input` (rpc / interactive) just before. #218-13 (B2f):
+		// that announcement only PRE-BINDS at the run start — the
+		// authoritative commit (authority, applied, ledger judgment) happens
+		// at every human message's `message_end`, the true consumption
+		// receipt, which withdrawn/abandoned messages never get.
 		pi.on("input", quiet((event, ctx) => {
 			if (!mine(ctx) || !enabled() || event.source === "extension") return;
 			const text = event.text.trim();
@@ -4620,9 +4624,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// Seventh review 14 (BAS gap): a before_agent_start without
 			// the admission's queueId carries no delivery identity. With
 			// several identical announcements pending, FIFO text matching
-			// cross-binds a stale one (observed: OWNER_INPUT recorded for
-			// a message never delivered). Skip owner acceptance in that
-			// ambiguous case — the delivered message's message_end
+			// cross-binds a stale one. Skip the owner pre-binding in
+			// that ambiguous case — the delivered message's message_end
 			// carries its queueId and binds exactly.
 			const ambiguous = queueId === undefined && pendingInputs.filter((entry) => now() - entry.at <= INPUT_MATCH_MS && squash(entry.text) === squash(prompt)).length > 1;
 			const typed = ambiguous ? undefined : takePendingInput(prompt, queueId);
@@ -4633,40 +4636,33 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			const ours = prompt.startsWith(OWN_PREFIX) || (ownStart !== undefined && squash(prompt) === squash(ownStart));
 			const owner = event.reason === "prompt" && prompt !== "" && !ours && typed !== undefined && squash(prompt) === squash(typed.text);
 			if (owner) {
+				// Pre-binding only (#218-13): the id the queueId-less
+				// consumption receipt reuses. No authority is recorded
+				// here — a run can be abandoned between this hook and
+				// the commit, and an abandoned message never gets a
+				// message_end.
 				currentPromptInputId = typed.inputEventId;
 				humanSerial++;
 				stopContinues = 0;
 				waitNudges = 0;
 				unfiledAsked = undefined;
-				ledgerHandled = squash(prompt);
+			} else {
+				// A run start that is not the announced prompt's (own
+				// continuation, wake, unannounced prompt): drop any
+				// stale pre-binding so a later queueId-less receipt
+				// never binds to an abandoned run's id.
+				currentPromptInputId = undefined;
 			}
 			if (!state || !running()) return;
-			if (owner && judgeOn()) {
-				// One question: the new message, plus the goal objective on first activation.
-				// Bind the judgement to the recorded owner input (same
-				// identity-bound commit path as message_end) and persist
-				// the applied input record before the judge runs, so
-				// answers/waives it produces can validate.
-				const seed = needsSeed();
-				if (seed) seededFor = goalKey(state);
-				const recorded = recordOwnerEvent(ctx, prompt, typed.inputEventId);
-				if (recorded.inputEventId && state) {
-					try {
-						const existing = state.inputs.find((e) => e.eventId === recorded.inputEventId);
-						if (existing?.state === "queued") save(ctx, mutateInternal(state, { op: "input", action: "apply", eventId: recorded.inputEventId, appliedAt: nowIso() }, limits(), "user"));
-						else if (!existing) save(ctx, mutateInternal(state, { op: "input", eventId: recorded.inputEventId, text: prompt, state: "applied", arrivedAt: nowIso() }, limits(), "user"));
-					} catch { /* journal record still gates authority */ }
-				}
-				const job = { ...ledgerJob(ctx, { goal: seed, messages: [prompt], ...(recorded.inputEventId ? { ownerInputEventId: recorded.inputEventId, ownerMessageId: recorded.inputEventId } : {}) }), blocking: true };
-				const waitFrom = now();
-				const pending = judging.queue.call(job);
-				// queue.call applies ok results and settles every outcome
-				// (apply re-validates bound dependencies at commit and
-				// lands through the tagged output; non-ok outcomes are
-				// durably requeued by the job's settle, never dropped).
-				const first = await race(ctx, pending, LEDGER_WAIT_MS);
-				held(now() - waitFrom);
-				if (first === "timeout" || first === "aborted") void pending.then(() => {}, () => {});
+			if (owner) {
+				// The seed waits for the consumption receipt so the
+				// first ledger judgment carries the goal objective AND
+				// the owner's message in ONE call (#209 defect 3); the
+				// receipt enqueues it fire-and-forget — the run start no
+				// longer blocks on it (the old 20 s await is gone;
+				// pause/abort fencing stays at admission, and the recap
+				// goes out at the next run start).
+				seedDeferred = true;
 			} else if (event.reason === "prompt" && prompt !== "" && !ours) {
 				// A prompt the host did not announce may still be the owner's: its
 				// message_end decides, and takes the goal objective into the same call.
@@ -4779,32 +4775,50 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			if (isHumanMessage(raw)) {
 				const text = textOf(raw).trim();
 				if (!text) return;
-				// Reuse the announced input's stable id: minting a second
-				// one here would bump inputWatermark and stale the
-				// prompt-path ledger judgement bound to the first.
-				// Review6 B11: the SDK lifts the admission's queueId onto
-				// the message_end event when the message was a queued
-				// input — bind by exact identity so identical queued
-				// texts never cross-bind; text-FIFO stays the fallback
-				// for queueId-less messages.
-				const announced = takePendingInput(text, typeof queueId === "string" && queueId ? queueId : undefined)?.inputEventId ?? currentPromptInputId;
-				const recordedInput = ingestOwnerInput(ctx, text, "owner", announced);
+				// #218-13 (B2f): this event IS the consumption receipt —
+				// the SDK commits the message to the transcript
+				// (appendMessage) before this fire-and-forget delivery,
+				// and withdrawn/abandoned messages never get one. The
+				// authoritative owner-input commit binds here and ONLY
+				// here: recordOwnerEvent authority, queued → applied
+				// and the ledger judgment, all under the receipt's
+				// identity. The admission's queueId is the authoritative
+				// delivery identity (eventId === queueId by
+				// construction): it binds even when the announcement
+				// window (INPUT_MATCH_MS) has expired, and NO text
+				// fallback runs while a queueId is present — a text
+				// match could cross-bind a stale identical announcement.
+				// Only queueId-less messages fall back to the FIFO
+				// announcement match / the run-start pre-binding.
+				// Consuming the live announcement record (splice) keeps
+				// a consumed announcement from cross-binding a later
+				// queueId-less FIFO match.
+				if (queueId !== undefined) takePendingInput(text, queueId);
+				const stableId = queueId ?? takePendingInput(text)?.inputEventId ?? currentPromptInputId;
+				// The run-start pre-binding, when it names this very
+				// receipt, was already consumed at before_agent_start
+				// (the counters were reset there); every other
+				// consumption — steer, follow-up, unannounced prompt —
+				// resets them here.
+				const preBound = stableId !== undefined && stableId === currentPromptInputId;
 				currentPromptInputId = undefined;
+				const recordedInput = ingestOwnerInput(ctx, text, "owner", stableId);
 				human.push(text);
 				const language = detectLanguage(text);
 				if (language && state && state.language !== language) save(ctx, { ...state, language, revision: state.revision + 1 });
 				if (sessionId) appendStoreEvent(sessionId, "owner_message", { text });
 				let bytes = human.reduce((sum, item) => sum + item.length, 0);
 				while (human.length > 1 && bytes > MAX_OWNER_MESSAGES_BYTES) bytes -= (human.shift() as string).length;
-				const handled = ledgerHandled !== undefined && (ledgerHandled.includes(squash(text)) || squash(text).includes(ledgerHandled));
-				ledgerHandled = undefined;
 				seedDeferred = false;
-				if (handled) return;
-				// A steer, a follow-up or a prompt the host did not announce.
-				humanSerial++;
-				stopContinues = 0;
-				waitNudges = 0;
-				unfiledAsked = undefined;
+				if (!preBound) {
+					humanSerial++;
+					stopContinues = 0;
+					waitNudges = 0;
+					unfiledAsked = undefined;
+				}
+				// The ledger judgment for the consumed owner input,
+				// bound to the receipt's identity — fire-and-forget:
+				// the run continues without waiting.
 				if (state && running() && judgeOn()) {
 					const seed = needsSeed();
 					if (seed) seededFor = goalKey(state);
