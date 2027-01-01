@@ -26,7 +26,7 @@ import { InlineFormDialog } from "./InlineFormDialog";
 import { SessionOutline } from "./SessionOutline";
 import type { SidePanelDialogRequest, SidePanelDialogResponder } from "./AskDialogContent";
 import { ChatInput, resolveImageMimeType, type ChatInputHandle } from "./ChatInput";
-import { ExtensionStatusBar } from "./ExtensionStatusBar";
+import { ExtensionStatusBar, sanitizeExtensionStatusText } from "./ExtensionStatusBar";
 import { SmartTodoStatus, buildSmartTodoStateSignal, useSmartTodoState } from "./SmartTodoPanel";
 import { newestSmartTodoMessage, smartTodoInlineState } from "@/lib/smart-todo-model";
 import { ProviderStatusStrip } from "./ProviderStatusStrip";
@@ -679,6 +679,13 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   const smartTodoNewest = useMemo(() => newestSmartTodoMessage(messages), [messages]);
   const smartTodoWidgetText = extensionWidgets.find((widget) => widget.key === SMART_TODO_UI_KEY)?.lines.join("\n") ?? "";
   const smartTodoStatusText = extensionStatuses.find((status) => status.key === SMART_TODO_UI_KEY)?.text ?? "";
+  // #229 review-2: the plugin's transient "checking completion" note. The run
+  // is held by the stop hook while the model is done, so the waiting-model
+  // label is misleading then; this note replaces it in the phase row.
+  const smartTodoCheckText = useMemo(() => {
+    const raw = extensionStatuses.find((status) => status.key === SMART_TODO_CHECK_KEY)?.text;
+    return raw ? sanitizeExtensionStatusText(raw) : "";
+  }, [extensionStatuses]);
   // A 409 from DecisionCard bumps this epoch: the signal change re-runs the
   // authoritative GET in useSmartTodoState instead of leaving stale state.
   const [smartTodoConflictRefresh, setSmartTodoConflictRefresh] = useState(0);
@@ -1309,10 +1316,12 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming tokensPerSecond={tokensPerSecond} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} smartTodoControlMode={smartTodoInline.controlMode} smartTodoPendingOwnerDecisions={smartTodoInline.pendingOwnerDecisions} />
             )}
 
-            {!historyBrowsing && agentRunning && !streamState.streamingMessage && agentPhase && (
+            {!historyBrowsing && agentRunning && !streamState.streamingMessage && (agentPhase || smartTodoCheckText) && (
               <div className="py-2 text-[13px] text-text-muted">
-                <span className="animate-[pulse_1.5s_infinite]">{phaseLabel(agentPhase, t)}</span>
-                {waitElapsedMs !== null && (
+                <span className="animate-[pulse_1.5s_infinite]" data-testid={smartTodoCheckText ? "smart-todo-check-status" : undefined}>
+                  {smartTodoCheckText || phaseLabel(agentPhase, t)}
+                </span>
+                {!smartTodoCheckText && waitElapsedMs !== null && (
                   <span data-testid="wait-elapsed" className="ml-1.5 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
                 )}
               </div>
@@ -1436,7 +1445,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
         )}
         {chatInputElement}
         <ExtensionStatusBar
-          statuses={extensionStatuses.filter((status) => status.key !== SMART_TODO_UI_KEY)}
+          statuses={extensionStatuses.filter((status) => status.key !== SMART_TODO_UI_KEY && status.key !== SMART_TODO_CHECK_KEY)}
           leading={smartTodoModel ? <SmartTodoStatus model={smartTodoModel} sessionId={smartTodoSessionId} onPrefill={prefillComposer} onConflict={handleSmartTodoConflict} /> : undefined}
         />
         {sessionTitleFooter}
@@ -1449,6 +1458,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
 
 /** The Smart TODO plugin's `setWidget` / `setStatus` key. */
 const SMART_TODO_UI_KEY = "smart-todo";
+/** #229 review-2: the plugin's transient stop-check note (its own key, so it
+ *  is not swallowed by the SmartTodoStatus replacement of SMART_TODO_UI_KEY). */
+const SMART_TODO_CHECK_KEY = "smart-todo-check";
 
 function ExtensionWidgets({ widgets }: { widgets: Array<{ key: string; lines: string[] }> }) {
   if (widgets.length === 0) return null;
