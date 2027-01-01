@@ -1210,6 +1210,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const sdkAgentActiveRef = useRef(false);
   const rpcPromptPendingRef = useRef(false);
   const notifiedPromptRunIdRef = useRef(-1);
+  // #229 review round 2 (finding 5): whether the CURRENT stage already ran its
+  // completion notification. prompt_done notifies first on an ordinary prompt
+  // and its settle frames follow; without this marker session_settled would
+  // notify a second time. Reset on every genuinely new stage (agent_start,
+  // local send) so extension-injected runs notify independently.
+  const stageNotifiedRef = useRef(false);
   const bashRunningRef = useRef(false);
   const bashRecoveryIdRef = useRef(0);
   const handleAgentEventRef = useRef<((event: AgentEvent) => void) | null>(null);
@@ -2819,6 +2825,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const notifyPromptStage = useCallback((runId: number) => {
     if (notifiedPromptRunIdRef.current === runId) return false;
     notifiedPromptRunIdRef.current = runId;
+    stageNotifiedRef.current = true;
+    onAgentEnd?.();
+    return true;
+  }, [onAgentEnd]);
+
+  // Completion seam for settlement paths: notify once per stage. The stage
+  // marker resets on agent_start / local send, so a run that began after a
+  // command's prompt_done already notified still gets its own completion.
+  const notifyStageSettled = useCallback(() => {
+    if (stageNotifiedRef.current) return false;
+    stageNotifiedRef.current = true;
     onAgentEnd?.();
     return true;
   }, [onAgentEnd]);
@@ -2988,11 +3005,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (promptWasPending) {
         notifyPromptStage(runId);
       } else if (agentWasActive && wasRunning) {
-        onAgentEnd?.();
+        // #229 review round 2 (finding 5): once per stage — a prompt_done /
+        // settle frame that landed before this fallback already notified.
+        notifyStageSettled();
       }
       if (sid) scheduleEventStreamClose(sid);
     }
-  }, [loadSession, notifyPromptStage, onAgentEnd, scheduleEventStreamClose, settleUiStage]);
+  }, [loadSession, notifyPromptStage, notifyStageSettled, scheduleEventStreamClose, settleUiStage]);
 
   const waitForPromptSettlement = useCallback(async (sid: string, runId?: number) => {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
@@ -3210,8 +3229,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         sdkAgentActiveRef.current = true;
         agentRunningRef.current = true;
         setAgentRunning(true);
-        // Resumed activity ends a background hold (#229 E3).
+        // Resumed activity ends a background hold (#229 E3) and starts a
+        // fresh completion stage (#229 review round 2, notification dedupe).
         setBackgroundHold(false);
+        stageNotifiedRef.current = false;
         setAgentPhase(waitingModelPhase());
         dispatch({ type: "start" });
         break;
@@ -3286,7 +3307,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           void requestHistoryRefresh(sid);
           scheduleEventStreamClose(sid);
         }
-        if (wasRunning) onAgentEnd?.();
+        // #229 review round 2 (finding 5): on an ordinary prompt prompt_done
+        // already notified for this stage; session_settled following it must
+        // not ring twice.
+        if (wasRunning) notifyStageSettled();
         break;
       }
       case "prompt_done":
@@ -3748,7 +3772,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         handleExtensionUiRequest(event as ExtensionUiRequest);
         break;
     }
-  }, [addNotice, applyQueuedMessages, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, notifyPromptStage, onAgentEnd, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
+  }, [addNotice, applyQueuedMessages, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, notifyPromptStage, notifyStageSettled, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   // A send path that failed before the server accepted the submission must
@@ -3825,7 +3849,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     promptRunIdRef.current = promptRunId;
     agentRunningRef.current = true;
     setAgentRunning(true);
-    // A new local send ends any background hold the previous run left visible.
+    // A new local send is a new completion stage (#229 review round 2) and
+    // ends any background hold the previous run left visible.
+    stageNotifiedRef.current = false;
     setBackgroundHold(false);
     syncWaitTiming(null, null);
     setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : waitingModelPhase());
