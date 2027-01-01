@@ -396,19 +396,21 @@ export function restoreActiveWaits(current: ActiveWait[], snapshot: unknown): Ac
   });
 }
 
-/** Clear every wait: only for confirmed run termination (agent_settled,
- *  or a state poll proving the host idle). */
+/** Clear every wait: only for confirmed run termination (agent_settled /
+ *  session_settled, or a state poll proving the host idle). */
 export function clearActiveWaits(list: ActiveWait[]): ActiveWait[] {
   return list.length === 0 ? list : [];
 }
 
-/** agent_settled is the only lifecycle event that proves the run ended. */
+/** agent_settled / session_settled are the lifecycle events that prove the
+ *  run ended (#229 E1: the SDK's wire name is session_settled). */
 export function applyAgentSettledToWaits(list: ActiveWait[]): ActiveWait[] {
   return clearActiveWaits(list);
 }
 
 /** agent_end never clears a wait: willContinue ends continue the run and a
- *  final end still leaves the run until agent_settled confirms it. */
+ *  final end still leaves the run until agent_settled / session_settled
+ *  confirms it. */
 export function applyAgentEndToWaits(
   list: ActiveWait[],
   _event: { willContinue?: unknown },
@@ -3161,8 +3163,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // willContinue:true, #124): neither settle the streaming stage nor
         // refresh — the final settlement performs the single coalesced
         // completion refresh. The stream stays open until prompt_done /
-        // agent_settled and the idle grace. §10: an agent_end never clears
-        // a wait; only agent_settled (or a wait's own ended frame) does.
+        // agent_settled / session_settled and the idle grace. §10: an
+        // agent_end never clears a wait; only agent_settled / session_settled
+        // (or a wait's own ended frame) does.
         setActiveWaits((current) => applyAgentEndToWaits(current, event));
         if (!agentRunningRef.current || agentEndContinues(event)) break;
         setAgentPhase(null);
@@ -3192,7 +3195,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             .catch(() => {});
         }
         break;
-      case "agent_settled": {
+      // #229 E1: the SDK's wire settle frame is `session_settled`
+      // (RpcSessionSettleWatcher emits it after the run's agent_end and its
+      // prompt_result frames); `agent_settled` is the legacy alias older
+      // hosts used. Both prove true run termination and settle identically.
+      case "agent_settled":
+      case "session_settled": {
         const agentWasActive = sdkAgentActiveRef.current;
         sdkAgentActiveRef.current = false;
         if (!agentWasActive || rpcPromptPendingRef.current) break;
