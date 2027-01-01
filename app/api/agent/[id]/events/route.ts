@@ -18,10 +18,17 @@ function toClientEvent(event: AgentEvent): AgentEvent | null {
     // #176: keep the mid-prompt continuation flag (the #124 agentEndContinues
     // contract reads willContinue) and the splice seq; drop the tens-of-MiB
     // `messages` payload a real agent_end carries.
+    // #229 review round 2: SDK 19.8.6 encodes every stopped loop as an
+    // `agent_end` flagged isTerminal (loop-end-wire.ts): pauses carry
+    // isTerminal:false and, when only outside work can resume the run,
+    // awaitingAsyncWork:true. Both must reach the client or the UI cannot
+    // tell a pause from the run's terminal end.
     return {
       type: "agent_end",
       hostSeq: event.hostSeq,
       ...(typeof event.willContinue === "boolean" ? { willContinue: event.willContinue } : {}),
+      ...(typeof event.isTerminal === "boolean" ? { isTerminal: event.isTerminal } : {}),
+      ...(typeof event.awaitingAsyncWork === "boolean" ? { awaitingAsyncWork: event.awaitingAsyncWork } : {}),
     };
   }
   return event;

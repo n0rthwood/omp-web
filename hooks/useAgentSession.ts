@@ -34,6 +34,7 @@ import { applyLiveOutlineJobStatus, type SessionOutline, type SessionOutlineEntr
 import {
   EARLIER_PAGE_SIZE,
   INITIAL_HISTORY_WINDOW,
+  agentEndAwaitsAsyncWork,
   agentEndContinues,
   applyRefreshedWindow,
   clearHistoryCache,
@@ -115,6 +116,10 @@ interface AgentEvent {
   state?: unknown;
   /** SDK flags mid-prompt agent_end continuations (#124). */
   willContinue?: boolean;
+  /** SDK 19.8.6 wire flag: false while the run goes on (loop-end-wire.ts). */
+  isTerminal?: boolean;
+  /** SDK 19.8.6 wire flag: a non-terminal end only outside work can resume. */
+  awaitingAsyncWork?: boolean;
   [key: string]: unknown;
 }
 
@@ -152,6 +157,12 @@ type AgentStateResponse = {
   /** Active long `wait` tool calls (§10); absent on older hosts. An
    *  explicit empty array is authoritative (no waits in flight). */
   activeWaits?: ActiveWaitSnapshot[] | null;
+  /** The run is held by background jobs / child agents / queued peer
+   *  messages (#229 E3); absent on older hosts. */
+  hasPendingAsyncWork?: boolean;
+  /** Same predicate as the `session_settled` frame: idle with nothing queued
+   *  or pending (#229 E3); absent on older hosts. */
+  isSettled?: boolean;
 };
 
 export interface QueuedMessages {
@@ -1006,6 +1017,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const { messages, entryIds } = transcript;
   const [streamState, dispatch] = useReducer(streamReducer, { isStreaming: false, streamingMessage: null });
   const [agentRunning, setAgentRunning] = useState(false);
+  // #229 E3 / review round 2: the run is held in the BACKGROUND — a genuine
+  // hold the SDK signals live (agent_end awaitingAsyncWork) or a snapshot
+  // proves (hasPendingAsyncWork && !isSettled). Not "subagents happen to be
+  // running", which also holds while the main agent executes tools.
+  const [backgroundHold, setBackgroundHold] = useState(false);
   const [bashRunning, setBashRunning] = useState(false);
   const [pendingBash, setPendingBash] = useState<{ command: string; excludeFromContext: boolean } | null>(null);
   const [modelNames, setModelNames] = useState<Record<string, string>>({});
@@ -2789,6 +2805,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunningRef.current = false;
     setAgentRunning(false);
     setAgentPhase(null);
+    // Settlement ends any background hold with the run.
+    setBackgroundHold(false);
     syncWaitTiming(null, null);
     setRetryInfo(null);
     // The banner is turn-scoped: a settled run's fallback is history (the
@@ -2804,6 +2822,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     onAgentEnd?.();
     return true;
   }, [onAgentEnd]);
+
+  // #229 E3 (finding 4): a host snapshot proves the background hold when
+  // outside work can still wake the session and the settle predicate says the
+  // session is not done. Older hosts omit both fields (isSettled undefined)
+  // and never report a hold.
+  const snapshotAsyncHold = (state?: AgentStateResponse | null): boolean =>
+    Boolean(state?.hasPendingAsyncWork && state?.isSettled === false);
 
   // prompt_done: the turn of the event's `promptId` completed, so exactly that
   // submission is confirmed, under whichever draft key it lives under by now. A
@@ -2888,6 +2913,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           rpcPromptPendingRef.current = Boolean(state?.isPromptRunning);
           agentRunningRef.current = true;
           setAgentRunning(true);
+          setBackgroundHold(snapshotAsyncHold(state));
           if (state?.admittedAt !== undefined || state?.waitStartedAt !== undefined) {
             syncWaitTiming(state.admittedAt ?? null, state.waitStartedAt ?? null);
           }
@@ -2907,7 +2933,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           );
           return;
         }
-
+        // #229 E3 (finding 4): a background hold keeps the stream open — the
+        // session_settled that ends the row can still arrive; closing here
+        // would strand the row with no settle path.
+        if (data.running && snapshotAsyncHold(state)) {
+          setBackgroundHold(true);
+          eventStreamGraceTimerRef.current = setTimeout(
+            () => void checkServerIdle(),
+            CONTEXT_USAGE_REFRESH_MS,
+          );
+          return;
+        }
+        // The host proved the session idle: any hold flag is stale.
+        setBackgroundHold(false);
 
         eventStreamGraceActiveRef.current = false;
         eventStreamGraceTimerRef.current = null;
@@ -2960,24 +2998,31 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
     const startedAt = Date.now();
 
-    while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
-      if (runId !== undefined && promptRunIdRef.current !== runId) return;
-      try {
-        const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
-        if (res.ok) {
-          const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
-          const state = data.state;
-          if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
-            await finishPromptWithoutStream(sid, runId);
-            return;
+      while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
+        if (runId !== undefined && promptRunIdRef.current !== runId) return;
+        try {
+          const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
+          if (res.ok) {
+            const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
+            const state = data.state;
+            if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
+              // #229 E3 (finding 4): a background hold keeps the row visible
+              // instead of the settlement clearing the run (same rule as the
+              // 15s reconciliation).
+              if (data.running && snapshotAsyncHold(state)) {
+                setBackgroundHold(true);
+              } else {
+                await finishPromptWithoutStream(sid, runId);
+                return;
+              }
+            }
           }
+        } catch {
+          // SSE remains the primary completion path.
         }
-      } catch {
-        // SSE remains the primary completion path.
+        await delay(PROMPT_SETTLE_POLL_MS);
       }
-      await delay(PROMPT_SETTLE_POLL_MS);
-    }
-  }, [finishPromptWithoutStream]);
+    }, [finishPromptWithoutStream]);
 
   const waitForBashSettlement = useCallback(async (sid: string) => {
     const recoveryId = bashRecoveryIdRef.current + 1;
@@ -3042,7 +3087,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       const busy = data.running && state
         && (state.isStreaming || state.isPromptRunning || state.isCompacting);
-      if (busy || !agentRunningRef.current) return;
+      // #229 E3 (finding 4): while the SDK reports a background hold the run
+      // is legitimately neither streaming nor prompt-running — the 15s
+      // reconciliation must not clear agentRunning out from under the row;
+      // the hold ends on resumed activity or with the settle frames. The
+      // snapshot also establishes the row when the live awaitingAsyncWork
+      // frame was missed.
+      if (data.running && snapshotAsyncHold(state)) setBackgroundHold(true);
+      if (busy || (data.running && snapshotAsyncHold(state)) || !agentRunningRef.current) return;
       if (state) {
         if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt ?? null);
         if (state.extensionStatuses !== undefined) setExtensionStatuses(state.extensionStatuses ?? []);
@@ -3158,6 +3210,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         sdkAgentActiveRef.current = true;
         agentRunningRef.current = true;
         setAgentRunning(true);
+        // Resumed activity ends a background hold (#229 E3).
+        setBackgroundHold(false);
         setAgentPhase(waitingModelPhase());
         dispatch({ type: "start" });
         break;
@@ -3170,11 +3224,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // agent_end never clears a wait; only agent_settled / session_settled
         // (or a wait's own ended frame) does.
         setActiveWaits((current) => applyAgentEndToWaits(current, event));
-        if (!agentRunningRef.current || agentEndContinues(event)) break;
-        // #229 E4: a terminal agent_end leaves the run held until the settle
-        // frames land — keep a visible "finishing" phase for that window
-        // instead of an empty transcript. settleUiStage() clears it on
-        // agent_settled / session_settled / the poll fallback.
+        if (!agentRunningRef.current) break;
+        if (agentEndContinues(event)) {
+          // #229 E3: a pause only outside work can resume is the real
+          // background hold — show it; a retry/continuation pause needs
+          // nothing beyond the existing phase.
+          if (agentEndAwaitsAsyncWork(event)) setBackgroundHold(true);
+          break;
+        }
+        // #229 E4: a TERMINAL agent_end (isTerminal !== false and not
+        // flagged willContinue) leaves the run held until the settle frames
+        // land — keep a visible "finishing" phase for that window instead of
+        // an empty transcript. settleUiStage() clears it on agent_settled /
+        // session_settled / the poll fallback. Pauses (#229 review round 2)
+        // never enter finishing: the run goes on, they are not the end.
+        setBackgroundHold(false);
         setAgentPhase({ kind: "finishing" });
         setRetryInfo(null);
         setFallbackInfo(null);
@@ -3353,6 +3417,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (msg?.role === "user" || msg?.role === "custom") {
           break;
         }
+        // Resumed model output ends a background hold (#229 E3).
+        setBackgroundHold(false);
         if (msg) {
           dispatch({ type: "update", message: normalizeToolCalls(msg as AgentMessage) });
         }
@@ -3759,6 +3825,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     promptRunIdRef.current = promptRunId;
     agentRunningRef.current = true;
     setAgentRunning(true);
+    // A new local send ends any background hold the previous run left visible.
+    setBackgroundHold(false);
     syncWaitTiming(null, null);
     setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : waitingModelPhase());
     dispatch({ type: "start" });
@@ -4509,6 +4577,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!agentState?.running || !current()) return;
       loadTools(sid);
       const state = agentState.state;
+      // Mid-turn attach onto a run the host reports held by outside work
+      // restores the background row (#229 E3, finding 4): the run is live
+      // even though no loop is streaming.
+      if (!state?.isStreaming && !state?.isPromptRunning && snapshotAsyncHold(state)) {
+        agentRunningRef.current = true;
+        setAgentRunning(true);
+        setBackgroundHold(true);
+        setAgentPhase({ kind: "finishing" });
+      }
       if (state?.isStreaming || state?.isPromptRunning) {
         sdkAgentActiveRef.current = Boolean(state.isStreaming);
         rpcPromptPendingRef.current = Boolean(state.isPromptRunning);
@@ -4778,7 +4855,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, longWait, activeWaits, smartTodoSignal, subagents, planMode, goal, goalLoading,
     notices: noticeState.visible, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection: isNew && newSessionModel === null,
-    agentPhase,
+    agentPhase, backgroundHold,
     isNew,
     historyHasEarlier: historyBrowsing ? (historyOverlay?.hasEarlier ?? false) : historyHasEarlier,
     historyLoading, handleLoadEarlier,

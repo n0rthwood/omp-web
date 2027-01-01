@@ -192,6 +192,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     notices, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection,
     agentPhase,
+    backgroundHold,
     isNew,
     historyHasEarlier, historyLoading, handleLoadEarlier,
     sessionIdRef, scrollContainerRef, scrollContentRef,
@@ -219,13 +220,6 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     return () => onRespondSideDialog?.(null);
   }, [respondToExtensionUi, onRespondSideDialog]);
   const sessionBusy = agentRunning || bashRunning;
-  // #229 E3: subagents still pending/running hold the run after the model
-  // stopped (the SDK emits no session_stop while background work holds it).
-  // Show that hold instead of an empty transcript.
-  const activeSubagentCount = useMemo(
-    () => subagents.filter((subagent) => subagent.status === "pending" || subagent.status === "running").length,
-    [subagents],
-  );
   // #170/#186: one clock for both waiting labels (transcript + history pill),
   // derived from the server waitStartedAt stamp. Model output streaming
   // ends the wait even though the phase stays waiting_model.
@@ -1316,7 +1310,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming tokensPerSecond={tokensPerSecond} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} smartTodoControlMode={smartTodoInline.controlMode} smartTodoPendingOwnerDecisions={smartTodoInline.pendingOwnerDecisions} />
             )}
 
-            {!historyBrowsing && agentRunning && !streamState.streamingMessage && (agentPhase || smartTodoCheckText) && (
+            {!historyBrowsing && agentRunning && !streamState.streamingMessage && !backgroundHold && (agentPhase || smartTodoCheckText) && (
               <div className="py-2 text-[13px] text-text-muted">
                 <span className="animate-[pulse_1.5s_infinite]" data-testid={smartTodoCheckText ? "smart-todo-check-status" : undefined}>
                   {smartTodoCheckText || phaseLabel(agentPhase, t)}
@@ -1327,11 +1321,15 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               </div>
             )}
 
-            {/* #229 E3: background jobs / subagents hold the run after the
-                model is done; name the hold so it is not read as idle. */}
-            {!historyBrowsing && agentRunning && !streamState.streamingMessage && activeSubagentCount > 0 && (
+            {/* #229 E3 / review round 2: only a REAL background hold the SDK
+                signals (agent_end awaitingAsyncWork, or a host snapshot with
+                pending async work and unsettled) shows this row — running
+                subagents while the main agent still streams or runs tools is
+                not a background wait. It replaces the phase row so the
+                stale waiting-model label never sits above it. */}
+            {!historyBrowsing && agentRunning && !streamState.streamingMessage && backgroundHold && (
               <div className="py-2 text-[13px] text-text-muted" data-testid="background-work-status">
-                <span className="animate-[pulse_1.5s_infinite]">{t("chat.waitingSubagents", { count: activeSubagentCount })}</span>
+                <span className="animate-[pulse_1.5s_infinite]">{t("chat.waitingBackground")}</span>
               </div>
             )}
 

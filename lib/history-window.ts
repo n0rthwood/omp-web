@@ -403,12 +403,25 @@ export function refreshMayInstall(
 
 /**
  * One logical prompt can emit multiple agent_end events mid-turn (retry,
- * recovery, compaction continuation — the SDK flags them willContinue:true).
- * Only a terminal agent_end settles the streaming stage and triggers the
- * coalesced completion refresh (#124). Exported decision seam for tests.
+ * recovery, compaction continuation). SDK 19.8.6 encodes every stopped loop
+ * as an `agent_end` flagged isTerminal (session/loop-end-wire.ts): a pause of
+ * the open run carries isTerminal:false; only the run's end carries
+ * isTerminal:true. Older hosts only carried willContinue:true (#124). Only a
+ * terminal agent_end settles the streaming stage and triggers the coalesced
+ * completion refresh. Exported decision seam for tests.
  */
-export function agentEndContinues(event: { willContinue?: unknown }): boolean {
+export function agentEndContinues(event: { willContinue?: unknown; isTerminal?: unknown }): boolean {
+  if (event.isTerminal === false) return true;
   return event.willContinue === true;
+}
+
+/**
+ * True when an agent_end is a pause whose only possible resume is outside
+ * work (a background job, child agent or peer message) — the SDK's live
+ * signal that the run is held in the background (#229 E3).
+ */
+export function agentEndAwaitsAsyncWork(event: { awaitingAsyncWork?: unknown }): boolean {
+  return event.awaitingAsyncWork === true;
 }
 
 /**
