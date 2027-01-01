@@ -197,9 +197,18 @@ export function transitionPendingQueued(
   clientId: string,
   status: PendingQueuedStatus,
   error?: string,
+  from?: readonly PendingQueuedStatus[],
 ): PendingQueuedMessage[] {
-  if (!list.some((entry) => entry.clientId === clientId)) return list;
-  return list.map((entry) => entry.clientId === clientId
+  // #227: `from` restricts the transition to entries whose CURRENT status is
+  // in the allow-list. The admission receipt (HTTP response / host frame) can
+  // arrive after message_end already settled the row `delivered`; an
+  // unconditional write would resurrect it as `queued`. The predicate applies
+  // to BOTH the eligibility check and each mapped entry, so an entry sharing
+  // a clientId with an eligible one is never modified by it.
+  const eligible = (entry: PendingQueuedMessage) => entry.clientId === clientId
+    && (from === undefined || from.includes(entry.status));
+  if (!list.some(eligible)) return list;
+  return list.map((entry) => eligible(entry)
     ? { ...entry, status, ...(error ? { error } : {}) }
     : entry);
 }
@@ -225,8 +234,12 @@ function firstOpenPending(
  *  get_state / SSE reconnect): entries the server still holds are queued,
  *  entries it no longer holds but that have not been delivered yet stay
  *  visible as sending until their message_end (or a state refresh) settles
- *  them. Server texts with no local entry are seeded as recovered queued
- *  messages so a page refresh does not lose the queue view. */
+ *  them. Server texts with no local entry — of ANY status — are seeded as
+ *  recovered queued messages so a page refresh does not lose the queue view.
+ *  #227: counting terminal (delivered/failed) rows here too prevents the
+ *  seeder from re-creating a `recovered:<kind>:<i>:<text>` clientId that a
+ *  settled row already holds, which used to resurrect the settled row (the
+ *  by-id transition then matched both entries). */
 export function reconcilePendingQueuedWithQueue(
   list: PendingQueuedMessage[],
   queue: QueuedMessages,
@@ -244,8 +257,10 @@ export function reconcilePendingQueuedWithQueue(
   }
   for (let i = 0; i < held.length; i++) {
     const h = held[i];
-    const already = next.filter((entry) => entry.kind === h.kind && entry.text === h.text
-      && (entry.status === "sending" || entry.status === "queued")).length;
+    // #227: any local row for this kind+text (open OR terminal) counts as
+    // "already represented" — seeding a second one would collide the
+    // deterministic recovered clientId and resurrect a settled row.
+    const already = next.filter((entry) => entry.kind === h.kind && entry.text === h.text).length;
     const want = held.slice(0, i + 1).filter((x) => x.kind === h.kind && x.text === h.text).length;
     if (already < want) {
       const clientId = `recovered:${h.kind}:${i}:${h.text}`;
@@ -277,7 +292,11 @@ export function applyQueuedMessageStatus(
     ?? (status.promptId && list.find((e) => e.promptId === status.promptId))
     ?? firstOpenPending(list, status.text, status.kind);
   if (!byId) return list;
-  return transitionPendingQueued(list, byId.clientId, status.state, status.error);
+  // #227: a stale frame (clientId/promptId matched a settled row) must be a
+  // no-op, not a resurrection; the lookup precedence stays as-is on purpose —
+  // falling through to the text match would apply this frame to a different
+  // open submission with identical text+kind.
+  return transitionPendingQueued(list, byId.clientId, status.state, status.error, ["sending", "queued"]);
 }
 
 // §10 wait timers: long `wait` tool calls as an activity SET, not a single
@@ -3132,7 +3151,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (typeof event.streamingBehavior === "string" && typeof event.promptId === "string") {
           const promptId = event.promptId;
           const errorMessage = typeof event.errorMessage === "string" ? event.errorMessage : undefined;
-          setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "failed", errorMessage));
+          // #227: a late prompt_error must not flip an already-delivered row.
+          setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "failed", errorMessage, ["sending", "queued"]));
           if (sessionIdRef.current) void loadOutline();
         }
         restoreRejectedPrompt(event);
@@ -4206,7 +4226,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       });
     } catch (e) {
       setPendingQueuedMessages((current) => {
-        const next = transitionPendingQueued(current, clientId, "failed", e instanceof Error ? e.message : String(e));
+        // #227: a late failure must not flip an already-delivered row.
+        const next = transitionPendingQueued(current, clientId, "failed", e instanceof Error ? e.message : String(e), ["sending", "queued"]);
         return next;
       });
       void loadOutline();
@@ -4215,8 +4236,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     // The HTTP response awaits the host's queue admission: this is the
     // receipt. The host's queued_message_status frame (when it arrives)
-    // re-confirms the same transition by id/text.
-    setPendingQueuedMessages((current) => transitionPendingQueued(current, clientId, "queued"));
+    // re-confirms the same transition by id/text. #227: the receipt can
+    // land AFTER message_end settled the row delivered (the steer was
+    // injected before the HTTP response resolved) — apply only while the
+    // row is still sending so a late receipt never resurrects it.
+    setPendingQueuedMessages((current) => transitionPendingQueued(current, clientId, "queued", undefined, ["sending"]));
     confirmQueuedDraft(sid, draftKey, message);
     resumeAutoFollow();
   }, [loadOutline, restoreFailedSubmission, resumeAutoFollow]);
@@ -4255,10 +4279,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         streamingBehavior: behavior,
         ...(piImages?.length ? { images: piImages } : {}),
       });
-      setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "queued"));
+      // #227: same late-receipt guard as sendQueuedMessage — only while
+      // the row is still sending.
+      setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "queued", undefined, ["sending"]));
       resumeAutoFollow();
     } catch (e) {
-      setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "failed", e instanceof Error ? e.message : String(e)));
+      // #227: a late failure must not flip an already-delivered row.
+      setPendingQueuedMessages((current) => transitionPendingQueued(current, promptId, "failed", e instanceof Error ? e.message : String(e), ["sending", "queued"]));
       void loadOutline();
       submissions.untrack(submission);
       restoreFailedSubmission("Failed to queue prompt:", e, message, images, draftKey);
