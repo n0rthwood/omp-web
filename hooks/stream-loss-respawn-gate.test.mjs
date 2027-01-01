@@ -1,0 +1,58 @@
+// #228 review P2: the reconnect gate that keeps an idle-reaped host dead
+// during the extended SSE grace (no auto-respawn loop defeating
+// OMP_WEB_HOST_IDLE_MS), while every active-run / unexpected-disconnect
+// loss still hands over to the resync coordinator immediately.
+// Individually runnable: bun test hooks/stream-loss-respawn-gate.test.mjs
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "bun:test";
+
+const { streamLossNeedsImmediateResync } = await import("./useAgentSession.ts");
+
+const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
+const start = source.indexOf("const failAndResync = () => {");
+assert.ok(start >= 0, "anchor not found: failAndResync");
+const failoverSource = source.slice(start, source.indexOf("const timeout = setTimeout(failAndResync", start));
+
+const response = (ok, body) => async () => ({ ok, json: async () => body });
+
+test("settled page + confirmed idle reap keeps the stream closed (no respawn)", async () => {
+  const immediate = await streamLossNeedsImmediateResync(false, response(true, { running: false }));
+  assert.equal(immediate, false);
+});
+
+test("an active local view resyncs immediately without probing", async () => {
+  let probed = 0;
+  const immediate = await streamLossNeedsImmediateResync(true, async () => {
+    probed += 1;
+    return { ok: true, json: async () => ({ running: false }) };
+  });
+  assert.equal(immediate, true);
+  assert.equal(probed, 0, "mid-run recovery must not wait on a probe");
+});
+
+test("a live host resyncs immediately (re-attach, not a reap)", async () => {
+  const immediate = await streamLossNeedsImmediateResync(false, response(true, { running: true }));
+  assert.equal(immediate, true);
+});
+
+test("a failed or shapeless probe fails open to the immediate handover", async () => {
+  assert.equal(await streamLossNeedsImmediateResync(false, response(false, {})), true);
+  assert.equal(await streamLossNeedsImmediateResync(false, async () => {
+    throw new Error("network down");
+  }), true);
+  assert.equal(await streamLossNeedsImmediateResync(false, response(true, {})), true,
+    "absent `running` (older route shape) is not proof of a reap");
+});
+
+test("the stream-loss handoff is gated by the spawn-free probe (#228 review P2)", () => {
+  // The coordinator schedule must sit behind the gate, still latch-guarded
+  // (#176) and still re-checking generation/session after the probe await.
+  const gate = failoverSource.indexOf("streamLossNeedsImmediateResync(");
+  const latch = failoverSource.indexOf("if (handedOff) return;");
+  const schedule = failoverSource.indexOf("scheduleEventResyncRef.current(sid)");
+  assert.ok(latch >= 0 && gate > latch, "the probe must run only once per loss (after the latch)");
+  assert.ok(gate >= 0 && schedule > gate, "the resync schedule must sit behind the gate");
+  assert.match(failoverSource, /agentRunningRef\.current/, "an active local view must skip the probe and resync");
+  assert.match(failoverSource, /if \(isCurrent\(\) && sessionIdRef\.current === sid\) scheduleEventResyncRef\.current\(sid\);/);
+});

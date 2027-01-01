@@ -601,7 +601,10 @@ const PROMPT_SETTLE_MAX_MS = 20_000;
 // reaper window (default 10 min, activity-based), so the host is still warm.
 // A send after a genuinely long idle still resyncs — correct, the transcript
 // must catch up — but that is now the rare case, and the resync's own delta
-// walk keeps the reload incremental.
+// walk keeps the reload incremental. Operators who shorten the reaper window
+// below this grace (OMP_WEB_HOST_IDLE_MS) are covered by the spawn-free
+// reap gate in failAndResync (#228 review P2): a host confirmed reaped while
+// the page is settled is NOT respawned until the next explicit send.
 const EVENT_STREAM_IDLE_GRACE_MS = 300_000;
 const AGENT_STATE_RECONCILE_MS = 15_000;
 const CONTEXT_USAGE_REFRESH_MS = 1000;
@@ -672,6 +675,36 @@ class EventStreamConnectionError extends Error {
   constructor(public readonly status: Exclude<EventStreamConnectionStatus, "connected">) {
     super("Failed to connect to the agent event stream. Please try again.");
     this.name = "EventStreamConnectionError";
+  }
+}
+
+/**
+ * #228 review P2: should a lost event stream reconnect right now?
+ * The extended idle grace (EVENT_STREAM_IDLE_GRACE_MS) can outlive a
+ * shortened host idle window (`OMP_WEB_HOST_IDLE_MS`): the reaped wrapper's
+ * death frame closes the stream, and blindly resyncing would let the events
+ * route spawn a fresh host on every idle cycle until the grace expires —
+ * defeating the configured idle policy. When the page is settled, confirm
+ * the host state with a spawn-free probe first (GET /api/agent/[id] only
+ * re-attaches a live host, never spawns): a confirmed "no host running"
+ * leaves the stream closed, and the next send re-attaches or respawns
+ * explicitly through the pre-send path. Anything else — an active local
+ * view, a live host, a failed/ambiguous probe — keeps the immediate
+ * handover, so recovery during runs and from unexpected disconnects is
+ * unchanged.
+ */
+export async function streamLossNeedsImmediateResync(
+  locallyRunning: boolean,
+  probe: () => Promise<{ ok: boolean; json: () => Promise<{ running?: boolean }> }>,
+): Promise<boolean> {
+  if (locallyRunning) return true;
+  try {
+    const res = await probe();
+    if (!res.ok) return true;
+    const data = await res.json();
+    return data.running !== false;
+  } catch {
+    return true;
   }
 }
 
@@ -2328,7 +2361,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       discardEventSource(es);
       if (handedOff) return;
       handedOff = true;
-      if (isCurrent() && sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);
+      if (!isCurrent() || sessionIdRef.current !== sid) return;
+      // #228 review P2: the 5-min grace can outlive a shortened host idle
+      // window (OMP_WEB_HOST_IDLE_MS); a reaped wrapper's death frame would
+      // otherwise resync → re-spawn on every idle cycle until the grace
+      // expires, defeating the configured idle policy. Gate the handoff on
+      // the spawn-free state probe (see streamLossNeedsImmediateResync): a
+      // confirmed idle reap while the page is settled stays closed, and the
+      // next send re-attaches/respawns explicitly via the pre-send path.
+      void streamLossNeedsImmediateResync(
+        agentRunningRef.current,
+        () => fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`)),
+      ).then((immediate) => {
+        if (!immediate) return;
+        if (isCurrent() && sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);
+      });
     };
     const timeout = setTimeout(failAndResync, EVENT_STREAM_CONNECT_TIMEOUT_MS);
 

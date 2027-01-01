@@ -648,13 +648,17 @@ release/systemd/
   `agent_end` carries `messages`, so an arm site there silently never fires —
   do not add `agent_end` to the full-decode set. (2) A pending recap keeps the
   reaper from reaping (`recap.idleSeconds` can exceed the 10 min window).
+  (#228 review P2: an idle reap inside the page's 5-min SSE grace must not
+  auto-respawn — `streamLossNeedsImmediateResync` gates the reconnect on the
+  spawn-free GET /api/agent/[id] probe; `running:false` + settled page keeps
+  the stream closed.)
   (3) The wrapper stays attached after its last SSE listener leaves, so the
   attach-time delivery never reruns: a mounting page sends `recap_redeliver`
   once, after its stream connects, and the host re-emits the buffered frame
   (no new turn, no journal write); `agent_start` clears that buffer. (4) The
-  page closes its SSE `EVENT_STREAM_IDLE_GRACE_MS` (30 s) after a turn it ran
-  settles, so on such a page the live frame at +`idleSeconds` has no listener
-  and the recap shows only after the next mount. (5) `HostRecapFrame.turn`
+  page closes its SSE `EVENT_STREAM_IDLE_GRACE_MS` (5 min, #228) after a turn
+  it ran settles, so on such a page the live frame at +`idleSeconds` may have
+  no listener and the recap shows only after the next mount. (5) `HostRecapFrame.turn`
   (#203) is the 1-based ordinal of the user turn the recap summarizes, counted
   host-side from `role:"user"` messages on the active branch
   (`countRecapTurn`, falling back to `session.messages`), buffered with the
@@ -893,7 +897,7 @@ Newer omp emits `compaction_start` / `compaction_end`; older versions emitted `a
 
 ### Running state polling + reconciliation
 - The sidebar polls `/api/agent/running` every 2.5 seconds while the tab is visible and pauses polling in background tabs. The session-list response remains the initial fallback.
-- `useAgentSession` treats per-session SSE as primary for chat events and opens it before each prompt. `prompt_done` completes the current UI stage and notification immediately, but the idle SSE stays open for a 30-second grace window and is reused by the next prompt. `agent_start` cancels that close timer; `agent_settled` finishes extension-injected runs that have no wrapper-level `prompt_done` and starts a fresh grace window. Do not close on the first `agent_end`: retries, compaction, and extension-queued messages can continue the same logical prompt.
+- `useAgentSession` treats per-session SSE as primary for chat events and opens it before each prompt. `prompt_done` completes the current UI stage and notification immediately, but the idle SSE stays open for a 5-minute grace window (#228; was 30 s) and is reused by the next prompt. A stream lost while the page is settled reconnects immediately UNLESS a spawn-free state probe (`GET /api/agent/[id]`) confirms the host was idle-reaped (`running:false`) — then the stream stays closed and the next send re-attaches/respawns explicitly (#228 review P2: without this gate, a shortened `OMP_WEB_HOST_IDLE_MS` reaps the host inside the grace and every death frame re-spawns it). `agent_start` cancels that close timer; `agent_settled` finishes extension-injected runs that have no wrapper-level `prompt_done` and starts a fresh grace window. Do not close on the first `agent_end`: retries, compaction, and extension-queued messages can continue the same logical prompt.
 - While a run is active, `useAgentSession` periodically calls `GET /api/agent/[id]` and also reconciles on `visibilitychange`/`online`. This fixes missed terminal events from background tabs or half-open connections.
 - Prompt runs use a monotonic run id; late SSE or slow reconciliation responses from an old run must be ignored so they cannot resurrect stale streaming bubbles.
 - Composer drafts are settled per prompt (#88). Every `prompt` command carries a client-generated `promptId`; `lib/rpc-manager.ts` echoes it in that prompt's `prompt_done` / `prompt_error`, plus `streamingBehavior` for a prompt queued into a running turn (which reports its own `prompt_done`). `useAgentSession` confirms or restores only the submission tracked under that id, so another tab's prompt, a queued slash command, a stale event, or an event without an id (older remote) never touches a draft that is not theirs; the poll fallback and an abort never confirm. Steer / follow-up emit no turn event: their awaited HTTP response confirms the draft. Rollout order: upgrade the remotes before the gateway. The gateway serves the UI, and a new UI talking to a remote that does not echo `promptId` never confirms its prompts (their drafts stay pending and reappear as editable text after a reload). Known limit (#70): no cross-tab draft sync, see the `lib/draft-store.ts` header.
