@@ -4617,6 +4617,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (snapshotAsyncHold(state)) {
         agentRunningRef.current = true;
         setAgentRunning(true);
+        // #229 review round 2 (finding 1): the adopted run is SDK-active even
+        // though no agent_start was seen. If the outside work finishes
+        // without a new turn (or the job is cancelled), session_settled is
+        // the ONLY settlement frame — the settle handler drops it unless the
+        // run is marked active, stranding the row until the 15s
+        // reconciliation and skipping the completion callback.
+        sdkAgentActiveRef.current = true;
         setBackgroundHold(true);
         setAgentPhase({ kind: "finishing" });
       }
