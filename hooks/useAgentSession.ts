@@ -34,6 +34,7 @@ import { applyLiveOutlineJobStatus, type SessionOutline, type SessionOutlineEntr
 import {
   EARLIER_PAGE_SIZE,
   INITIAL_HISTORY_WINDOW,
+  agentEndAwaitsAsyncWork,
   agentEndContinues,
   applyRefreshedWindow,
   clearHistoryCache,
@@ -103,7 +104,12 @@ function streamReducer(state: StreamingState, action: StreamAction): StreamingSt
       return { isStreaming: true, streamingMessage: action.message };
     case "end":
     case "reset":
-      return { isStreaming: false, streamingMessage: null };
+      // #229 review round 2 (finding 2): the hold reconciliation dispatches
+      // reset on every 15s poll while a hold is held; an already-quiet
+      // stream must keep its identity or every tick re-renders the tree.
+      return state.isStreaming || state.streamingMessage
+        ? { isStreaming: false, streamingMessage: null }
+        : state;
     default:
       return state;
   }
@@ -115,6 +121,10 @@ interface AgentEvent {
   state?: unknown;
   /** SDK flags mid-prompt agent_end continuations (#124). */
   willContinue?: boolean;
+  /** SDK 19.8.6 wire flag: false while the run goes on (loop-end-wire.ts). */
+  isTerminal?: boolean;
+  /** SDK 19.8.6 wire flag: a non-terminal end only outside work can resume. */
+  awaitingAsyncWork?: boolean;
   [key: string]: unknown;
 }
 
@@ -152,6 +162,90 @@ type AgentStateResponse = {
   /** Active long `wait` tool calls (§10); absent on older hosts. An
    *  explicit empty array is authoritative (no waits in flight). */
   activeWaits?: ActiveWaitSnapshot[] | null;
+  /** The run is held by background jobs / child agents / queued peer
+   *  messages (#229 E3); absent on older hosts. */
+  hasPendingAsyncWork?: boolean;
+  /** Same predicate as the `session_settled` frame: idle with nothing queued
+   *  or pending (#229 E3); absent on older hosts. */
+  isSettled?: boolean;
+};
+
+// #229 E3 (finding 4): a host snapshot proves the background hold when the
+// session loop itself is quiet, outside work can still wake it, and the
+// settle predicate says the session is not done. Without the quiet-loop
+// gate a running subagent while the main agent still streams or runs tools
+// would also report a hold — the exact false positive the finding names.
+// Older hosts omit both fields (isSettled undefined) and never report one.
+export function snapshotReportsAsyncHold(state?: AgentStateResponse | null): boolean {
+  return Boolean(
+    state?.hasPendingAsyncWork
+    && state?.isSettled === false
+    && !state.isStreaming && !state.isPromptRunning && !state.isCompacting,
+  );
+}
+
+// #229 review round 2 (findings 2, 3): the authoritative snapshot reconciles
+// the background-hold flag in BOTH directions. "hold" — the loop is quiet
+// with waking outside work outstanding; "clear" — the host proves resumed
+// activity (a reconnect that missed the resuming agent_start would otherwise
+// keep the stale label through tool execution, finding 3) or termination.
+export type BackgroundHoldSignal = "hold" | "clear";
+
+export function backgroundHoldSignal(data: { running?: boolean }, state?: AgentStateResponse | null): BackgroundHoldSignal {
+  return data.running && snapshotReportsAsyncHold(state) ? "hold" : "clear";
+}
+
+// #229 review round 3 (finding 1): a get_state snapshot is STALE when the
+// client has already applied hold-relevant activity whose ring seq is past
+// the snapshot's own hostSeq — the snapshot was taken before that activity
+// and cannot reflect it. Resumption does not change the prompt run id, so
+// the run-boundary guards miss it: applying a stale hold snapshot would
+// discard the fresh streaming partial (its reset) and reinstate the
+// background label over a resumed run, and a stale busy snapshot would clear
+// a hold a newer pause raised. Polling paths drop stale snapshots entirely
+// and re-check on the next poll. hostSeq absent (older wrapper) → unknown →
+// not stale, matching pre-fix behavior.
+export function snapshotIsStale(data: { hostSeq?: unknown }, appliedActivitySeq: number): boolean {
+  return typeof data.hostSeq === "number"
+    && Number.isFinite(data.hostSeq)
+    && appliedActivitySeq > data.hostSeq;
+}
+
+// #229 review round 4 (P2): the activity watermark alone leaves
+// snapshot-vs-snapshot ordering unchecked — with SSE interrupted, two
+// overlapping reconciliation requests can resolve out of order (a newer
+// snapshot at seq 120 establishes a hold, then a delayed busy snapshot at
+// seq 100 passes the unchanged activity watermark and clears it). Each
+// polling path tracks the newest hold-relevant snapshot seq it has APPLIED
+// (appliedSnapshotSeqRef) and applies the same staleness rule to it before
+// mutating hold/transcript state; an accepted snapshot advances the
+// watermark (last applied, not running max — same respawn rationale as
+// markAppliedActivitySeq). hostSeq absent → unknown → applied, watermark
+// untouched.
+export function acceptHoldSnapshot(
+  data: { hostSeq?: unknown },
+  appliedActivitySeq: number,
+  appliedSnapshotSeq: number,
+): { stale: boolean; seq: number } {
+  if (snapshotIsStale(data, appliedActivitySeq)) return { stale: true, seq: appliedSnapshotSeq };
+  const hostSeq = typeof data.hostSeq === "number" && Number.isFinite(data.hostSeq)
+    ? data.hostSeq
+    : null;
+  if (hostSeq === null) return { stale: false, seq: appliedSnapshotSeq };
+  if (hostSeq < appliedSnapshotSeq) return { stale: true, seq: appliedSnapshotSeq };
+  return { stale: false, seq: hostSeq };
+}
+
+// Event types whose applied copies advance the staleness watermark: exactly
+// the frames that flip the background-hold flag (agent_start, message_*,
+// and the pause/terminal agent_end). Same mirror style as the events route's
+// OMITTED_EVENT_TYPES.
+const ACTIVITY_SEQ_EVENT_TYPES: Record<string, true> = {
+  agent_start: true,
+  agent_end: true,
+  message_start: true,
+  message_update: true,
+  message_end: true,
 };
 
 export interface QueuedMessages {
@@ -396,19 +490,21 @@ export function restoreActiveWaits(current: ActiveWait[], snapshot: unknown): Ac
   });
 }
 
-/** Clear every wait: only for confirmed run termination (agent_settled,
- *  or a state poll proving the host idle). */
+/** Clear every wait: only for confirmed run termination (agent_settled /
+ *  session_settled, or a state poll proving the host idle). */
 export function clearActiveWaits(list: ActiveWait[]): ActiveWait[] {
   return list.length === 0 ? list : [];
 }
 
-/** agent_settled is the only lifecycle event that proves the run ended. */
+/** agent_settled / session_settled are the lifecycle events that prove the
+ *  run ended (#229 E1: the SDK's wire name is session_settled). */
 export function applyAgentSettledToWaits(list: ActiveWait[]): ActiveWait[] {
   return clearActiveWaits(list);
 }
 
 /** agent_end never clears a wait: willContinue ends continue the run and a
- *  final end still leaves the run until agent_settled confirms it. */
+ *  final end still leaves the run until agent_settled / session_settled
+ *  confirms it. */
 export function applyAgentEndToWaits(
   list: ActiveWait[],
   _event: { willContinue?: unknown },
@@ -574,6 +670,9 @@ export type AgentPhase =
   | { kind: "waiting_model"; admittedAt?: number | null; waitStartedAt?: number | null }
   | { kind: "running_command" }
   | { kind: "running_tools"; tools: { id: string; name: string }[] }
+  /** #229 E4: the model stopped but the run is still held (stop-hook judge,
+   *  background jobs, settle hops) until session_settled lands. */
+  | { kind: "finishing" }
   | null;
 
 export interface CompactResultInfo {
@@ -1001,6 +1100,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const { messages, entryIds } = transcript;
   const [streamState, dispatch] = useReducer(streamReducer, { isStreaming: false, streamingMessage: null });
   const [agentRunning, setAgentRunning] = useState(false);
+  // #229 E3 / review round 2: the run is held in the BACKGROUND — a genuine
+  // hold the SDK signals live (agent_end awaitingAsyncWork) or a snapshot
+  // proves (hasPendingAsyncWork && !isSettled). Not "subagents happen to be
+  // running", which also holds while the main agent executes tools.
+  const [backgroundHold, setBackgroundHold] = useState(false);
   const [bashRunning, setBashRunning] = useState(false);
   const [pendingBash, setPendingBash] = useState<{ command: string; excludeFromContext: boolean } | null>(null);
   const [modelNames, setModelNames] = useState<Record<string, string>>({});
@@ -1187,8 +1291,35 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   webUsernameRef.current = webUsername;
   const agentRunningRef = useRef(false);
   const sdkAgentActiveRef = useRef(false);
+  // #229 review round 3 (finding 1): ring seq of the newest hold-relevant
+  // activity ACTUALLY APPLIED by handleAgentEvent (see snapshotIsStale).
+  // Guards the polling paths against a slow get_state response whose
+  // snapshot predates activity the client already rendered.
+  const appliedActivitySeqRef = useRef(0);
+  // #229 review round 4 (P2): ring seq of the newest hold-relevant SNAPSHOT
+  // actually applied by a polling path (see acceptHoldSnapshot). Ordered
+  // against SSE activity by appliedActivitySeqRef; ordered snapshot-vs-
+  // snapshot by this one, so a delayed response from an overlapping poll
+  // round can never undo a hold a newer applied snapshot established.
+  const appliedSnapshotSeqRef = useRef(0);
+  // #229 review round 5 (P2): bumped whenever a resync (or a session mount)
+  // re-anchors the two watermarks to a host's seq domain. Each polling
+  // request captures this BEFORE issuing the fetch; if the value changed by
+  // the time the response lands, the snapshot came from a REPLACED host —
+  // the host ring restarts at zero, so its (possibly larger, definitely
+  // unrelated) hostSeq would sail past the freshly re-anchored watermark
+  // and poison it, rejecting every genuine snapshot until it caught up or
+  // another resync occurred. A response crossing a committed generation
+  // change is dropped regardless of hostSeq.
+  const resyncGenerationRef = useRef(0);
   const rpcPromptPendingRef = useRef(false);
   const notifiedPromptRunIdRef = useRef(-1);
+  // #229 review round 2 (finding 5): whether the CURRENT stage already ran its
+  // completion notification. prompt_done notifies first on an ordinary prompt
+  // and its settle frames follow; without this marker session_settled would
+  // notify a second time. Reset on every genuinely new stage (agent_start,
+  // local send) so extension-injected runs notify independently.
+  const stageNotifiedRef = useRef(false);
   const bashRunningRef = useRef(false);
   const bashRecoveryIdRef = useRef(0);
   const handleAgentEventRef = useRef<((event: AgentEvent) => void) | null>(null);
@@ -2573,6 +2704,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Commit + release exactly once per attempt (released latch), against
     // THIS attempt's fresh (validated) boundary.
     historyBoundaryRef.current = connection.historyBoundary;
+    // #229 review round 3 (finding 1): re-anchor the staleness watermark to
+    // the fresh boundary. Everything ≤ boundary is durable journal content
+    // this resync just installed, and the live stream only delivers
+    // hostSeq > boundary from here — so the watermark can never exceed a
+    // subsequent snapshot's hostSeq from the same host (monotonic ring),
+    // and after a host respawn (seq domain restarts low) this replaces the
+    // dead host's watermark instead of stranding it and flagging every
+    // fresh snapshot stale.
+    appliedActivitySeqRef.current = connection.historyBoundary.seq;
+    // #229 review round 4 (P2): the snapshot watermark re-anchors to the
+    // same fresh boundary — everything ≤ boundary is durable content this
+    // resync installed, and a host respawn (seq domain restarts low) must
+    // not strand the dead host's snapshot watermark.
+    appliedSnapshotSeqRef.current = connection.historyBoundary.seq;
+    // #229 review round 5 (P2): the generation advances at the EXACT commit
+    // point of this re-anchor, so any poll still in flight against the old
+    // host is recognized as crossing a domain change when it lands.
+    resyncGenerationRef.current += 1;
     if (!attempt.released) {
       attempt.released = true;
       releaseLiveBuffer();
@@ -2784,6 +2933,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunningRef.current = false;
     setAgentRunning(false);
     setAgentPhase(null);
+    // Settlement ends any background hold with the run.
+    setBackgroundHold(false);
     syncWaitTiming(null, null);
     setRetryInfo(null);
     // The banner is turn-scoped: a settled run's fallback is history (the
@@ -2796,6 +2947,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const notifyPromptStage = useCallback((runId: number) => {
     if (notifiedPromptRunIdRef.current === runId) return false;
     notifiedPromptRunIdRef.current = runId;
+    stageNotifiedRef.current = true;
+    onAgentEnd?.();
+    return true;
+  }, [onAgentEnd]);
+
+  // Completion seam for settlement paths: notify once per stage. The stage
+  // marker resets on agent_start / local send, so a run that began after a
+  // command's prompt_done already notified still gets its own completion.
+  const notifyStageSettled = useCallback(() => {
+    if (stageNotifiedRef.current) return false;
+    stageNotifiedRef.current = true;
     onAgentEnd?.();
     return true;
   }, [onAgentEnd]);
@@ -2855,17 +3017,42 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         || !eventStreamGraceActiveRef.current
       ) return;
 
+      // #229 review round 5 (P2): capture the re-anchor generation BEFORE the
+      // request; a host replacement committing while this get_state is in
+      // flight means the response belongs to the old host's seq domain.
+      const anchorGeneration = resyncGenerationRef.current;
       try {
         const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
+        const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
         if (
           generation !== eventStreamGraceGenerationRef.current
           || sessionIdRef.current !== sid
           || !eventStreamGraceActiveRef.current
         ) return;
+        if (anchorGeneration !== resyncGenerationRef.current) {
+          // The watermarks were re-anchored while this request was in flight:
+          // the snapshot comes from a replaced host. Drop it regardless of
+          // hostSeq and re-check on the next grace tick.
+          eventStreamGraceTimerRef.current = setTimeout(() => void checkServerIdle(), PROMPT_SETTLE_POLL_MS);
+          return;
+        }
         refreshErrorRef.current = null;
         setRefreshError(null);
+
+        // #229 review round 3 (finding 1): same stale-snapshot guard as the
+        // 15s reconciliation — the stream is still open here, so applied
+        // activity (resumed agent_start, streaming updates) can outpace this
+        // in-flight get_state. Retry on the next grace tick instead of
+        // overwriting what the live stream just produced.
+        // #229 review round 4 (P2): also ordered against snapshots this
+        // grace loop already applied (out-of-order overlapping rounds).
+        const snap = acceptHoldSnapshot(data, appliedActivitySeqRef.current, appliedSnapshotSeqRef.current);
+        if (snap.stale) {
+          eventStreamGraceTimerRef.current = setTimeout(() => void checkServerIdle(), PROMPT_SETTLE_POLL_MS);
+          return;
+        }
+        appliedSnapshotSeqRef.current = snap.seq;
 
         const state = data.state;
         setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
@@ -2883,6 +3070,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           rpcPromptPendingRef.current = Boolean(state?.isPromptRunning);
           agentRunningRef.current = true;
           setAgentRunning(true);
+          setBackgroundHold(snapshotReportsAsyncHold(state));
           if (state?.admittedAt !== undefined || state?.waitStartedAt !== undefined) {
             syncWaitTiming(state.admittedAt ?? null, state.waitStartedAt ?? null);
           }
@@ -2902,7 +3090,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           );
           return;
         }
-
+        // #229 E3 (finding 4): a background hold keeps the stream open — the
+        // session_settled that ends the row can still arrive; closing here
+        // would strand the row with no settle path.
+        if (data.running && snapshotReportsAsyncHold(state)) {
+          setBackgroundHold(true);
+          eventStreamGraceTimerRef.current = setTimeout(
+            () => void checkServerIdle(),
+            CONTEXT_USAGE_REFRESH_MS,
+          );
+          return;
+        }
+        // The host proved the session idle: any hold flag is stale.
+        setBackgroundHold(false);
 
         eventStreamGraceActiveRef.current = false;
         eventStreamGraceTimerRef.current = null;
@@ -2945,34 +3145,69 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (promptWasPending) {
         notifyPromptStage(runId);
       } else if (agentWasActive && wasRunning) {
-        onAgentEnd?.();
+        // #229 review round 2 (finding 5): once per stage — a prompt_done /
+        // settle frame that landed before this fallback already notified.
+        notifyStageSettled();
       }
       if (sid) scheduleEventStreamClose(sid);
     }
-  }, [loadSession, notifyPromptStage, onAgentEnd, scheduleEventStreamClose, settleUiStage]);
+  }, [loadSession, notifyPromptStage, notifyStageSettled, scheduleEventStreamClose, settleUiStage]);
 
   const waitForPromptSettlement = useCallback(async (sid: string, runId?: number) => {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
     const startedAt = Date.now();
 
-    while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
-      if (runId !== undefined && promptRunIdRef.current !== runId) return;
-      try {
-        const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
-        if (res.ok) {
-          const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
-          const state = data.state;
-          if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
-            await finishPromptWithoutStream(sid, runId);
-            return;
+      while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
+        if (runId !== undefined && promptRunIdRef.current !== runId) return;
+        // #229 review round 5 (P2): see reconcileAgentState — a resync that
+        // re-anchors the watermarks mid-request makes this snapshot's hostSeq
+        // belong to the dead host's domain; drop it rather than re-poisoning
+        // the fresh anchor.
+        const anchorGeneration = resyncGenerationRef.current;
+        try {
+          const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
+          if (res.ok) {
+            const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
+            if (anchorGeneration !== resyncGenerationRef.current) {
+              await delay(PROMPT_SETTLE_POLL_MS);
+              continue;
+            }
+            // #229 review round 3 (finding 1): snapshot predates activity
+            // already applied (e.g. the resuming agent_start / message
+            // updates after a pause) — skip this round; the next poll
+            // re-reads fresh. Applying it would reset the transcript and
+            // reinstate the stale background label over the resumed run.
+            // #229 review round 4 (P2): also older than a snapshot already
+            // applied by an overlapping poll round.
+            const snap = acceptHoldSnapshot(data, appliedActivitySeqRef.current, appliedSnapshotSeqRef.current);
+            if (snap.stale) {
+              await delay(PROMPT_SETTLE_POLL_MS);
+              continue;
+            }
+            appliedSnapshotSeqRef.current = snap.seq;
+            const state = data.state;
+            if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
+              // #229 E3 (finding 4): a background hold keeps the row visible
+              // instead of the settlement clearing the run (same rule as the
+              // 15s reconciliation).
+              if (data.running && snapshotReportsAsyncHold(state)) {
+                setBackgroundHold(true);
+                // #229 review round 2 (finding 2): same rule as the 15s
+                // reconciliation — a quiet-loop snapshot proves any local
+                // streaming partial is stale, and the row needs none.
+                dispatch({ type: "reset" });
+              } else {
+                await finishPromptWithoutStream(sid, runId);
+                return;
+              }
+            }
           }
+        } catch {
+          // SSE remains the primary completion path.
         }
-      } catch {
-        // SSE remains the primary completion path.
+        await delay(PROMPT_SETTLE_POLL_MS);
       }
-      await delay(PROMPT_SETTLE_POLL_MS);
-    }
-  }, [finishPromptWithoutStream]);
+    }, [finishPromptWithoutStream]);
 
   const waitForBashSettlement = useCallback(async (sid: string) => {
     const recoveryId = bashRecoveryIdRef.current + 1;
@@ -3010,14 +3245,37 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const reconcileAgentState = useCallback(async (sid: string) => {
     if (!agentRunningRef.current) return;
     const runId = promptRunIdRef.current;
+    // #229 review round 5 (P2): capture the re-anchor generation before
+    // issuing the request so a host replacement (resync history-boundary
+    // commit / session mount) that lands while this get_state is in flight
+    // invalidates it — the host ring restarts at zero, so the old host's
+    // hostSeq must never be stored against the newly re-anchored watermarks.
+    const anchorGeneration = resyncGenerationRef.current;
     try {
       const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
       if (!res.ok) return;
-      const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
+      const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
+      // The response crossed a committed generation change: it came from the
+      // previous host. Drop it regardless of hostSeq; the next 15s tick
+      // re-reads from the current host.
+      if (anchorGeneration !== resyncGenerationRef.current) return;
       // A slow response can straddle a run boundary (previous run finished
       // and the user already started the next one while this request was in
       // flight) — everything in it is stale, drop it.
       if (promptRunIdRef.current !== runId) return;
+      // #229 review round 3 (finding 1): a response can ALSO straddle a
+      // pause/resume boundary INSIDE the run (resumption keeps the run id) —
+      // if hold-relevant activity with a higher ring seq was already applied
+      // (resuming agent_start / streaming updates), this snapshot predates
+      // it: applying it would reset the transcript, reinstate the background
+      // label over a resumed run, or clear a hold a newer pause raised.
+      // The next 15s tick re-reads fresh; live events keep flowing meanwhile.
+      // #229 review round 4 (P2): also ordered against snapshots the 15s
+      // loop already applied — a delayed overlapping response must not
+      // clear a hold a newer applied snapshot established.
+      const snap = acceptHoldSnapshot(data, appliedActivitySeqRef.current, appliedSnapshotSeqRef.current);
+      if (snap.stale) return;
+      appliedSnapshotSeqRef.current = snap.seq;
       refreshErrorRef.current = null;
       setRefreshError(null);
       const state = data.state;
@@ -3037,7 +3295,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       const busy = data.running && state
         && (state.isStreaming || state.isPromptRunning || state.isCompacting);
-      if (busy || !agentRunningRef.current) return;
+      // #229 E3 (finding 4): while the SDK reports a background hold the run
+      // is legitimately neither streaming nor prompt-running — the 15s
+      // reconciliation must not clear agentRunning out from under the row;
+      // the hold ends on resumed activity or with the settle frames. The
+      // snapshot also establishes the row when the live awaitingAsyncWork
+      // frame was missed.
+      // #229 review round 2 (findings 2, 3): the flag is reconciled in BOTH
+      // directions here. Resumed activity (a reconnect that missed the
+      // resuming agent_start reports busy while the stale hold still shows)
+      // and termination clear it; establishing it from an authoritative
+      // quiet-loop snapshot also drops any stale streaming partial — the
+      // background row requires none, so a `message_update` seen before the
+      // SSE drop would otherwise hide the recovered row indefinitely.
+      const holdSignal = backgroundHoldSignal(data, state);
+      if (holdSignal === "hold") {
+        setBackgroundHold(true);
+        dispatch({ type: "reset" });
+      } else if (holdSignal === "clear") {
+        setBackgroundHold(false);
+      }
+      if (busy || holdSignal === "hold" || !agentRunningRef.current) return;
       if (state) {
         if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt ?? null);
         if (state.extensionStatuses !== undefined) setExtensionStatuses(state.extensionStatuses ?? []);
@@ -3146,13 +3424,40 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunningRef.current = agentRunning;
   }, [agentRunning]);
 
+  // Mirror of the events route's toClientEvent: it strips the agent_end
+  // `messages` payload but keeps the splice seq (#176), so every live frame
+  // carries hostSeq. A missing/unparsable seq stays unknown — never treated
+  // as stale — instead of poisoning the watermark with a bogus zero.
+  const markAppliedActivitySeq = useCallback((event: AgentEvent) => {
+    if (!ACTIVITY_SEQ_EVENT_TYPES[event.type]) return;
+    const hostSeq = typeof event.hostSeq === "number" && Number.isFinite(event.hostSeq)
+      ? event.hostSeq
+      : null;
+    if (hostSeq === null) return;
+    // LAST applied, not running max: within a host the stream is seq-ordered
+    // (reconnect buffers gate direct application until the boundary commits),
+    // and a host respawn restarts the seq domain from ~0 — max would strand
+    // the dead host's watermark and flag every fresh snapshot stale forever,
+    // while tracking the last applied frame self-heals on its arrival.
+    appliedActivitySeqRef.current = hostSeq;
+  }, []);
+
   const handleAgentEvent = useCallback((event: AgentEvent) => {
+    // #229 review round 3 (finding 1): record the watermark BEFORE the
+    // switch so it advances even when a guard below drops the frame — the
+    // host ring did emit that activity, and a later snapshot must never
+    // overwrite the state this one produced.
+    markAppliedActivitySeq(event);
     switch (event.type) {
       case "agent_start":
         cancelEventStreamGrace();
         sdkAgentActiveRef.current = true;
         agentRunningRef.current = true;
         setAgentRunning(true);
+        // Resumed activity ends a background hold (#229 E3) and starts a
+        // fresh completion stage (#229 review round 2, notification dedupe).
+        setBackgroundHold(false);
+        stageNotifiedRef.current = false;
         setAgentPhase(waitingModelPhase());
         dispatch({ type: "start" });
         break;
@@ -3161,11 +3466,26 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // willContinue:true, #124): neither settle the streaming stage nor
         // refresh — the final settlement performs the single coalesced
         // completion refresh. The stream stays open until prompt_done /
-        // agent_settled and the idle grace. §10: an agent_end never clears
-        // a wait; only agent_settled (or a wait's own ended frame) does.
+        // agent_settled / session_settled and the idle grace. §10: an
+        // agent_end never clears a wait; only agent_settled / session_settled
+        // (or a wait's own ended frame) does.
         setActiveWaits((current) => applyAgentEndToWaits(current, event));
-        if (!agentRunningRef.current || agentEndContinues(event)) break;
-        setAgentPhase(null);
+        if (!agentRunningRef.current) break;
+        if (agentEndContinues(event)) {
+          // #229 E3: a pause only outside work can resume is the real
+          // background hold — show it; a retry/continuation pause needs
+          // nothing beyond the existing phase.
+          if (agentEndAwaitsAsyncWork(event)) setBackgroundHold(true);
+          break;
+        }
+        // #229 E4: a TERMINAL agent_end (isTerminal !== false and not
+        // flagged willContinue) leaves the run held until the settle frames
+        // land — keep a visible "finishing" phase for that window instead of
+        // an empty transcript. settleUiStage() clears it on agent_settled /
+        // session_settled / the poll fallback. Pauses (#229 review round 2)
+        // never enter finishing: the run goes on, they are not the end.
+        setBackgroundHold(false);
+        setAgentPhase({ kind: "finishing" });
         setRetryInfo(null);
         setFallbackInfo(null);
         dispatch({ type: "end" });
@@ -3192,7 +3512,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             .catch(() => {});
         }
         break;
-      case "agent_settled": {
+      // #229 E1: the SDK's wire settle frame is `session_settled`
+      // (RpcSessionSettleWatcher emits it after the run's agent_end and its
+      // prompt_result frames); `agent_settled` is the legacy alias older
+      // hosts used. Both prove true run termination and settle identically.
+      case "agent_settled":
+      case "session_settled": {
         const agentWasActive = sdkAgentActiveRef.current;
         sdkAgentActiveRef.current = false;
         if (!agentWasActive || rpcPromptPendingRef.current) break;
@@ -3207,7 +3532,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           void requestHistoryRefresh(sid);
           scheduleEventStreamClose(sid);
         }
-        if (wasRunning) onAgentEnd?.();
+        // #229 review round 2 (finding 5): on an ordinary prompt prompt_done
+        // already notified for this stage; session_settled following it must
+        // not ring twice.
+        if (wasRunning) notifyStageSettled();
         break;
       }
       case "prompt_done":
@@ -3338,6 +3666,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (msg?.role === "user" || msg?.role === "custom") {
           break;
         }
+        // Resumed model output ends a background hold (#229 E3).
+        setBackgroundHold(false);
         if (msg) {
           dispatch({ type: "update", message: normalizeToolCalls(msg as AgentMessage) });
         }
@@ -3667,7 +3997,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         handleExtensionUiRequest(event as ExtensionUiRequest);
         break;
     }
-  }, [addNotice, applyQueuedMessages, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, notifyPromptStage, onAgentEnd, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
+  }, [addNotice, applyQueuedMessages, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, markAppliedActivitySeq, notifyPromptStage, notifyStageSettled, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   // A send path that failed before the server accepted the submission must
@@ -3744,6 +4074,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     promptRunIdRef.current = promptRunId;
     agentRunningRef.current = true;
     setAgentRunning(true);
+    // A new local send is a new completion stage (#229 review round 2) and
+    // ends any background hold the previous run left visible.
+    stageNotifiedRef.current = false;
+    setBackgroundHold(false);
     syncWaitTiming(null, null);
     setAgentPhase(isSlashCommandPrompt ? { kind: "running_command" } : waitingModelPhase());
     dispatch({ type: "start" });
@@ -4476,6 +4810,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const sid = session.id;
     sessionIdRef.current = sid;
     historyLoadGenRef.current += 1;
+    // #229 review round 3 (finding 1): the ring-seq watermark is per-host;
+    // a session switch starts a new seq domain, so restart it (this mount's
+    // probe snapshot can never then be flagged stale by the PREVIOUS
+    // session's activity).
+    appliedActivitySeqRef.current = 0;
+    // #229 review round 4 (P2): snapshot watermark is per-host too — restart
+    // it with the new session's seq domain (the mount probe below is its
+    // first snapshot, never flagged by the PREVIOUS session's state).
+    appliedSnapshotSeqRef.current = 0;
+    // #229 review round 5 (P2): the mount resets both watermarks to the new
+    // session's seq domain too — advance the generation so a get_state still
+    // in flight from the PREVIOUS host is dropped when it lands, instead of
+    // its hostSeq re-poisoning the just-reset watermarks.
+    resyncGenerationRef.current += 1;
     // Session scope change: invalidate outline + any historic navigation.
     outlineGenRef.current += 1;
     clearHistoricView();
@@ -4494,6 +4842,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!agentState?.running || !current()) return;
       loadTools(sid);
       const state = agentState.state;
+      // Mid-turn attach onto a run the host reports held by outside work
+      // restores the background row (#229 E3, finding 4): the run is live
+      // even though no loop is streaming.
+      if (snapshotReportsAsyncHold(state)) {
+        agentRunningRef.current = true;
+        setAgentRunning(true);
+        // #229 review round 2 (finding 1): the adopted run is SDK-active even
+        // though no agent_start was seen. If the outside work finishes
+        // without a new turn (or the job is cancelled), session_settled is
+        // the ONLY settlement frame — the settle handler drops it unless the
+        // run is marked active, stranding the row until the 15s
+        // reconciliation and skipping the completion callback.
+        sdkAgentActiveRef.current = true;
+        setBackgroundHold(true);
+        setAgentPhase({ kind: "finishing" });
+      }
       if (state?.isStreaming || state?.isPromptRunning) {
         sdkAgentActiveRef.current = Boolean(state.isStreaming);
         rpcPromptPendingRef.current = Boolean(state.isPromptRunning);
@@ -4763,7 +5127,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     slashCommands, slashCommandsLoading, queuedMessages, pendingQueuedMessages, longWait, activeWaits, smartTodoSignal, subagents, planMode, goal, goalLoading,
     notices: noticeState.visible, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection: isNew && newSessionModel === null,
-    agentPhase,
+    agentPhase, backgroundHold,
     isNew,
     historyHasEarlier: historyBrowsing ? (historyOverlay?.hasEarlier ?? false) : historyHasEarlier,
     historyLoading, handleLoadEarlier,

@@ -26,7 +26,7 @@ import { InlineFormDialog } from "./InlineFormDialog";
 import { SessionOutline } from "./SessionOutline";
 import type { SidePanelDialogRequest, SidePanelDialogResponder } from "./AskDialogContent";
 import { ChatInput, resolveImageMimeType, type ChatInputHandle } from "./ChatInput";
-import { ExtensionStatusBar } from "./ExtensionStatusBar";
+import { ExtensionStatusBar, sanitizeExtensionStatusText } from "./ExtensionStatusBar";
 import { SmartTodoStatus, buildSmartTodoStateSignal, useSmartTodoState } from "./SmartTodoPanel";
 import { newestSmartTodoMessage, smartTodoInlineState } from "@/lib/smart-todo-model";
 import { ProviderStatusStrip } from "./ProviderStatusStrip";
@@ -104,6 +104,7 @@ function phaseLabel(phase: AgentPhase, t: (key: string, params?: Record<string, 
     return t("chat.runningToolsMore", { names: names.slice(0, 2).join(", "), count: names.length - 2 });
   }
   if (phase?.kind === "waiting_model") return t("chat.waitingModel");
+  if (phase?.kind === "finishing") return t("chat.finishing");
   if (phase?.kind === "running_command") return t("chat.runningCommand");
   return null;
 }
@@ -191,6 +192,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     notices, recapNotices, extensionDialog, extensionCustomUi, extensionStatuses, extensionWidgets, respondToExtensionUi, sendExtensionCustomInput,
     isAutoModelSelection,
     agentPhase,
+    backgroundHold,
     isNew,
     historyHasEarlier, historyLoading, handleLoadEarlier,
     sessionIdRef, scrollContainerRef, scrollContentRef,
@@ -671,6 +673,33 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
   const smartTodoNewest = useMemo(() => newestSmartTodoMessage(messages), [messages]);
   const smartTodoWidgetText = extensionWidgets.find((widget) => widget.key === SMART_TODO_UI_KEY)?.lines.join("\n") ?? "";
   const smartTodoStatusText = extensionStatuses.find((status) => status.key === SMART_TODO_UI_KEY)?.text ?? "";
+  // #229 review-2: the plugin's transient "checking completion" note. The run
+  // is held by the stop hook while the model is done, so the waiting-model
+  // label is misleading then; this note replaces it in the phase row.
+  const smartTodoCheckText = useMemo(() => {
+    const raw = extensionStatuses.find((status) => status.key === SMART_TODO_CHECK_KEY)?.text;
+    return raw ? sanitizeExtensionStatusText(raw) : "";
+  }, [extensionStatuses]);
+  // #229 review round 2 (finding 4): ONE effective activity text behind both
+  // activity surfaces — the history-browsing header indicator and the live
+  // phase row. The raw installed phase is not the activity: a background
+  // hold (live or snapshot-recovered) keeps whatever phase the loop left
+  // (waiting_model) or installs `finishing` (recovery), and the stop-check
+  // note lives outside the phase entirely. Labeling from the raw phase
+  // showed "Finishing turn..." over a hold that can last minutes.
+  const effectiveActivityText = useMemo(() => {
+    if (backgroundHold) return t("chat.waitingBackground");
+    if (smartTodoCheckText) return smartTodoCheckText;
+    return phaseLabel(agentPhase, t);
+  }, [backgroundHold, smartTodoCheckText, agentPhase, t]);
+  // #229 review round 3 (finding 2): while either activity override is up,
+  // the model-wait clock is measuring the wrong thing — the underlying
+  // waiting_model phase keeps ticking under a background hold or the
+  // stop-check note, and appending its elapsed to those labels presents
+  // model-wait time as background-work / completion-check time. The live
+  // phase row already hides the timer this way; the history indicator must
+  // agree with it.
+  const showWaitElapsed = !backgroundHold && !smartTodoCheckText;
   // A 409 from DecisionCard bumps this epoch: the signal change re-runs the
   // authoritative GET in useSmartTodoState instead of leaving stale state.
   const [smartTodoConflictRefresh, setSmartTodoConflictRefresh] = useState(0);
@@ -912,9 +941,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
             >
               <span className="inline-block h-2 w-2 flex-shrink-0 animate-[pulse_1.5s_infinite] rounded-full" style={{ background: "var(--accent)" }} aria-hidden="true" />
               <span className="max-w-[260px] truncate">
-                {isCompacting ? t("chat.compacting") : (phaseLabel(agentPhase, t) ?? t("outline.liveActivity"))}
-                {!isCompacting && waitElapsedMs !== null && (
-                  <span className="ml-1 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
+                {isCompacting ? t("chat.compacting") : (effectiveActivityText ?? t("outline.liveActivity"))}
+                {!isCompacting && showWaitElapsed && waitElapsedMs !== null && (
+                  <span data-testid="history-wait-elapsed" className="ml-1 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
                 )}
               </span>
             </span>
@@ -1301,12 +1330,26 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming tokensPerSecond={tokensPerSecond} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} smartTodoControlMode={smartTodoInline.controlMode} smartTodoPendingOwnerDecisions={smartTodoInline.pendingOwnerDecisions} />
             )}
 
-            {!historyBrowsing && agentRunning && !streamState.streamingMessage && agentPhase && (
+            {!historyBrowsing && agentRunning && !streamState.streamingMessage && !backgroundHold && effectiveActivityText && (
               <div className="py-2 text-[13px] text-text-muted">
-                <span className="animate-[pulse_1.5s_infinite]">{phaseLabel(agentPhase, t)}</span>
-                {waitElapsedMs !== null && (
+                <span className="animate-[pulse_1.5s_infinite]" data-testid={smartTodoCheckText ? "smart-todo-check-status" : undefined}>
+                  {effectiveActivityText}
+                </span>
+                {showWaitElapsed && waitElapsedMs !== null && (
                   <span data-testid="wait-elapsed" className="ml-1.5 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
                 )}
+              </div>
+            )}
+
+            {/* #229 E3 / review round 2: only a REAL background hold the SDK
+                signals (agent_end awaitingAsyncWork, or a host snapshot with
+                pending async work and unsettled) shows this row — running
+                subagents while the main agent still streams or runs tools is
+                not a background wait. It replaces the phase row so the
+                stale waiting-model label never sits above it. */}
+            {!historyBrowsing && agentRunning && !streamState.streamingMessage && backgroundHold && (
+              <div className="py-2 text-[13px] text-text-muted" data-testid="background-work-status">
+                <span className="animate-[pulse_1.5s_infinite]">{t("chat.waitingBackground")}</span>
               </div>
             )}
 
@@ -1420,7 +1463,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
         )}
         {chatInputElement}
         <ExtensionStatusBar
-          statuses={extensionStatuses.filter((status) => status.key !== SMART_TODO_UI_KEY)}
+          statuses={extensionStatuses.filter((status) => status.key !== SMART_TODO_UI_KEY && status.key !== SMART_TODO_CHECK_KEY)}
           leading={smartTodoModel ? <SmartTodoStatus model={smartTodoModel} sessionId={smartTodoSessionId} onPrefill={prefillComposer} onConflict={handleSmartTodoConflict} /> : undefined}
         />
         {sessionTitleFooter}
@@ -1433,6 +1476,9 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
 
 /** The Smart TODO plugin's `setWidget` / `setStatus` key. */
 const SMART_TODO_UI_KEY = "smart-todo";
+/** #229 review-2: the plugin's transient stop-check note (its own key, so it
+ *  is not swallowed by the SmartTodoStatus replacement of SMART_TODO_UI_KEY). */
+const SMART_TODO_CHECK_KEY = "smart-todo-check";
 
 function ExtensionWidgets({ widgets }: { widgets: Array<{ key: string; lines: string[] }> }) {
   if (widgets.length === 0) return null;

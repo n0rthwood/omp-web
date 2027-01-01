@@ -53,6 +53,10 @@ const DISABLED_ENTRY = "smart-todo-disabled";
 const ACCOUNT = "smart-todo-spend";
 const DISPATCH = "smart-todo-dispatch";
 const KEY = "smart-todo";
+/** #229 review-2: the web status strip hides KEY (ChatWindow replaces it with
+ *  its own SmartTodoStatus), so the transient stop-check phase publishes under
+ *  this own key and actually shows in the browser. */
+const CHECK_KEY = "smart-todo-check";
 const TOOL = "smart_todo";
 /** Restricted onboarding surface, always active even while dormant:
  *  the only model-visible way to start onboarding before the main tool
@@ -812,9 +816,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		let cards: string[] = [];
 		const required = new Set<string>();
 		let status: string | undefined;
+		let checkStatus: string | undefined;
 		let widget: string | undefined;
 		let judgeNote: string | undefined;
 		let judgeModel: string | undefined;
+		/** #229 E2: a stop-hook judge wait in progress. The stop hook holds
+		 *  the run for up to STOP_BUDGET_MS with the model already done; a
+		 *  "checking completion" note shows under CHECK_KEY for its duration
+		 *  so the user never reads an idle "waiting for model". Review round
+		 *  2 dropped the "queued" phase: `queue.call` invokes `run`
+		 *  synchronously before its first await, so a pre-call phase would be
+		 *  overwritten by "judge" on the same tick. */
+		let stopCheckPhase: "pages" | "judge" | undefined;
 
 		// Owner messages and prompt classification.
 		let human: string[] = [];
@@ -973,7 +986,18 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 		function decorate(ctx: ExtensionContext) {
 			let label: string | undefined;
 			let lines: string[] | undefined;
+			// #229 E2 / review round 2: the stop hook is checking goal progress
+			// with the judge and the run stays held until the verdict lands.
+			// The note publishes under CHECK_KEY (visible in the web strip;
+			// KEY is hidden there), so the progress line never doubles as the
+			// transient phase and the check is actually seen.
+			let check: string | undefined;
 			if (state && on() && !closed) {
+				if (stopCheckPhase !== undefined) {
+					check = stopCheckPhase === "pages"
+						? "Smart TODO · checking completion (requirements pages)"
+						: "Smart TODO · checking completion (goal check)";
+				}
 				const { nodes, focus } = state;
 				const total = nodes.length - 1;
 				const done = nodes.filter((n) => n.parentId && !isOpen(n)).length;
@@ -990,6 +1014,8 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			}
 			if (status !== label) ctx.ui.setStatus(KEY, label);
 			status = label;
+			if (checkStatus !== check) ctx.ui.setStatus(CHECK_KEY, check);
+			checkStatus = check;
 			const text = lines?.join("\n");
 			if (widget !== text) ctx.ui.setWidget(KEY, lines, { placement: "belowEditor" });
 			widget = text;
@@ -6659,6 +6685,11 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				return persistObligation(ctx, "stop", "stop");
 			};
 			if (state && dueRequirementsForCheck(state, { asked: false, page: 1 }).totalPages > 1) {
+				// #229 E2: make the whole hold visible — every requirements
+				// page runs the judge under this phase until the hook returns.
+				stopCheckPhase = "pages";
+				decorate(ctx);
+				try {
 				// Exhaustive final check (BLOCKER 7): every page runs in
 				// exhaustive mode, so scope selection cannot omit older
 				// requirements, and the summary is requested immediately
@@ -6706,6 +6737,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				// Final successful page: request the summary immediately.
 				if (allComplete && !stalePage && state && requestCompletionIfReady(ctx)) return undefined;
 				return undefined;
+				} finally {
+					stopCheckPhase = undefined;
+					decorate(ctx);
+				}
 			}
 			let run: JudgementRun | undefined;
 			// The judgement is decomposed (`questions.ts`): requirement checks and
@@ -6714,6 +6749,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 			// budget the unfinished questions complete in the background and the
 			// complete judgement may still resume the session once.
 			const obligationId = takeStopObligation();
+			// #229 E2 / review round 2: no pre-call phase is set here —
+			// `queue.call` starts `run` synchronously (the `judge` phase lands
+			// on this same tick) and a materials-skipped job resolves at once,
+			// so a "queued" label would never be the truth.
 			const pending = judging.queue.call({
 				kind: "stop",
 				blocking: true,
@@ -6721,6 +6760,10 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 				materials: () => (state && running() ? DECOMPOSED : undefined),
 				fresh: () => born === epoch && running() && enabled(),
 				run: async (signal, info) => {
+					// #229 E2: the judge is running — the check note shows from
+					// here until the hook's finally clears the phase.
+					stopCheckPhase = "judge";
+					decorate(ctx);
 					setObligationStatus(ctx, obligationId, "running");
 					if (!state) return { dropped: [], error: "judge failed", spend: { calls: 0, inputTokens: 0, outputTokens: 0 }, ms: 0 };
 					// Check EVERY due requirement, including `met` claims
@@ -6733,7 +6776,16 @@ export function createSmartTodo(options: SmartTodoOptions = {}): (pi: ExtensionA
 					return judgementResult(run, await run.done, "stop");
 				},
 			});
-			const first = await race(ctx, pending, STOP_BUDGET_MS - (now() - begun), event.signal);
+			// #229 E2: the stop-hook judge wait is visible (via decorate) from
+			// the moment `run` starts until the hook returns (every exit path).
+			type FirstOutcome = Awaited<typeof pending> | "timeout" | "aborted";
+			let first: FirstOutcome;
+			try {
+				first = await race(ctx, pending, STOP_BUDGET_MS - (now() - begun), event.signal);
+			} finally {
+				stopCheckPhase = undefined;
+				decorate(ctx);
+			}
 			held(now() - begun);
 			if (first === "aborted") {
 				// The settle pass was cancelled: every call books itself, nothing is applied.

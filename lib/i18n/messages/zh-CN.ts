@@ -378,6 +378,8 @@ export const zhCNLocale: LocalePlugin = {
     "chat.waitingModel": "正在等待模型...",
     "chat.waitElapsed": "{seconds}s",
     "chat.runningCommand": "正在运行命令...",
+    "chat.waitingBackground": "正在等待后台任务...",
+    "chat.finishing": "正在收尾本轮...",
     "chat.thinking": "正在思考...",
     "chat.contextUsageLabel": "上下文",
     "chat.contextUsageTitle": "上下文窗口：已用 {used} / {limit} Token（{percent}）",
