@@ -152,3 +152,48 @@ test("every hold-applying polling path guards on snapshotIsStale (round 3 findin
   assert.match(resync, /appliedActivitySeqRef\.current = connection\.historyBoundary\.seq;/);
   assert.match(resync, /appliedSnapshotSeqRef\.current = connection\.historyBoundary\.seq;/);
 });
+
+// #229 review round 5 (P2): the watermarks are per-host; a resync (or a
+// session mount) that RE-ANCHORS them to a replacement host invalidates any
+// get_state still in flight against the OLD host — its hostSeq belongs to a
+// dead seq domain (the host ring restarts at zero) and storing it would
+// reject every genuine snapshot from the new host until it caught up or
+// another resync occurred. A resync generation counter is captured BEFORE
+// each polling request; a response that lands after the counter changed is
+// dropped regardless of hostSeq.
+test("every hold-applying polling path drops a response crossing a generation change", async () => {
+  const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
+  const slice = (from, to) => {
+    const start = source.indexOf(from);
+    assert.ok(start >= 0, `anchor not found: ${from}`);
+    const end = source.indexOf(to, start);
+    assert.ok(end > start, `end anchor not found after ${from}: ${to}`);
+    return source.slice(start, end);
+  };
+  // The generation advances at the EXACT boundaries that re-anchor the
+  // watermarks: the resync history-boundary commit and the session mount.
+  const mount = slice("sessionIdRef.current = sid;", "// Session scope change");
+  assert.match(mount, /resyncGenerationRef\.current \+= 1;/,
+    "session mount must advance the resync generation");
+  assert.match(mount, /appliedSnapshotSeqRef\.current = 0;/,
+    "session mount still re-anchors the watermarks (co-located with the bump)");
+  // The resync commit slice now spans past the bump to the release latch.
+  const resync = slice("Commit + release exactly once per attempt", "attempt.released = true;");
+  assert.match(resync, /appliedActivitySeqRef\.current = connection\.historyBoundary\.seq;[\s\S]*resyncGenerationRef\.current \+= 1;/,
+    "generation must advance at the same commit as the watermark re-anchor");
+  // Each of the three polling paths captures the generation BEFORE its fetch
+  // and drops the response when it no longer matches.
+  const capture = /const anchorGeneration = resyncGenerationRef\.current;/;
+  const mismatch = /anchorGeneration !== resyncGenerationRef\.current/;
+  const reconcile = slice("const reconcileAgentState = useCallback", "const refreshContextUsage = useCallback");
+  const settlePoll = slice("const waitForPromptSettlement = useCallback", "const waitForBashSettlement = useCallback");
+  const grace = slice("const scheduleEventStreamClose = useCallback", "const finishPromptWithoutStream = useCallback");
+  const paths = [["15s reconciliation", reconcile], ["prompt settlement poll", settlePoll], ["stream-close grace poll", grace]];
+  for (const [name, body] of paths) {
+    assert.match(body, capture, `${name} must capture the generation before fetching`);
+    assert.match(body, mismatch, `${name} must drop a response crossing a generation change`);
+    // The capture happens before the fetch it guards.
+    assert.ok(body.indexOf("anchorGeneration") < body.indexOf("await fetch"),
+      `${name} must capture the generation before issuing the request`);
+  }
+});

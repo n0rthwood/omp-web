@@ -1302,6 +1302,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // snapshot by this one, so a delayed response from an overlapping poll
   // round can never undo a hold a newer applied snapshot established.
   const appliedSnapshotSeqRef = useRef(0);
+  // #229 review round 5 (P2): bumped whenever a resync (or a session mount)
+  // re-anchors the two watermarks to a host's seq domain. Each polling
+  // request captures this BEFORE issuing the fetch; if the value changed by
+  // the time the response lands, the snapshot came from a REPLACED host —
+  // the host ring restarts at zero, so its (possibly larger, definitely
+  // unrelated) hostSeq would sail past the freshly re-anchored watermark
+  // and poison it, rejecting every genuine snapshot until it caught up or
+  // another resync occurred. A response crossing a committed generation
+  // change is dropped regardless of hostSeq.
+  const resyncGenerationRef = useRef(0);
   const rpcPromptPendingRef = useRef(false);
   const notifiedPromptRunIdRef = useRef(-1);
   // #229 review round 2 (finding 5): whether the CURRENT stage already ran its
@@ -2708,6 +2718,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // resync installed, and a host respawn (seq domain restarts low) must
     // not strand the dead host's snapshot watermark.
     appliedSnapshotSeqRef.current = connection.historyBoundary.seq;
+    // #229 review round 5 (P2): the generation advances at the EXACT commit
+    // point of this re-anchor, so any poll still in flight against the old
+    // host is recognized as crossing a domain change when it lands.
+    resyncGenerationRef.current += 1;
     if (!attempt.released) {
       attempt.released = true;
       releaseLiveBuffer();
@@ -3003,6 +3017,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         || !eventStreamGraceActiveRef.current
       ) return;
 
+      // #229 review round 5 (P2): capture the re-anchor generation BEFORE the
+      // request; a host replacement committing while this get_state is in
+      // flight means the response belongs to the old host's seq domain.
+      const anchorGeneration = resyncGenerationRef.current;
       try {
         const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -3012,6 +3030,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           || sessionIdRef.current !== sid
           || !eventStreamGraceActiveRef.current
         ) return;
+        if (anchorGeneration !== resyncGenerationRef.current) {
+          // The watermarks were re-anchored while this request was in flight:
+          // the snapshot comes from a replaced host. Drop it regardless of
+          // hostSeq and re-check on the next grace tick.
+          eventStreamGraceTimerRef.current = setTimeout(() => void checkServerIdle(), PROMPT_SETTLE_POLL_MS);
+          return;
+        }
         refreshErrorRef.current = null;
         setRefreshError(null);
 
@@ -3134,10 +3159,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
       while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
         if (runId !== undefined && promptRunIdRef.current !== runId) return;
+        // #229 review round 5 (P2): see reconcileAgentState — a resync that
+        // re-anchors the watermarks mid-request makes this snapshot's hostSeq
+        // belong to the dead host's domain; drop it rather than re-poisoning
+        // the fresh anchor.
+        const anchorGeneration = resyncGenerationRef.current;
         try {
           const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
           if (res.ok) {
             const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
+            if (anchorGeneration !== resyncGenerationRef.current) {
+              await delay(PROMPT_SETTLE_POLL_MS);
+              continue;
+            }
             // #229 review round 3 (finding 1): snapshot predates activity
             // already applied (e.g. the resuming agent_start / message
             // updates after a pause) — skip this round; the next poll
@@ -3211,10 +3245,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const reconcileAgentState = useCallback(async (sid: string) => {
     if (!agentRunningRef.current) return;
     const runId = promptRunIdRef.current;
+    // #229 review round 5 (P2): capture the re-anchor generation before
+    // issuing the request so a host replacement (resync history-boundary
+    // commit / session mount) that lands while this get_state is in flight
+    // invalidates it — the host ring restarts at zero, so the old host's
+    // hostSeq must never be stored against the newly re-anchored watermarks.
+    const anchorGeneration = resyncGenerationRef.current;
     try {
       const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
       if (!res.ok) return;
       const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
+      // The response crossed a committed generation change: it came from the
+      // previous host. Drop it regardless of hostSeq; the next 15s tick
+      // re-reads from the current host.
+      if (anchorGeneration !== resyncGenerationRef.current) return;
       // A slow response can straddle a run boundary (previous run finished
       // and the user already started the next one while this request was in
       // flight) — everything in it is stale, drop it.
@@ -4775,6 +4819,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // it with the new session's seq domain (the mount probe below is its
     // first snapshot, never flagged by the PREVIOUS session's state).
     appliedSnapshotSeqRef.current = 0;
+    // #229 review round 5 (P2): the mount resets both watermarks to the new
+    // session's seq domain too — advance the generation so a get_state still
+    // in flight from the PREVIOUS host is dropped when it lands, instead of
+    // its hostSeq re-poisoning the just-reset watermarks.
+    resyncGenerationRef.current += 1;
     // Session scope change: invalidate outline + any historic navigation.
     outlineGenRef.current += 1;
     clearHistoricView();
