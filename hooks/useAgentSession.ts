@@ -195,6 +195,34 @@ export function backgroundHoldSignal(data: { running?: boolean }, state?: AgentS
   return data.running && snapshotReportsAsyncHold(state) ? "hold" : "clear";
 }
 
+// #229 review round 3 (finding 1): a get_state snapshot is STALE when the
+// client has already applied hold-relevant activity whose ring seq is past
+// the snapshot's own hostSeq — the snapshot was taken before that activity
+// and cannot reflect it. Resumption does not change the prompt run id, so
+// the run-boundary guards miss it: applying a stale hold snapshot would
+// discard the fresh streaming partial (its reset) and reinstate the
+// background label over a resumed run, and a stale busy snapshot would clear
+// a hold a newer pause raised. Polling paths drop stale snapshots entirely
+// and re-check on the next poll. hostSeq absent (older wrapper) → unknown →
+// not stale, matching pre-fix behavior.
+export function snapshotIsStale(data: { hostSeq?: unknown }, appliedActivitySeq: number): boolean {
+  return typeof data.hostSeq === "number"
+    && Number.isFinite(data.hostSeq)
+    && appliedActivitySeq > data.hostSeq;
+}
+
+// Event types whose applied copies advance the staleness watermark: exactly
+// the frames that flip the background-hold flag (agent_start, message_*,
+// and the pause/terminal agent_end). Same mirror style as the events route's
+// OMITTED_EVENT_TYPES.
+const ACTIVITY_SEQ_EVENT_TYPES: Record<string, true> = {
+  agent_start: true,
+  agent_end: true,
+  message_start: true,
+  message_update: true,
+  message_end: true,
+};
+
 export interface QueuedMessages {
   steering: string[];
   followUp: string[];
@@ -1238,6 +1266,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   webUsernameRef.current = webUsername;
   const agentRunningRef = useRef(false);
   const sdkAgentActiveRef = useRef(false);
+  // #229 review round 3 (finding 1): ring seq of the newest hold-relevant
+  // activity ACTUALLY APPLIED by handleAgentEvent (see snapshotIsStale).
+  // Guards the polling paths against a slow get_state response whose
+  // snapshot predates activity the client already rendered.
+  const appliedActivitySeqRef = useRef(0);
   const rpcPromptPendingRef = useRef(false);
   const notifiedPromptRunIdRef = useRef(-1);
   // #229 review round 2 (finding 5): whether the CURRENT stage already ran its
@@ -2630,6 +2663,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Commit + release exactly once per attempt (released latch), against
     // THIS attempt's fresh (validated) boundary.
     historyBoundaryRef.current = connection.historyBoundary;
+    // #229 review round 3 (finding 1): re-anchor the staleness watermark to
+    // the fresh boundary. Everything ≤ boundary is durable journal content
+    // this resync just installed, and the live stream only delivers
+    // hostSeq > boundary from here — so the watermark can never exceed a
+    // subsequent snapshot's hostSeq from the same host (monotonic ring),
+    // and after a host respawn (seq domain restarts low) this replaces the
+    // dead host's watermark instead of stranding it and flagging every
+    // fresh snapshot stale.
+    appliedActivitySeqRef.current = connection.historyBoundary.seq;
     if (!attempt.released) {
       attempt.released = true;
       releaseLiveBuffer();
@@ -2928,7 +2970,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       try {
         const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
+        const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
         if (
           generation !== eventStreamGraceGenerationRef.current
           || sessionIdRef.current !== sid
@@ -2936,6 +2978,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         ) return;
         refreshErrorRef.current = null;
         setRefreshError(null);
+
+        // #229 review round 3 (finding 1): same stale-snapshot guard as the
+        // 15s reconciliation — the stream is still open here, so applied
+        // activity (resumed agent_start, streaming updates) can outpace this
+        // in-flight get_state. Retry on the next grace tick instead of
+        // overwriting what the live stream just produced.
+        if (snapshotIsStale(data, appliedActivitySeqRef.current)) {
+          eventStreamGraceTimerRef.current = setTimeout(() => void checkServerIdle(), PROMPT_SETTLE_POLL_MS);
+          return;
+        }
 
         const state = data.state;
         setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
@@ -3045,7 +3097,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         try {
           const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
           if (res.ok) {
-            const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
+            const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
+            // #229 review round 3 (finding 1): snapshot predates activity
+            // already applied (e.g. the resuming agent_start / message
+            // updates after a pause) — skip this round; the next poll
+            // re-reads fresh. Applying it would reset the transcript and
+            // reinstate the stale background label over the resumed run.
+            if (snapshotIsStale(data, appliedActivitySeqRef.current)) {
+              await delay(PROMPT_SETTLE_POLL_MS);
+              continue;
+            }
             const state = data.state;
             if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
               // #229 E3 (finding 4): a background hold keeps the row visible
@@ -3109,11 +3170,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     try {
       const res = await fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`));
       if (!res.ok) return;
-      const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
+      const data = await res.json() as { running?: boolean; state?: AgentStateResponse; hostSeq?: number };
       // A slow response can straddle a run boundary (previous run finished
       // and the user already started the next one while this request was in
       // flight) — everything in it is stale, drop it.
       if (promptRunIdRef.current !== runId) return;
+      // #229 review round 3 (finding 1): a response can ALSO straddle a
+      // pause/resume boundary INSIDE the run (resumption keeps the run id) —
+      // if hold-relevant activity with a higher ring seq was already applied
+      // (resuming agent_start / streaming updates), this snapshot predates
+      // it: applying it would reset the transcript, reinstate the background
+      // label over a resumed run, or clear a hold a newer pause raised.
+      // The next 15s tick re-reads fresh; live events keep flowing meanwhile.
+      if (snapshotIsStale(data, appliedActivitySeqRef.current)) return;
       refreshErrorRef.current = null;
       setRefreshError(null);
       const state = data.state;
@@ -3262,7 +3331,30 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunningRef.current = agentRunning;
   }, [agentRunning]);
 
+  // Mirror of the events route's toClientEvent: it strips the agent_end
+  // `messages` payload but keeps the splice seq (#176), so every live frame
+  // carries hostSeq. A missing/unparsable seq stays unknown — never treated
+  // as stale — instead of poisoning the watermark with a bogus zero.
+  const markAppliedActivitySeq = useCallback((event: AgentEvent) => {
+    if (!ACTIVITY_SEQ_EVENT_TYPES[event.type]) return;
+    const hostSeq = typeof event.hostSeq === "number" && Number.isFinite(event.hostSeq)
+      ? event.hostSeq
+      : null;
+    if (hostSeq === null) return;
+    // LAST applied, not running max: within a host the stream is seq-ordered
+    // (reconnect buffers gate direct application until the boundary commits),
+    // and a host respawn restarts the seq domain from ~0 — max would strand
+    // the dead host's watermark and flag every fresh snapshot stale forever,
+    // while tracking the last applied frame self-heals on its arrival.
+    appliedActivitySeqRef.current = hostSeq;
+  }, []);
+
   const handleAgentEvent = useCallback((event: AgentEvent) => {
+    // #229 review round 3 (finding 1): record the watermark BEFORE the
+    // switch so it advances even when a guard below drops the frame — the
+    // host ring did emit that activity, and a later snapshot must never
+    // overwrite the state this one produced.
+    markAppliedActivitySeq(event);
     switch (event.type) {
       case "agent_start":
         cancelEventStreamGrace();
@@ -3812,7 +3904,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         handleExtensionUiRequest(event as ExtensionUiRequest);
         break;
     }
-  }, [addNotice, applyQueuedMessages, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, notifyPromptStage, notifyStageSettled, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
+  }, [addNotice, applyQueuedMessages, cancelEventStreamGrace, clearHistoricView, confirmPrompt, handleExtensionUiRequest, loadOutline, loadSession, markAppliedActivitySeq, notifyPromptStage, notifyStageSettled, onSessionRenamed, refreshContextUsage, requestHistoryRefresh, restoreRejectedPrompt, scheduleEventStreamClose, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   // A send path that failed before the server accepted the submission must
@@ -4625,6 +4717,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const sid = session.id;
     sessionIdRef.current = sid;
     historyLoadGenRef.current += 1;
+    // #229 review round 3 (finding 1): the ring-seq watermark is per-host;
+    // a session switch starts a new seq domain, so restart it (this mount's
+    // probe snapshot can never then be flagged stale by the PREVIOUS
+    // session's activity).
+    appliedActivitySeqRef.current = 0;
     // Session scope change: invalidate outline + any historic navigation.
     outlineGenRef.current += 1;
     clearHistoricView();
