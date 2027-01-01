@@ -47,8 +47,15 @@ export function openSmartTodoPanel(detail: SmartTodoOpenDetail = {}): void {
 }
 
 const OPEN_STORAGE_KEY = "omp-smart-todo-panel-open";
-const REFRESH_DEBOUNCE_MS = 600;
-const ACTIVE_POLL_MS = 15_000;
+// #228 R3: every signal change (widget/status text, newest card) schedules a
+// debounced authoritative refetch, and an active session polls on top. Each
+// refetch re-reads the session journal, so a tighter cadence multiplies the
+// per-save IO that blocks the web tier. 1s debounce + 30s poll keeps the panel
+// current (an answer still flips optimistically the moment its POST lands)
+// while roughly halving the burst refetch count; the store replay behind the
+// route is separately memoized in lib/smart-todo-journal.ts.
+const REFRESH_DEBOUNCE_MS = 1_000;
+const ACTIVE_POLL_MS = 30_000;
 
 interface Payload extends SmartTodoExtras {
   state: unknown;

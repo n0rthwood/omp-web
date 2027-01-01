@@ -77,9 +77,37 @@ export function emptyHistory(): SmartTodoHistory {
  *  never trusted (BLOCKER 20). With a branch named, only that
  *  branch's history is returned; unscoped history is never combined
  *  across branches. */
-function readStoreSnapshot(sessionId: string, branchId?: string): { verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; archived?: { completed: number; dropped: number }; state?: unknown } | undefined {
+type StoreSnapshotValue = { verdicts?: unknown[]; totals?: { nodes: number; verdicts: number; decisions: number; requirements: number }; archived?: { completed: number; dropped: number }; state?: unknown } | undefined;
+
+// #228 R3: the durable-store replay (readStoreForBranch → a synchronous
+// readFileSync of the whole events.jsonl plus a full materialize) can be tens
+// of MB on long sessions and blocked the web tier's event loop on every panel
+// refetch (the panel debounces ~1s and polls while the session is active).
+// Memoize the replay per (session, branch, store dir) for a short window so
+// refetches inside the window reuse it, bounding the synchronous replay to
+// roughly one per window. The journal itself is still rescanned fresh on every
+// refetch, so the panel's current STATE is unaffected; only the best-effort
+// store history/totals — and the rare store-ahead state adoption, which
+// self-heals on the next journal append — can age by the window.
+const STORE_SNAPSHOT_MAX_AGE_MS = 3_000;
+const STORE_SNAPSHOT_CACHE_ENTRIES = 64;
+const storeSnapshotCache = new Map<string, { at: number; value: StoreSnapshotValue }>();
+
+function readStoreSnapshot(sessionId: string, branchId?: string): StoreSnapshotValue {
+  const base = process.env.SMART_TODO_STORE_DIR?.trim() || undefined;
+  const key = `${sessionId}\u0000${branchId ?? ""}\u0000${base ?? ""}`;
+  const cached = storeSnapshotCache.get(key);
+  if (cached && Date.now() - cached.at < STORE_SNAPSHOT_MAX_AGE_MS) return cached.value;
+  const value = computeStoreSnapshot(sessionId, branchId, base);
+  storeSnapshotCache.set(key, { at: Date.now(), value });
+  while (storeSnapshotCache.size > STORE_SNAPSHOT_CACHE_ENTRIES) {
+    storeSnapshotCache.delete(storeSnapshotCache.keys().next().value as string);
+  }
+  return value;
+}
+
+function computeStoreSnapshot(sessionId: string, branchId?: string, base?: string): StoreSnapshotValue {
   try {
-    const base = process.env.SMART_TODO_STORE_DIR?.trim() || undefined;
     const stored = readStoreForBranch(sessionId, branchId ? { branchId } : {}, base);
     if (!stored) return undefined;
     const archived = { completed: 0, dropped: 0 };
