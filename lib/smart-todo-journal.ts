@@ -91,15 +91,21 @@ type StoreSnapshotValue = { verdicts?: unknown[]; totals?: { nodes: number; verd
 // self-heals on the next journal append — can age by the window.
 const STORE_SNAPSHOT_MAX_AGE_MS = 3_000;
 const STORE_SNAPSHOT_CACHE_ENTRIES = 64;
-const storeSnapshotCache = new Map<string, { at: number; value: StoreSnapshotValue }>();
+// #228 review P1: an entry also carries the store fingerprint it was computed
+// against. The replay is reusable inside the window ONLY while the durable
+// store has not changed: readNewestSmartTodo detects a store change via the
+// same fingerprint and re-scans, and without this check the re-scan would get
+// the OLD replay back from this cache and pin it under the NEW fingerprint —
+// serving a stale snapshot indefinitely, past the window too.
+const storeSnapshotCache = new Map<string, { at: number; storeKey: string; value: StoreSnapshotValue }>();
 
-function readStoreSnapshot(sessionId: string, branchId?: string): StoreSnapshotValue {
+function readStoreSnapshot(sessionId: string, storeKey: string, branchId?: string): StoreSnapshotValue {
   const base = process.env.SMART_TODO_STORE_DIR?.trim() || undefined;
   const key = `${sessionId}\u0000${branchId ?? ""}\u0000${base ?? ""}`;
   const cached = storeSnapshotCache.get(key);
-  if (cached && Date.now() - cached.at < STORE_SNAPSHOT_MAX_AGE_MS) return cached.value;
+  if (cached && cached.storeKey === storeKey && Date.now() - cached.at < STORE_SNAPSHOT_MAX_AGE_MS) return cached.value;
   const value = computeStoreSnapshot(sessionId, branchId, base);
-  storeSnapshotCache.set(key, { at: Date.now(), value });
+  storeSnapshotCache.set(key, { at: Date.now(), storeKey, value });
   while (storeSnapshotCache.size > STORE_SNAPSHOT_CACHE_ENTRIES) {
     storeSnapshotCache.delete(storeSnapshotCache.keys().next().value as string);
   }
@@ -192,7 +198,7 @@ function verdictIds(state: unknown): string[] {
   return state.verdicts.flatMap((verdict) => (isRecord(verdict) && typeof verdict.id === "string" ? [verdict.id] : []));
 }
 
-async function scan(filePath: string, size: number, branchId?: string): Promise<SmartTodoJournalSnapshot> {
+async function scan(filePath: string, size: number, storeKey: string, branchId?: string): Promise<SmartTodoJournalSnapshot> {
   const snapshot: SmartTodoJournalSnapshot = { state: null, running: [], verdictTimes: {}, earlierVerdicts: [], history: emptyHistory() };
   let onboardingFound = false;
   let switched: boolean | undefined;
@@ -331,7 +337,7 @@ async function scan(filePath: string, size: number, branchId?: string): Promise<
   // Journal files are `<timestamp>_<sessionId>.jsonl`; the store is keyed by
   // the real session id (the UUID), not the timestamped filename.
   const sessionId = /_([0-9a-f-]{36})\.jsonl$/i.exec(basename(filePath))?.[1] ?? basename(filePath).replace(/\.jsonl$/i, "");
-  const stored = hitReset ? undefined : readStoreSnapshot(sessionId, branchId);
+  const stored = hitReset ? undefined : readStoreSnapshot(sessionId, storeKey, branchId);
   if (stored) {
     // The branch/goal-scoped store is the authoritative recovered
     // state (BLOCKER 20): when its materialized state is at a higher
@@ -374,7 +380,7 @@ export async function readNewestSmartTodo(filePath: string, options?: { branchId
   const storeKey = storeFingerprint(filePath);
   const hit = cache.get(`${filePath}\0${branchKey}`);
   if (hit && hit.mtimeMs === info.mtimeMs && hit.size === info.size && hit.storeKey === storeKey) return hit.snapshot;
-  const snapshot = await scan(filePath, info.size, options?.branchId);
+  const snapshot = await scan(filePath, info.size, storeKey, options?.branchId);
   cache.delete(`${filePath}\0${branchKey}`);
   cache.set(`${filePath}\0${branchKey}`, { mtimeMs: info.mtimeMs, size: info.size, storeKey, snapshot });
   while (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value as string);
