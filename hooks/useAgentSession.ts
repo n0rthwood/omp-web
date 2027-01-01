@@ -590,7 +590,19 @@ export type ThinkingLevelOption = "auto" | "off" | "minimal" | "low" | "medium" 
 const PROMPT_SETTLE_INITIAL_DELAY_MS = 800;
 const PROMPT_SETTLE_POLL_MS = 600;
 const PROMPT_SETTLE_MAX_MS = 20_000;
-const EVENT_STREAM_IDLE_GRACE_MS = 30_000;
+// #228 R5: how long the event stream stays open after a run settles before an
+// idle check closes it. While the stream is still healthy the next send skips
+// the durable resync entirely (ensureEventsConnected's fast path); once this
+// grace expires and the stream closes, the next send must first reconnect and
+// re-load the anchored journal window before its prompt is admitted — seconds
+// of pre-send latency on long sessions. 30 s was shorter than a normal
+// read/think pause, so nearly every follow-up paid that resync. 5 min keeps
+// the stream live through typical pauses while staying inside the host's idle
+// reaper window (default 10 min, activity-based), so the host is still warm.
+// A send after a genuinely long idle still resyncs — correct, the transcript
+// must catch up — but that is now the rare case, and the resync's own delta
+// walk keeps the reload incremental.
+const EVENT_STREAM_IDLE_GRACE_MS = 300_000;
 const AGENT_STATE_RECONCILE_MS = 15_000;
 const CONTEXT_USAGE_REFRESH_MS = 1000;
 const BASH_STATE_RECONCILE_MS = 1_000;
