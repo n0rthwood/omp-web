@@ -378,6 +378,7 @@ export const enLocale: LocalePlugin = {
     "chat.waitingModel": "Waiting for model...",
     "chat.waitElapsed": "{seconds}s",
     "chat.runningCommand": "Running command...",
+    "chat.waitingSubagents": "Waiting for {count} background task(s)...",
     "chat.thinking": "Thinking...",
     "chat.contextUsageLabel": "Context",
     "chat.contextUsageTitle": "Context window: {used} of {limit} tokens ({percent})",
