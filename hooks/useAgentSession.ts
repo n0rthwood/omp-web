@@ -2840,12 +2840,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return true;
   }, [onAgentEnd]);
 
-  // #229 E3 (finding 4): a host snapshot proves the background hold when
-  // outside work can still wake the session and the settle predicate says the
-  // session is not done. Older hosts omit both fields (isSettled undefined)
-  // and never report a hold.
+  // #229 E3 (finding 4): a host snapshot proves the background hold when the
+  // session loop itself is quiet, outside work can still wake it, and the
+  // settle predicate says the session is not done. Without the quiet-loop
+  // gate a running subagent while the main agent still streams or runs tools
+  // would also report a hold — the exact false positive the finding names.
+  // Older hosts omit both fields (isSettled undefined) and never report one.
   const snapshotAsyncHold = (state?: AgentStateResponse | null): boolean =>
-    Boolean(state?.hasPendingAsyncWork && state?.isSettled === false);
+    Boolean(
+      state?.hasPendingAsyncWork
+      && state?.isSettled === false
+      && !state.isStreaming && !state.isPromptRunning && !state.isCompacting,
+    );
 
   // prompt_done: the turn of the event's `promptId` completed, so exactly that
   // submission is confirmed, under whichever draft key it lives under by now. A
@@ -3114,6 +3120,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // frame was missed.
       if (data.running && snapshotAsyncHold(state)) setBackgroundHold(true);
       if (busy || (data.running && snapshotAsyncHold(state)) || !agentRunningRef.current) return;
+      // The host proved the run finished (not even held): any hold flag is stale.
+      setBackgroundHold(false);
       if (state) {
         if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt ?? null);
         if (state.extensionStatuses !== undefined) setExtensionStatuses(state.extensionStatuses ?? []);
@@ -4606,7 +4614,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // Mid-turn attach onto a run the host reports held by outside work
       // restores the background row (#229 E3, finding 4): the run is live
       // even though no loop is streaming.
-      if (!state?.isStreaming && !state?.isPromptRunning && snapshotAsyncHold(state)) {
+      if (snapshotAsyncHold(state)) {
         agentRunningRef.current = true;
         setAgentRunning(true);
         setBackgroundHold(true);
