@@ -152,3 +152,76 @@ test("live hold shows only the background row; the raw phase row never renders b
     fixture.agentPhase = null;
   }
 });
+
+// #229 review round 3 (finding 2): the history-browsing indicator must not
+// append the model-wait timer while a background hold or the stop-check note
+// overrides the activity label — the clock would present model-wait time as
+// background-work / completion-check time. The live phase row already hid it;
+// both surfaces agree via one showWaitElapsed gate.
+test("history indicator hides the model-wait timer during a live hold", () => {
+  fixture.messages = [{ role: "user", content: "q", timestamp: 1_700_000_000_000 }];
+  fixture.entryIds = ["entry-0"];
+  fixture.outline = [];
+  fixture.historyBrowsing = true;
+  fixture.agentRunning = true;
+  // A LIVE hold keeps the waiting_model phase the loop last had — exactly
+  // the state that made the timer sit next to "Waiting for background work".
+  fixture.backgroundHold = true;
+  fixture.agentPhase = { kind: "waiting_model", waitStartedAt: Date.now() - 30_000 };
+  fixture.extensionStatuses = [];
+  try {
+    const html = renderChat();
+    const activity = historyActivityText(html);
+    assert.ok(activity.includes(BACKGROUND_TEXT), `hold must label the indicator, got: ${activity}`);
+    assert.ok(!html.includes('data-testid="history-wait-elapsed"'), "no model-wait clock over a background hold");
+    assert.ok(!html.includes('data-testid="wait-elapsed"'), "no model-wait clock in the live row during a hold");
+  } finally {
+    fixture.historyBrowsing = false;
+    fixture.agentRunning = false;
+    fixture.backgroundHold = false;
+    fixture.agentPhase = null;
+  }
+});
+
+test("history indicator hides the model-wait timer during the stop-check note", () => {
+  fixture.messages = [{ role: "user", content: "q", timestamp: 1_700_000_000_000 }];
+  fixture.entryIds = ["entry-0"];
+  fixture.outline = [];
+  fixture.historyBrowsing = true;
+  fixture.agentRunning = true;
+  fixture.backgroundHold = false;
+  fixture.agentPhase = { kind: "waiting_model", waitStartedAt: Date.now() - 30_000 };
+  fixture.extensionStatuses = [{ key: "smart-todo-check", text: "Checking completion RIGHTNOW" }];
+  try {
+    const html = renderChat();
+    assert.ok(html.includes("Checking completion RIGHTNOW"), "note must render");
+    assert.ok(!html.includes('data-testid="history-wait-elapsed"'), "no model-wait clock next to the stop-check note");
+  } finally {
+    fixture.historyBrowsing = false;
+    fixture.agentRunning = false;
+    fixture.agentPhase = null;
+    fixture.extensionStatuses = [];
+  }
+});
+
+test("plain model wait still shows the timer on both surfaces", () => {
+  fixture.messages = [{ role: "user", content: "q", timestamp: 1_700_000_000_000 }];
+  fixture.entryIds = ["entry-0"];
+  fixture.outline = [];
+  fixture.historyBrowsing = true;
+  fixture.agentRunning = true;
+  fixture.backgroundHold = false;
+  fixture.agentPhase = { kind: "waiting_model", waitStartedAt: Date.now() - 30_000 };
+  fixture.extensionStatuses = [];
+  try {
+    const browsing = renderChat();
+    assert.ok(browsing.includes('data-testid="history-wait-elapsed"'), "an ordinary model wait keeps its elapsed clock (header)");
+    fixture.historyBrowsing = false;
+    const live = renderChat();
+    assert.ok(live.includes('data-testid="wait-elapsed"'), "an ordinary model wait keeps its elapsed clock (live row)");
+  } finally {
+    fixture.historyBrowsing = false;
+    fixture.agentRunning = false;
+    fixture.agentPhase = null;
+  }
+});

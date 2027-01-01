@@ -692,6 +692,14 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     if (smartTodoCheckText) return smartTodoCheckText;
     return phaseLabel(agentPhase, t);
   }, [backgroundHold, smartTodoCheckText, agentPhase, t]);
+  // #229 review round 3 (finding 2): while either activity override is up,
+  // the model-wait clock is measuring the wrong thing — the underlying
+  // waiting_model phase keeps ticking under a background hold or the
+  // stop-check note, and appending its elapsed to those labels presents
+  // model-wait time as background-work / completion-check time. The live
+  // phase row already hides the timer this way; the history indicator must
+  // agree with it.
+  const showWaitElapsed = !backgroundHold && !smartTodoCheckText;
   // A 409 from DecisionCard bumps this epoch: the signal change re-runs the
   // authoritative GET in useSmartTodoState instead of leaving stale state.
   const [smartTodoConflictRefresh, setSmartTodoConflictRefresh] = useState(0);
@@ -934,8 +942,8 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               <span className="inline-block h-2 w-2 flex-shrink-0 animate-[pulse_1.5s_infinite] rounded-full" style={{ background: "var(--accent)" }} aria-hidden="true" />
               <span className="max-w-[260px] truncate">
                 {isCompacting ? t("chat.compacting") : (effectiveActivityText ?? t("outline.liveActivity"))}
-                {!isCompacting && waitElapsedMs !== null && (
-                  <span className="ml-1 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
+                {!isCompacting && showWaitElapsed && waitElapsedMs !== null && (
+                  <span data-testid="history-wait-elapsed" className="ml-1 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
                 )}
               </span>
             </span>
@@ -1327,7 +1335,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
                 <span className="animate-[pulse_1.5s_infinite]" data-testid={smartTodoCheckText ? "smart-todo-check-status" : undefined}>
                   {effectiveActivityText}
                 </span>
-                {!smartTodoCheckText && waitElapsedMs !== null && (
+                {showWaitElapsed && waitElapsedMs !== null && (
                   <span data-testid="wait-elapsed" className="ml-1.5 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
                 )}
               </div>
