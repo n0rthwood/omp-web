@@ -4522,7 +4522,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // screen up: the bounded detail load still works when only the live
         // stream is broken (#100 fail-open on the mount path). A successful
         // resync already cleared the latch.
-        if (!installed) setLoading(false);
+        if (!installed) {
+          setLoading(false);
+          // #228 review round 4: the round-3 established gate counts the
+          // committed durable window, so on a mount whose window came ONLY
+          // from the localStorage cache (cacheBootedUserRef still set — no
+          // network install yet) an initial attach whose host dies before
+          // `connected` is probe-suppressed as a legitimate idle reap. That
+          // is the right call for the retry loop (no respawn storm), but the
+          // cache slice alone must never be the final view: it can be stale
+          // and carries no session metadata or outline. Recover it with one
+          // bounded detail read — deliberately NOT another coordinator
+          // (re)connect, so the stopped SSE retry loop stays stopped. A network window
+          // already on screen (cacheBootedUserRef cleared by the install) has
+          // server-backed content; nothing to recover there.
+          if (windowRef.current !== null && cacheBootedUserRef.current !== null) {
+            void loadSession(sid, false, false);
+          }
+        }
         // #175: the stream is live, so a recap the host buffered while this
         // page was closed can reach it. Once per mount, existing sessions
         // only — and only after a successful install+release, so a recap can

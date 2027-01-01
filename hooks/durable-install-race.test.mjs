@@ -250,12 +250,34 @@ test("a successful resync clears the mount's page-loading latch (0.5.71 regressi
   // The running branch must also release the latch when the coordinator could
   // not install, so a broken live stream never blocks history browsing.
   const runningBranch = bootstrapSource.slice(bootstrapSource.indexOf("if (agentState?.running) {"));
-  const installedCheck = runningBranch.indexOf("if (!installed) setLoading(false);");
+  const installedCheck = runningBranch.indexOf("if (!installed) {");
   assert.ok(installedCheck >= 0, "the running branch must release the latch on a failed resync");
   assert.ok(
     runningBranch.indexOf("const installed = await resyncOnce(sid);") < installedCheck,
     "the failed-resync release must follow the coordinator await",
   );
+  assert.ok(runningBranch.slice(installedCheck, installedCheck + 120).includes("setLoading(false);"),
+    "the failed-resync release must still clear the latch");
+});
+
+test("a failed initial attach on a cache-only window recovers history via one bounded load (#228 round 4)", () => {
+  // The round-3 established gate suppresses the resync retry when the page
+  // already has a durable window — correct for a network window, but on a
+  // mount whose window came ONLY from the localStorage cache the suppression
+  // would strand the view on a potentially stale slice with no metadata or
+  // outline. The failed-resync running branch must fall back to one bounded
+  // detail load, gated on the window being cache-derived (cacheBootedUserRef
+  // still set) and never restart the SSE loop (no resyncOnce/connectEvents).
+  const runningBranch = bootstrapSource.slice(bootstrapSource.indexOf("if (agentState?.running) {"));
+  const installedCheck = runningBranch.indexOf("if (!installed) {");
+  assert.ok(installedCheck >= 0);
+  const failureBlock = runningBranch.slice(installedCheck, runningBranch.indexOf("#175", installedCheck));
+  assert.match(failureBlock, /windowRef\.current !== null && cacheBootedUserRef\.current !== null/,
+    "the fallback must fire only when a window is on screen AND it came only from the cache");
+  assert.match(failureBlock, /void loadSession\(sid, false, false\)/,
+    "the fallback must be one bounded, non-blocking detail read");
+  assert.doesNotMatch(failureBlock, /resyncOnce|connectEvents/,
+    "the fallback must not restart the suppressed SSE retry loop");
 });
 
 test("a same-anchor resync still restores session metadata and the outline", () => {
