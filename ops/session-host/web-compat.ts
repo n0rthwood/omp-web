@@ -1574,6 +1574,33 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // Plan mode (port of syncPlanModeFromSession / handlePlanProposal).
   // -------------------------------------------------------------------------
 
+  // #228 R4: buildSessionContext() renders the whole model branch — O(journal)
+  // synchronous work on the host event loop. syncPlanModeFromSession() runs on
+  // every prompt and every 1s state poll (buildWebState), and used to rebuild
+  // the full context each time just to read `.messages.length`; the startup
+  // check it feeds only ever tests `=== 0`. A user message on the model branch
+  // is always rendered, so one found after the last reset boundary proves a
+  // non-zero count and skips the build entirely. Only a brand-new chat (no
+  // user message yet) — or one cleared since — pays for the exact build, and
+  // its emitted window is tiny there.
+  function startupSessionMessageCount(): number {
+    // getEntries() is the same array buildWebState already snapshots for the
+    // mode-change scan; in a linear session it IS the model branch. A branched
+    // journal can only make this conservative (an off-branch user message),
+    // and a false "non-zero" merely skips the startup auto-plan — never the
+    // reverse — so it is safe to use here instead of a full context build.
+    const entries = sessionManager.getEntries();
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      // Scanning backward, the first reset boundary hit is the last one:
+      // anything before it is not emitted, so a user message there proves
+      // nothing about the current context.
+      if (entry.type === "reset_boundary") break;
+      if (entry.type === "message" && entry.message.role === "user") return 1;
+    }
+    return sessionManager.buildSessionContext().messages.length;
+  }
+
   function syncPlanModeFromSession(): void {
     let state = session.getPlanModeState();
     if (!state) {
@@ -1599,7 +1626,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
     if (!session.getPlanModeState()?.enabled && shouldEnterPlanModeOnStartupWeb(
       sessionManager.getEntries() as ModeChangeEntryLike[],
-      sessionManager.buildSessionContext().messages.length,
+      startupSessionMessageCount(),
       {
         defaultOnStartup: getOmpSetting<boolean>(settings, "plan.defaultOnStartup"),
         enabled: getOmpSetting<boolean>(settings, "plan.enabled"),
