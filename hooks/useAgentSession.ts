@@ -104,7 +104,12 @@ function streamReducer(state: StreamingState, action: StreamAction): StreamingSt
       return { isStreaming: true, streamingMessage: action.message };
     case "end":
     case "reset":
-      return { isStreaming: false, streamingMessage: null };
+      // #229 review round 2 (finding 2): the hold reconciliation dispatches
+      // reset on every 15s poll while a hold is held; an already-quiet
+      // stream must keep its identity or every tick re-renders the tree.
+      return state.isStreaming || state.streamingMessage
+        ? { isStreaming: false, streamingMessage: null }
+        : state;
     default:
       return state;
   }
@@ -164,6 +169,31 @@ type AgentStateResponse = {
    *  or pending (#229 E3); absent on older hosts. */
   isSettled?: boolean;
 };
+
+// #229 E3 (finding 4): a host snapshot proves the background hold when the
+// session loop itself is quiet, outside work can still wake it, and the
+// settle predicate says the session is not done. Without the quiet-loop
+// gate a running subagent while the main agent still streams or runs tools
+// would also report a hold — the exact false positive the finding names.
+// Older hosts omit both fields (isSettled undefined) and never report one.
+export function snapshotReportsAsyncHold(state?: AgentStateResponse | null): boolean {
+  return Boolean(
+    state?.hasPendingAsyncWork
+    && state?.isSettled === false
+    && !state.isStreaming && !state.isPromptRunning && !state.isCompacting,
+  );
+}
+
+// #229 review round 2 (findings 2, 3): the authoritative snapshot reconciles
+// the background-hold flag in BOTH directions. "hold" — the loop is quiet
+// with waking outside work outstanding; "clear" — the host proves resumed
+// activity (a reconnect that missed the resuming agent_start would otherwise
+// keep the stale label through tool execution, finding 3) or termination.
+export type BackgroundHoldSignal = "hold" | "clear";
+
+export function backgroundHoldSignal(data: { running?: boolean }, state?: AgentStateResponse | null): BackgroundHoldSignal {
+  return data.running && snapshotReportsAsyncHold(state) ? "hold" : "clear";
+}
 
 export interface QueuedMessages {
   steering: string[];
@@ -2840,19 +2870,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return true;
   }, [onAgentEnd]);
 
-  // #229 E3 (finding 4): a host snapshot proves the background hold when the
-  // session loop itself is quiet, outside work can still wake it, and the
-  // settle predicate says the session is not done. Without the quiet-loop
-  // gate a running subagent while the main agent still streams or runs tools
-  // would also report a hold — the exact false positive the finding names.
-  // Older hosts omit both fields (isSettled undefined) and never report one.
-  const snapshotAsyncHold = (state?: AgentStateResponse | null): boolean =>
-    Boolean(
-      state?.hasPendingAsyncWork
-      && state?.isSettled === false
-      && !state.isStreaming && !state.isPromptRunning && !state.isCompacting,
-    );
-
   // prompt_done: the turn of the event's `promptId` completed, so exactly that
   // submission is confirmed, under whichever draft key it lives under by now. A
   // prompt_error or an abort took the submission out of the tracker beforehand,
@@ -2936,7 +2953,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           rpcPromptPendingRef.current = Boolean(state?.isPromptRunning);
           agentRunningRef.current = true;
           setAgentRunning(true);
-          setBackgroundHold(snapshotAsyncHold(state));
+          setBackgroundHold(snapshotReportsAsyncHold(state));
           if (state?.admittedAt !== undefined || state?.waitStartedAt !== undefined) {
             syncWaitTiming(state.admittedAt ?? null, state.waitStartedAt ?? null);
           }
@@ -2959,7 +2976,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // #229 E3 (finding 4): a background hold keeps the stream open — the
         // session_settled that ends the row can still arrive; closing here
         // would strand the row with no settle path.
-        if (data.running && snapshotAsyncHold(state)) {
+        if (data.running && snapshotReportsAsyncHold(state)) {
           setBackgroundHold(true);
           eventStreamGraceTimerRef.current = setTimeout(
             () => void checkServerIdle(),
@@ -3034,8 +3051,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               // #229 E3 (finding 4): a background hold keeps the row visible
               // instead of the settlement clearing the run (same rule as the
               // 15s reconciliation).
-              if (data.running && snapshotAsyncHold(state)) {
+              if (data.running && snapshotReportsAsyncHold(state)) {
                 setBackgroundHold(true);
+                // #229 review round 2 (finding 2): same rule as the 15s
+                // reconciliation — a quiet-loop snapshot proves any local
+                // streaming partial is stale, and the row needs none.
+                dispatch({ type: "reset" });
               } else {
                 await finishPromptWithoutStream(sid, runId);
                 return;
@@ -3118,10 +3139,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // the hold ends on resumed activity or with the settle frames. The
       // snapshot also establishes the row when the live awaitingAsyncWork
       // frame was missed.
-      if (data.running && snapshotAsyncHold(state)) setBackgroundHold(true);
-      if (busy || (data.running && snapshotAsyncHold(state)) || !agentRunningRef.current) return;
-      // The host proved the run finished (not even held): any hold flag is stale.
-      setBackgroundHold(false);
+      // #229 review round 2 (findings 2, 3): the flag is reconciled in BOTH
+      // directions here. Resumed activity (a reconnect that missed the
+      // resuming agent_start reports busy while the stale hold still shows)
+      // and termination clear it; establishing it from an authoritative
+      // quiet-loop snapshot also drops any stale streaming partial — the
+      // background row requires none, so a `message_update` seen before the
+      // SSE drop would otherwise hide the recovered row indefinitely.
+      const holdSignal = backgroundHoldSignal(data, state);
+      if (holdSignal === "hold") {
+        setBackgroundHold(true);
+        dispatch({ type: "reset" });
+      } else if (holdSignal === "clear") {
+        setBackgroundHold(false);
+      }
+      if (busy || holdSignal === "hold" || !agentRunningRef.current) return;
       if (state) {
         if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt ?? null);
         if (state.extensionStatuses !== undefined) setExtensionStatuses(state.extensionStatuses ?? []);
@@ -4614,7 +4646,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // Mid-turn attach onto a run the host reports held by outside work
       // restores the background row (#229 E3, finding 4): the run is live
       // even though no loop is streaming.
-      if (snapshotAsyncHold(state)) {
+      if (snapshotReportsAsyncHold(state)) {
         agentRunningRef.current = true;
         setAgentRunning(true);
         // #229 review round 2 (finding 1): the adopted run is SDK-active even
