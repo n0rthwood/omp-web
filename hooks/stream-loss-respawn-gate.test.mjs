@@ -45,6 +45,26 @@ test("a failed or shapeless probe fails open to the immediate handover", async (
     "absent `running` (older route shape) is not proof of a reap");
 });
 
+// #228 review round 2: the gate must only suppress RELEASED streams. An
+// attempt that died before its durable window ever installed is an
+// initial-attach failure (bootstrap saw a live host that died before
+// `connected`); suppressing there strands the conversation with no journal
+// history and no scheduled retry, so it always hands over — without probing.
+test("an unestablished (never-released) initial attach always hands over", async () => {
+  let probed = 0;
+  const immediate = await streamLossNeedsImmediateResync(false, async () => {
+    probed += 1;
+    return { ok: true, json: async () => ({ running: false }) };
+  }, false);
+  assert.equal(immediate, true, "a pre-release death is an attach failure, not an idle reap");
+  assert.equal(probed, 0, "an initial-attach loss must not wait on a probe");
+});
+
+test("a released stream keeps the spawn-free probe gate", async () => {
+  const immediate = await streamLossNeedsImmediateResync(false, response(true, { running: false }), true);
+  assert.equal(immediate, false, "a confirmed reap on an established stream stays closed");
+});
+
 test("the stream-loss handoff is gated by the spawn-free probe (#228 review P2)", () => {
   // The coordinator schedule must sit behind the gate, still latch-guarded
   // (#176) and still re-checking generation/session after the probe await.
@@ -55,4 +75,8 @@ test("the stream-loss handoff is gated by the spawn-free probe (#228 review P2)"
   assert.ok(gate >= 0 && schedule > gate, "the resync schedule must sit behind the gate");
   assert.match(failoverSource, /agentRunningRef\.current/, "an active local view must skip the probe and resync");
   assert.match(failoverSource, /if \(isCurrent\(\) && sessionIdRef\.current === sid\) scheduleEventResyncRef\.current\(sid\);/);
+  // Round 2: the gate must receive the attempt's released latch, so only
+  // established streams are eligible for suppression.
+  assert.match(failoverSource, /streamLossNeedsImmediateResync\(\s*agentRunningRef\.current,[\s\S]*?attempt\.released,?\s*\)/,
+    "the gate must be told whether this attempt ever released");
 });

@@ -692,11 +692,22 @@ class EventStreamConnectionError extends Error {
  * view, a live host, a failed/ambiguous probe — keeps the immediate
  * handover, so recovery during runs and from unexpected disconnects is
  * unchanged.
+ *
+ * `established` (#228 review round 2) narrows the gate to RELEASED streams —
+ * ones whose durable window committed, so their death frame can only be an
+ * idle reap. An attempt that never released is still the initial attach
+ * (bootstrap saw a live host that died before `connected`): suppressing there
+ * strands the conversation with neither journal history nor a scheduled
+ * retry, because the bootstrap `running` branch only clears the loading latch
+ * when the coordinator installs nothing. Initial-attach losses always hand
+ * over, without even paying for a probe.
  */
 export async function streamLossNeedsImmediateResync(
   locallyRunning: boolean,
   probe: () => Promise<{ ok: boolean; json: () => Promise<{ running?: boolean }> }>,
+  established = true,
 ): Promise<boolean> {
+  if (!established) return true;
   if (locallyRunning) return true;
   try {
     const res = await probe();
@@ -2369,9 +2380,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // the spawn-free state probe (see streamLossNeedsImmediateResync): a
       // confirmed idle reap while the page is settled stays closed, and the
       // next send re-attaches/respawns explicitly via the pre-send path.
+      // Round-2: only for RELEASED attempts — an attempt that died before it
+      // ever installed its durable window is an initial-attach failure, not a
+      // reap, and must hand over (the coordinator's anchored journal load is
+      // this conversation's history fallback).
       void streamLossNeedsImmediateResync(
         agentRunningRef.current,
         () => fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`)),
+        attempt.released,
       ).then((immediate) => {
         if (!immediate) return;
         if (isCurrent() && sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);
