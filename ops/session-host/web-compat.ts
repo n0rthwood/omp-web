@@ -1584,14 +1584,22 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // user message yet) — or one cleared since — pays for the exact build, and
   // its emitted window is tiny there.
   function startupSessionMessageCount(): number {
-    // getEntries() is the same array buildWebState already snapshots for the
-    // mode-change scan; in a linear session it IS the model branch. A branched
-    // journal can only make this conservative (an off-branch user message),
-    // and a false "non-zero" merely skips the startup auto-plan — never the
-    // reverse — so it is safe to use here instead of a full context build.
-    const entries = sessionManager.getEntries();
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index];
+    // #228 review P2: scan the ACTIVE model branch — the same (non-copying)
+    // view buildSessionContext() renders — NOT getEntries(). The journal array
+    // includes abandoned branches: navigating back to the first user message
+    // moves the leaf to its parent, leaving an empty model context while the
+    // abandoned user message is still in the journal, and scanning it wrongly
+    // reported non-zero and suppressed the startup auto-plan. Entry kinds the
+    // context render never emits as messages (compaction, model_change, …)
+    // between the leaf and the last boundary can still make this
+    // conservatively non-zero; a false "non-zero" merely skips the startup
+    // auto-plan — never mis-enters it — so the shortcut stays safe.
+    if (typeof sessionManager.getModelBranchView !== "function") {
+      return sessionManager.buildSessionContext().messages.length;
+    }
+    const branch = sessionManager.getModelBranchView();
+    for (let index = branch.length - 1; index >= 0; index -= 1) {
+      const entry = branch[index];
       // Scanning backward, the first reset boundary hit is the last one:
       // anything before it is not emitted, so a user message there proves
       // nothing about the current context.
