@@ -1574,6 +1574,41 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
   // Plan mode (port of syncPlanModeFromSession / handlePlanProposal).
   // -------------------------------------------------------------------------
 
+  // #228 R4: buildSessionContext() renders the whole model branch — O(journal)
+  // synchronous work on the host event loop. syncPlanModeFromSession() runs on
+  // every prompt and every 1s state poll (buildWebState), and used to rebuild
+  // the full context each time just to read `.messages.length`; the startup
+  // check it feeds only ever tests `=== 0`. A user message on the model branch
+  // is always rendered, so one found after the last reset boundary proves a
+  // non-zero count and skips the build entirely. Only a brand-new chat (no
+  // user message yet) — or one cleared since — pays for the exact build, and
+  // its emitted window is tiny there.
+  function startupSessionMessageCount(): number {
+    // #228 review P2: scan the ACTIVE model branch — the same (non-copying)
+    // view buildSessionContext() renders — NOT getEntries(). The journal array
+    // includes abandoned branches: navigating back to the first user message
+    // moves the leaf to its parent, leaving an empty model context while the
+    // abandoned user message is still in the journal, and scanning it wrongly
+    // reported non-zero and suppressed the startup auto-plan. Entry kinds the
+    // context render never emits as messages (compaction, model_change, …)
+    // between the leaf and the last boundary can still make this
+    // conservatively non-zero; a false "non-zero" merely skips the startup
+    // auto-plan — never mis-enters it — so the shortcut stays safe.
+    if (typeof sessionManager.getModelBranchView !== "function") {
+      return sessionManager.buildSessionContext().messages.length;
+    }
+    const branch = sessionManager.getModelBranchView();
+    for (let index = branch.length - 1; index >= 0; index -= 1) {
+      const entry = branch[index];
+      // Scanning backward, the first reset boundary hit is the last one:
+      // anything before it is not emitted, so a user message there proves
+      // nothing about the current context.
+      if (entry.type === "reset_boundary") break;
+      if (entry.type === "message" && entry.message.role === "user") return 1;
+    }
+    return sessionManager.buildSessionContext().messages.length;
+  }
+
   function syncPlanModeFromSession(): void {
     let state = session.getPlanModeState();
     if (!state) {
@@ -1599,7 +1634,7 @@ export function createWebCompat(options: WebCompatOptions): WebCompat {
     }
     if (!session.getPlanModeState()?.enabled && shouldEnterPlanModeOnStartupWeb(
       sessionManager.getEntries() as ModeChangeEntryLike[],
-      sessionManager.buildSessionContext().messages.length,
+      startupSessionMessageCount(),
       {
         defaultOnStartup: getOmpSetting<boolean>(settings, "plan.defaultOnStartup"),
         enabled: getOmpSetting<boolean>(settings, "plan.enabled"),

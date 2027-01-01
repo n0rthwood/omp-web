@@ -250,12 +250,66 @@ test("a successful resync clears the mount's page-loading latch (0.5.71 regressi
   // The running branch must also release the latch when the coordinator could
   // not install, so a broken live stream never blocks history browsing.
   const runningBranch = bootstrapSource.slice(bootstrapSource.indexOf("if (agentState?.running) {"));
-  const installedCheck = runningBranch.indexOf("if (!installed) setLoading(false);");
+  const installedCheck = runningBranch.indexOf("if (!installed) {");
   assert.ok(installedCheck >= 0, "the running branch must release the latch on a failed resync");
   assert.ok(
     runningBranch.indexOf("const installed = await resyncOnce(sid);") < installedCheck,
     "the failed-resync release must follow the coordinator await",
   );
+  assert.ok(runningBranch.slice(installedCheck, installedCheck + 120).includes("setLoading(false);"),
+    "the failed-resync release must still clear the latch");
+});
+
+test("a failed initial attach on a cache-only window recovers history via one bounded load (#228 round 4)", () => {
+  // The round-3 established gate suppresses the resync retry when the page
+  // already has a durable window — correct for a network window, but on a
+  // mount whose window came ONLY from the localStorage cache the suppression
+  // would strand the view on a potentially stale slice with no metadata or
+  // outline. The failed-resync running branch must fall back to one bounded
+  // detail load, gated on the window being cache-derived (cacheBootedUserRef
+  // still set) and never restart the SSE loop (no resyncOnce/connectEvents).
+  const runningBranch = bootstrapSource.slice(bootstrapSource.indexOf("if (agentState?.running) {"));
+  const installedCheck = runningBranch.indexOf("if (!installed) {");
+  assert.ok(installedCheck >= 0);
+  const failureBlock = runningBranch.slice(installedCheck, runningBranch.indexOf("#175", installedCheck));
+  assert.match(failureBlock, /windowRef\.current !== null && cacheOnlyWindowRef\.current/,
+    "the fallback must fire only when a window is on screen AND it came only from the cache");
+  assert.match(failureBlock, /void loadSession\(sid, false, false\)/,
+    "the fallback must be one bounded, non-blocking detail read");
+  assert.doesNotMatch(failureBlock, /resyncOnce|connectEvents/,
+    "the fallback must not restart the suppressed SSE retry loop");
+});
+
+test("cache provenance is tracked independently of the nullable web username (#228 round 5)", () => {
+  // An anonymous cache hit (web-me pending/failed → webUsername null)
+  // installs the cached tail with cacheBootedUserRef === null, so keying
+  // the round-4 fallback on that ref's nullness would skip recovery for
+  // exactly the scope readHistoryCache supports. Provenance must live in a
+  // dedicated boolean flag:
+  const provenanceDecl = slice("const cacheOnlyWindowRef = useRef", "const historyBoundaryRef");
+  assert.match(provenanceDecl, /useRef<boolean>\(cachedTail !== null\)/,
+    "mount must mark cache provenance from cache presence alone, never from webUsername");
+  // every cache adoption sets it true — the late-user-swap effect can adopt
+  // a cache under ANY scope, including an anonymous→anonymous re-read —
+  const swapEffect = slice("const hydratedUserRef = useRef", "--- #104 historic view invalidation");
+  assert.match(swapEffect, /cacheOnlyWindowRef\.current = true;/,
+    "the late cache-swap adoption must re-arm cache provenance");
+  // and it is cleared at exactly the two network-install choke points (and
+  // nowhere else), so a server-backed window never triggers the fallback.
+  const installDecl = slice("const installDurableWindow = useCallback", "const applyWindowRefresh = useCallback");
+  const refreshDecl = slice("const applyWindowRefresh = useCallback", "const hydratedUserRef = useRef");
+  assert.match(installDecl, /cacheOnlyWindowRef\.current = false;/,
+    "installDurableWindow must clear cache provenance");
+  assert.match(refreshDecl, /cacheOnlyWindowRef\.current = false;/,
+    "applyWindowRefresh must clear cache provenance");
+  assert.equal(countMatches(source, /cacheOnlyWindowRef\.current = false;/g), 2,
+    "only the network-install choke points may clear provenance");
+  // the fallback reads the flag, not the nullable username ref
+  const runningBranch = bootstrapSource.slice(bootstrapSource.indexOf("if (agentState?.running) {"));
+  const installedCheck = runningBranch.indexOf("if (!installed) {");
+  const failureBlock = runningBranch.slice(installedCheck, runningBranch.indexOf("#175", installedCheck));
+  assert.doesNotMatch(failureBlock.replace(/\/\/[^\n]*\n/g, ""), /cacheBootedUserRef/,
+    "the fallback condition must not key on the nullable username provenance ref");
 });
 
 test("a same-anchor resync still restores session metadata and the outline", () => {

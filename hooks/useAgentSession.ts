@@ -609,7 +609,22 @@ export type ThinkingLevelOption = "auto" | "off" | "minimal" | "low" | "medium" 
 const PROMPT_SETTLE_INITIAL_DELAY_MS = 800;
 const PROMPT_SETTLE_POLL_MS = 600;
 const PROMPT_SETTLE_MAX_MS = 20_000;
-const EVENT_STREAM_IDLE_GRACE_MS = 30_000;
+// #228 R5: how long the event stream stays open after a run settles before an
+// idle check closes it. While the stream is still healthy the next send skips
+// the durable resync entirely (ensureEventsConnected's fast path); once this
+// grace expires and the stream closes, the next send must first reconnect and
+// re-load the anchored journal window before its prompt is admitted — seconds
+// of pre-send latency on long sessions. 30 s was shorter than a normal
+// read/think pause, so nearly every follow-up paid that resync. 5 min keeps
+// the stream live through typical pauses while staying inside the host's idle
+// reaper window (default 10 min, activity-based), so the host is still warm.
+// A send after a genuinely long idle still resyncs — correct, the transcript
+// must catch up — but that is now the rare case, and the resync's own delta
+// walk keeps the reload incremental. Operators who shorten the reaper window
+// below this grace (OMP_WEB_HOST_IDLE_MS) are covered by the spawn-free
+// reap gate in failAndResync (#228 review P2): a host confirmed reaped while
+// the page is settled is NOT respawned until the next explicit send.
+const EVENT_STREAM_IDLE_GRACE_MS = 300_000;
 const AGENT_STATE_RECONCILE_MS = 15_000;
 const CONTEXT_USAGE_REFRESH_MS = 1000;
 const BASH_STATE_RECONCILE_MS = 1_000;
@@ -679,6 +694,55 @@ class EventStreamConnectionError extends Error {
   constructor(public readonly status: Exclude<EventStreamConnectionStatus, "connected">) {
     super("Failed to connect to the agent event stream. Please try again.");
     this.name = "EventStreamConnectionError";
+  }
+}
+
+/**
+ * #228 review P2: should a lost event stream reconnect right now?
+ * The extended idle grace (EVENT_STREAM_IDLE_GRACE_MS) can outlive a
+ * shortened host idle window (`OMP_WEB_HOST_IDLE_MS`): the reaped wrapper's
+ * death frame closes the stream, and blindly resyncing would let the events
+ * route spawn a fresh host on every idle cycle until the grace expires —
+ * defeating the configured idle policy. When the page is settled, confirm
+ * the host state with a spawn-free probe first (GET /api/agent/[id] only
+ * re-attaches a live host, never spawns): a confirmed "no host running"
+ * leaves the stream closed, and the next send re-attaches or respawns
+ * explicitly through the pre-send path. Anything else — an active local
+ * view, a live host, a failed/ambiguous probe — keeps the immediate
+ * handover, so recovery during runs and from unexpected disconnects is
+ * unchanged.
+ *
+ * `established` (#228 review round 2) narrows the gate to streams whose
+ * durable window is on screen — ones whose death frame can only be an idle
+ * reap. A loss before any durable window exists is still the initial attach
+ * (bootstrap saw a live host that died before `connected`): suppressing there
+ * strands the conversation with neither journal history nor a scheduled
+ * retry, because the bootstrap `running` branch only clears the loading latch
+ * when the coordinator installs nothing. Initial-attach losses always hand
+ * over, without even paying for a probe.
+ *
+ * Round-3: "window on screen" is a PAGE-life fact, not an attempt-life one.
+ * `attempt.released` alone starts false on every reattach, so a reconnect
+ * onto an already-installed window whose events route keeps failing (e.g.
+ * HTTP 500 while a foreign CLI holds the session lease) would take the
+ * unconditional hand-over every second indefinitely; the caller therefore
+ * feeds the established flag from the committed durable window as well, so
+ * reattachments keep the probe gate that ends a persistent-lease retry loop.
+ */
+export async function streamLossNeedsImmediateResync(
+  locallyRunning: boolean,
+  probe: () => Promise<{ ok: boolean; json: () => Promise<{ running?: boolean }> }>,
+  established = true,
+): Promise<boolean> {
+  if (!established) return true;
+  if (locallyRunning) return true;
+  try {
+    const res = await probe();
+    if (!res.ok) return true;
+    const data = await res.json();
+    return data.running !== false;
+  } catch {
+    return true;
   }
 }
 
@@ -1104,10 +1168,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         headEntryId: cachedTail.entryIds[0] ?? cachedWindow.headEntryId,
       }
     : null);
-  // Tracks whether the on-screen window came from the bootstrap cache (and
-  // under which user) vs a network install — lets a late-resolving web user
+  // Tracks under which user the on-screen window was cache-adopted vs a
+  // network install (null = network) — lets a late-resolving web user
   // swap an anonymous cache hit for their own, never over server content.
   const cacheBootedUserRef = useRef<string | null>(cachedTail ? webUsername : null);
+  // Cache provenance of the on-screen window, INDEPENDENT of the nullable
+  // username (#228 review round 5): webUsername is null while
+  // /api/auth/web-me is pending or failed, and readHistoryCache explicitly
+  // supports that anonymous scope, so cacheBootedUserRef===null means both
+  // "network window" and "anonymous cache window". This flag carries the
+  // provenance alone: true while the window came only from the localStorage
+  // cache (any scope), cleared by every network install.
+  const cacheOnlyWindowRef = useRef<boolean>(cachedTail !== null);
   const historyBoundaryRef = useRef<HistoryBoundary | null>(null);
   const liveEventBufferRef = useRef<AgentEvent[] | null>(null);
   const historyLoadGenRef = useRef(0);
@@ -1324,6 +1396,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const installDurableWindow = useCallback((sid: string, snapshot: HistoryWindowSnapshot) => {
     windowRef.current = snapshot;
     cacheBootedUserRef.current = null;
+    cacheOnlyWindowRef.current = false;
     setTranscript({ messages: snapshot.messages, entryIds: snapshot.entryIds });
     setHistoryHasEarlier(snapshot.hasEarlier);
     persistWindowCache(sid);
@@ -1336,6 +1409,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const applyWindowRefresh = useCallback((sid: string, snapshot: HistoryWindowSnapshot) => {
     windowRef.current = snapshot;
     cacheBootedUserRef.current = null;
+    cacheOnlyWindowRef.current = false;
     setTranscript((prev) => applyRefreshedWindow(prev.messages, prev.entryIds, snapshot.messages, snapshot.entryIds));
     setHistoryHasEarlier(snapshot.hasEarlier);
     persistWindowCache(sid);
@@ -1361,6 +1435,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const hasEarlier = snapshot.hasEarlier || snapshot.anchor.entryCount > tailIds.length;
     windowRef.current = { ...snapshot, messages: tailMessages, entryIds: tailIds, hasEarlier, headEntryId: tailIds[0] ?? snapshot.headEntryId };
     cacheBootedUserRef.current = webUsername;
+    cacheOnlyWindowRef.current = true;
     setTranscript({ messages: tailMessages, entryIds: tailIds });
     setHistoryHasEarlier(hasEarlier);
     setLoading(false);
@@ -2335,7 +2410,36 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       discardEventSource(es);
       if (handedOff) return;
       handedOff = true;
-      if (isCurrent() && sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);
+      if (!isCurrent() || sessionIdRef.current !== sid) return;
+      // #228 review P2: the 5-min grace can outlive a shortened host idle
+      // window (OMP_WEB_HOST_IDLE_MS); a reaped wrapper's death frame would
+      // otherwise resync → re-spawn on every idle cycle until the grace
+      // expires, defeating the configured idle policy. Gate the handoff on
+      // the spawn-free state probe (see streamLossNeedsImmediateResync): a
+      // confirmed idle reap while the page is settled stays closed, and the
+      // next send re-attaches/respawns explicitly via the pre-send path.
+      // Round-2: only for ESTABLISHED views — an attempt that died before any
+      // durable window existed is an initial-attach failure, not a reap, and
+      // must hand over (the coordinator's anchored journal load is this
+      // conversation's history fallback).
+      // Round-3: "ever installed a window" spans attempts, not just this one.
+      // A foreground reattach starts a fresh attempt (released === false) on
+      // a page whose durable window a PREVIOUS attempt already committed; if
+      // the events route keeps failing before `connected` — e.g. HTTP 500
+      // while a foreign CLI holds the session lease — an unconditional
+      // hand-over re-schedules a new attempt every second forever, where the
+      // probe used to confirm the dead host and stop the retries. Only a page
+      // that never had a durable window (initial history recovery) keeps the
+      // unconditional hand-over.
+      const established = attempt.released || windowRef.current !== null;
+      void streamLossNeedsImmediateResync(
+        agentRunningRef.current,
+        () => fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`)),
+        established,
+      ).then((immediate) => {
+        if (!immediate) return;
+        if (isCurrent() && sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);
+      });
     };
     const timeout = setTimeout(failAndResync, EVENT_STREAM_CONNECT_TIMEOUT_MS);
 
@@ -4456,7 +4560,29 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // screen up: the bounded detail load still works when only the live
         // stream is broken (#100 fail-open on the mount path). A successful
         // resync already cleared the latch.
-        if (!installed) setLoading(false);
+        if (!installed) {
+          setLoading(false);
+          // #228 review round 4: the round-3 established gate counts the
+          // committed durable window, so on a mount whose window came ONLY
+          // from the localStorage cache (cacheOnlyWindowRef still set — no
+          // network install yet) an initial attach whose host dies before
+          // `connected` is probe-suppressed as a legitimate idle reap. That
+          // is the right call for the retry loop (no respawn storm), but the
+          // cache slice alone must never be the final view: it can be stale
+          // and carries no session metadata or outline. Recover it with one
+          // bounded detail read — deliberately NOT another coordinator
+          // (re)connect, so the stopped SSE retry loop stays stopped. A network window
+          // already on screen (cacheOnlyWindowRef cleared by the install) has
+          // server-backed content; nothing to recover there.
+          // #228 review round 5: provenance comes from cacheOnlyWindowRef,
+          // NOT cacheBootedUserRef — an anonymous-scope cache hit (username
+          // unresolved or /api/auth/web-me failed) stores the window under a null
+          // username, and the fallback must fire for it exactly like for a
+          // named-user cache boot.
+          if (windowRef.current !== null && cacheOnlyWindowRef.current) {
+            void loadSession(sid, false, false);
+          }
+        }
         // #175: the stream is live, so a recap the host buffered while this
         // page was closed can reach it. Once per mount, existing sessions
         // only — and only after a successful install+release, so a recap can

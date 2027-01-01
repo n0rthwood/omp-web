@@ -23,6 +23,7 @@ import type { RpcAgentProcess } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-cl
 import { readdirSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { basename, join } from "path";
+import { terminalHostSocketPath } from "../ops/terminal-host/protocol";
 import {
 	OMP_WEB_HOST_RUN_SUBDIR,
 	isHostDiscoverySidecar,
@@ -206,10 +207,16 @@ export async function findHostSocketKeyForSession(realId: string): Promise<strin
 	} catch {
 		return null;
 	}
+	// The terminal-host daemon (#228 R2) shares the run dir but is NOT a
+	// session host: its socket accepts connections and never sends a
+	// host_hello, so probing it burns the full LIVE_PROBE_TIMEOUT_MS on
+	// every sweep. Exclude it by exact socket key (its path, whatever
+	// OMP_TERMINAL_HOST_SOCK resolves to).
+	const terminalKey = basename(terminalHostSocketPath(), ".sock");
 	const candidates = names
 		.filter((name) => name.endsWith(".sock"))
 		.map((name) => basename(name, ".sock"))
-		.filter((key) => key !== realId && key !== cachedKey);
+		.filter((key) => key !== realId && key !== cachedKey && key !== terminalKey);
 	for (let i = 0; i < candidates.length; i += SWEEP_CONCURRENCY) {
 		const batch = candidates.slice(i, i + SWEEP_CONCURRENCY);
 		const hellos = await Promise.all(batch.map(async (key) => ({
