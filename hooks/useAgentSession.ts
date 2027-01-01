@@ -693,14 +693,22 @@ class EventStreamConnectionError extends Error {
  * handover, so recovery during runs and from unexpected disconnects is
  * unchanged.
  *
- * `established` (#228 review round 2) narrows the gate to RELEASED streams —
- * ones whose durable window committed, so their death frame can only be an
- * idle reap. An attempt that never released is still the initial attach
+ * `established` (#228 review round 2) narrows the gate to streams whose
+ * durable window is on screen — ones whose death frame can only be an idle
+ * reap. A loss before any durable window exists is still the initial attach
  * (bootstrap saw a live host that died before `connected`): suppressing there
  * strands the conversation with neither journal history nor a scheduled
  * retry, because the bootstrap `running` branch only clears the loading latch
  * when the coordinator installs nothing. Initial-attach losses always hand
  * over, without even paying for a probe.
+ *
+ * Round-3: "window on screen" is a PAGE-life fact, not an attempt-life one.
+ * `attempt.released` alone starts false on every reattach, so a reconnect
+ * onto an already-installed window whose events route keeps failing (e.g.
+ * HTTP 500 while a foreign CLI holds the session lease) would take the
+ * unconditional hand-over every second indefinitely; the caller therefore
+ * feeds the established flag from the committed durable window as well, so
+ * reattachments keep the probe gate that ends a persistent-lease retry loop.
  */
 export async function streamLossNeedsImmediateResync(
   locallyRunning: boolean,
@@ -2380,14 +2388,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // the spawn-free state probe (see streamLossNeedsImmediateResync): a
       // confirmed idle reap while the page is settled stays closed, and the
       // next send re-attaches/respawns explicitly via the pre-send path.
-      // Round-2: only for RELEASED attempts — an attempt that died before it
-      // ever installed its durable window is an initial-attach failure, not a
-      // reap, and must hand over (the coordinator's anchored journal load is
-      // this conversation's history fallback).
+      // Round-2: only for ESTABLISHED views — an attempt that died before any
+      // durable window existed is an initial-attach failure, not a reap, and
+      // must hand over (the coordinator's anchored journal load is this
+      // conversation's history fallback).
+      // Round-3: "ever installed a window" spans attempts, not just this one.
+      // A foreground reattach starts a fresh attempt (released === false) on
+      // a page whose durable window a PREVIOUS attempt already committed; if
+      // the events route keeps failing before `connected` — e.g. HTTP 500
+      // while a foreign CLI holds the session lease — an unconditional
+      // hand-over re-schedules a new attempt every second forever, where the
+      // probe used to confirm the dead host and stop the retries. Only a page
+      // that never had a durable window (initial history recovery) keeps the
+      // unconditional hand-over.
+      const established = attempt.released || windowRef.current !== null;
       void streamLossNeedsImmediateResync(
         agentRunningRef.current,
         () => fetch(apiPath(`/api/agent/${encodeURIComponent(sid)}`)),
-        attempt.released,
+        established,
       ).then((immediate) => {
         if (!immediate) return;
         if (isCurrent() && sessionIdRef.current === sid) scheduleEventResyncRef.current(sid);

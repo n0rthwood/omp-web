@@ -75,8 +75,30 @@ test("the stream-loss handoff is gated by the spawn-free probe (#228 review P2)"
   assert.ok(gate >= 0 && schedule > gate, "the resync schedule must sit behind the gate");
   assert.match(failoverSource, /agentRunningRef\.current/, "an active local view must skip the probe and resync");
   assert.match(failoverSource, /if \(isCurrent\(\) && sessionIdRef\.current === sid\) scheduleEventResyncRef\.current\(sid\);/);
-  // Round 2: the gate must receive the attempt's released latch, so only
-  // established streams are eligible for suppression.
-  assert.match(failoverSource, /streamLossNeedsImmediateResync\(\s*agentRunningRef\.current,[\s\S]*?attempt\.released,?\s*\)/,
-    "the gate must be told whether this attempt ever released");
+  // Round 2: the gate must be told whether a durable window was ever
+  // established, so only established views are eligible for suppression.
+  // Round 3: "ever established" spans attempts — the flag must also consider
+  // the committed durable window, never the attempt-local latch alone (see
+  // the reattach regression test below).
+  assert.match(failoverSource, /streamLossNeedsImmediateResync\(\s*agentRunningRef\.current,[\s\S]*?\bestablished\b,?\s*\)/,
+    "the gate must be told whether a durable window was ever established");
+  assert.match(failoverSource, /const established = attempt\.released \|\| windowRef\.current !== null;/,
+    "reattaches onto a previously installed window must count as established");
+});
+
+// #228 review round 3: `attempt.released` starts false on EVERY connection,
+// including a foreground reattach onto a durable window a previous attempt
+// already committed. If the events route keeps failing before `connected`
+// (HTTP 500 while a foreign CLI holds the session lease), an unconditional
+// hand-over on the attempt-local latch alone re-schedules a new attempt every
+// second indefinitely — the probe must still run and stop the retries.
+test("a failed reattach onto an existing durable window is not an unconditional hand-over", () => {
+  const releasedOnly = /const established = attempt\.released;/;
+  assert.doesNotMatch(failoverSource, releasedOnly,
+    "the gate must not key on the attempt-local latch alone");
+  // With the window fact folded in, the established reattach keeps the probe:
+  // a settled page whose host is confirmed dead stays closed instead of
+  // re-attempting on a 1 s loop.
+  assert.equal(failoverSource.indexOf("const established =") < failoverSource.indexOf("streamLossNeedsImmediateResync("), true,
+    "the established flag must be computed before the gate runs");
 });
