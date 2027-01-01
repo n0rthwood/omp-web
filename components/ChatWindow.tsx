@@ -680,6 +680,18 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
     const raw = extensionStatuses.find((status) => status.key === SMART_TODO_CHECK_KEY)?.text;
     return raw ? sanitizeExtensionStatusText(raw) : "";
   }, [extensionStatuses]);
+  // #229 review round 2 (finding 4): ONE effective activity text behind both
+  // activity surfaces — the history-browsing header indicator and the live
+  // phase row. The raw installed phase is not the activity: a background
+  // hold (live or snapshot-recovered) keeps whatever phase the loop left
+  // (waiting_model) or installs `finishing` (recovery), and the stop-check
+  // note lives outside the phase entirely. Labeling from the raw phase
+  // showed "Finishing turn..." over a hold that can last minutes.
+  const effectiveActivityText = useMemo(() => {
+    if (backgroundHold) return t("chat.waitingBackground");
+    if (smartTodoCheckText) return smartTodoCheckText;
+    return phaseLabel(agentPhase, t);
+  }, [backgroundHold, smartTodoCheckText, agentPhase, t]);
   // A 409 from DecisionCard bumps this epoch: the signal change re-runs the
   // authoritative GET in useSmartTodoState instead of leaving stale state.
   const [smartTodoConflictRefresh, setSmartTodoConflictRefresh] = useState(0);
@@ -921,7 +933,7 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
             >
               <span className="inline-block h-2 w-2 flex-shrink-0 animate-[pulse_1.5s_infinite] rounded-full" style={{ background: "var(--accent)" }} aria-hidden="true" />
               <span className="max-w-[260px] truncate">
-                {isCompacting ? t("chat.compacting") : (phaseLabel(agentPhase, t) ?? t("outline.liveActivity"))}
+                {isCompacting ? t("chat.compacting") : (effectiveActivityText ?? t("outline.liveActivity"))}
                 {!isCompacting && waitElapsedMs !== null && (
                   <span className="ml-1 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
                 )}
@@ -1310,10 +1322,10 @@ export function ChatWindow({ session, newSessionCwd, onAgentEnd, onAttentionNeed
               <MessageView message={streamState.streamingMessage as AgentMessage} isStreaming tokensPerSecond={tokensPerSecond} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} smartTodoControlMode={smartTodoInline.controlMode} smartTodoPendingOwnerDecisions={smartTodoInline.pendingOwnerDecisions} />
             )}
 
-            {!historyBrowsing && agentRunning && !streamState.streamingMessage && !backgroundHold && (agentPhase || smartTodoCheckText) && (
+            {!historyBrowsing && agentRunning && !streamState.streamingMessage && !backgroundHold && effectiveActivityText && (
               <div className="py-2 text-[13px] text-text-muted">
                 <span className="animate-[pulse_1.5s_infinite]" data-testid={smartTodoCheckText ? "smart-todo-check-status" : undefined}>
-                  {smartTodoCheckText || phaseLabel(agentPhase, t)}
+                  {effectiveActivityText}
                 </span>
                 {!smartTodoCheckText && waitElapsedMs !== null && (
                   <span data-testid="wait-elapsed" className="ml-1.5 tabular-nums">{t("chat.waitElapsed", { seconds: formatWaitSeconds(waitElapsedMs) })}</span>
