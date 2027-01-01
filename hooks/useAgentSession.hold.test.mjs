@@ -70,6 +70,50 @@ test("unknown snapshot seq (older wrapper) is never stale", () => {
   assert.equal(snapshotIsStale({ hostSeq: NaN }, 120), false);
 });
 
+// #229 review round 4 (P2): the activity watermark never advances on
+// snapshot application, so with SSE interrupted two overlapping polling
+// requests can resolve out of order and the older one wins — a newer
+// snapshot at seq 120 establishes the hold, then a delayed busy snapshot
+// at seq 100 sails past the (unchanged) activity watermark and clears it.
+// acceptHoldSnapshot adds snapshot-vs-snapshot ordering on the newest
+// APPLIED snapshot seq, with the same staleness rule.
+const { acceptHoldSnapshot } = await import("./useAgentSession.ts");
+
+test("out-of-order snapshot cannot undo a hold a newer applied snapshot set", () => {
+  // Round A applies the quiet-loop hold snapshot at seq 120.
+  const a = acceptHoldSnapshot({ hostSeq: 120 }, 0, 0);
+  assert.equal(a.stale, false);
+  assert.equal(a.seq, 120);
+  // Round B (issued before A, resolved after it) reports busy at seq 100.
+  // Activity watermark unchanged (SSE down), so only snapshot ordering can
+  // drop it — appliedActivitySeq=0 would let the clear through pre-fix.
+  const b = acceptHoldSnapshot({ hostSeq: 100 }, 0, a.seq);
+  assert.equal(b.stale, true);
+  assert.equal(b.seq, 120, "a dropped snapshot must not move the watermark");
+});
+
+test("acceptHoldSnapshot keeps the round-3 activity rule and boundary semantics", () => {
+  // Activity-ordered staleness still wins and returns the watermark intact.
+  const stale = acceptHoldSnapshot({ hostSeq: 130 }, 140, 0);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.seq, 0);
+  // Equal to the applied snapshot seq: same instant, idempotent re-apply
+  // allowed (mirrors activity's ≤ boundary).
+  assert.deepEqual(acceptHoldSnapshot({ hostSeq: 120 }, 0, 120), { stale: false, seq: 120 });
+  // Fresh snapshot advances the watermark.
+  assert.deepEqual(acceptHoldSnapshot({ hostSeq: 130 }, 0, 120), { stale: false, seq: 130 });
+  // Host respawn: the resync boundary re-anchors both watermarks, so a
+  // low-seq fresh-host snapshot is accepted after the reset (0 anchor).
+  assert.deepEqual(acceptHoldSnapshot({ hostSeq: 5 }, 0, 0), { stale: false, seq: 5 });
+});
+
+test("unknown snapshot seq is applied and leaves the watermark untouched", () => {
+  // Older wrapper without hostSeq: cannot be ordered — applied, no advance.
+  assert.deepEqual(acceptHoldSnapshot({}, 0, 120), { stale: false, seq: 120 });
+  assert.deepEqual(acceptHoldSnapshot({ hostSeq: "100" }, 0, 120), { stale: false, seq: 120 });
+  assert.deepEqual(acceptHoldSnapshot({ hostSeq: NaN }, 0, 120), { stale: false, seq: 120 });
+});
+
 test("every hold-applying polling path guards on snapshotIsStale (round 3 finding 1)", async () => {
   // Same source-slice pattern as durable-install-race.test.mjs: the three
   // paths that flip the hold from a snapshot must drop stale snapshots
@@ -82,15 +126,29 @@ test("every hold-applying polling path guards on snapshotIsStale (round 3 findin
     assert.ok(end > start, `end anchor not found after ${from}: ${to}`);
     return source.slice(start, end);
   };
-  const guard = /snapshotIsStale\(data, appliedActivitySeqRef\.current\)/;
+  // #229 review round 4 (P2): the guard now folds the activity rule and the
+  // snapshot-vs-snapshot rule into acceptHoldSnapshot.
+  const guard = /acceptHoldSnapshot\(data, appliedActivitySeqRef\.current, appliedSnapshotSeqRef\.current\)/;
   const reconcile = slice("const reconcileAgentState = useCallback", "const refreshContextUsage = useCallback");
   const settlePoll = slice("const waitForPromptSettlement = useCallback", "const waitForBashSettlement = useCallback");
   const grace = slice("const scheduleEventStreamClose = useCallback", "const finishPromptWithoutStream = useCallback");
   assert.match(reconcile, guard, "15s reconciliation must drop stale snapshots");
   assert.match(settlePoll, guard, "prompt settlement poll must drop stale snapshots");
   assert.match(grace, guard, "stream-close grace poll must drop stale snapshots");
+  // Each accepted snapshot advances the snapshot watermark in every path.
+  const advance = /appliedSnapshotSeqRef\.current = snap\.seq;/;
+  assert.match(reconcile, advance, "15s reconciliation must track applied snapshots");
+  assert.match(settlePoll, advance, "prompt settlement poll must track applied snapshots");
+  assert.match(grace, advance, "stream-close grace poll must track applied snapshots");
   // The watermark is fed by the live event application choke point, and
-  // reset per session mount (new seq domain per host).
+  // reset per session mount (new seq domain per host); the snapshot
+  // watermark resets at the same boundaries.
   assert.match(source, /markAppliedActivitySeq\(event\);/);
-  assert.match(slice("sessionIdRef.current = sid;", "// Session scope change"), /appliedActivitySeqRef\.current = 0;/);
+  const mount = slice("sessionIdRef.current = sid;", "// Session scope change");
+  assert.match(mount, /appliedActivitySeqRef\.current = 0;/);
+  assert.match(mount, /appliedSnapshotSeqRef\.current = 0;/);
+  // Resync re-anchors both watermarks to the fresh history boundary.
+  const resync = slice("Commit + release exactly once per attempt", "if (!attempt.released)");
+  assert.match(resync, /appliedActivitySeqRef\.current = connection\.historyBoundary\.seq;/);
+  assert.match(resync, /appliedSnapshotSeqRef\.current = connection\.historyBoundary\.seq;/);
 });

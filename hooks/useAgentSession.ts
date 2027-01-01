@@ -211,6 +211,31 @@ export function snapshotIsStale(data: { hostSeq?: unknown }, appliedActivitySeq:
     && appliedActivitySeq > data.hostSeq;
 }
 
+// #229 review round 4 (P2): the activity watermark alone leaves
+// snapshot-vs-snapshot ordering unchecked — with SSE interrupted, two
+// overlapping reconciliation requests can resolve out of order (a newer
+// snapshot at seq 120 establishes a hold, then a delayed busy snapshot at
+// seq 100 passes the unchanged activity watermark and clears it). Each
+// polling path tracks the newest hold-relevant snapshot seq it has APPLIED
+// (appliedSnapshotSeqRef) and applies the same staleness rule to it before
+// mutating hold/transcript state; an accepted snapshot advances the
+// watermark (last applied, not running max — same respawn rationale as
+// markAppliedActivitySeq). hostSeq absent → unknown → applied, watermark
+// untouched.
+export function acceptHoldSnapshot(
+  data: { hostSeq?: unknown },
+  appliedActivitySeq: number,
+  appliedSnapshotSeq: number,
+): { stale: boolean; seq: number } {
+  if (snapshotIsStale(data, appliedActivitySeq)) return { stale: true, seq: appliedSnapshotSeq };
+  const hostSeq = typeof data.hostSeq === "number" && Number.isFinite(data.hostSeq)
+    ? data.hostSeq
+    : null;
+  if (hostSeq === null) return { stale: false, seq: appliedSnapshotSeq };
+  if (hostSeq < appliedSnapshotSeq) return { stale: true, seq: appliedSnapshotSeq };
+  return { stale: false, seq: hostSeq };
+}
+
 // Event types whose applied copies advance the staleness watermark: exactly
 // the frames that flip the background-hold flag (agent_start, message_*,
 // and the pause/terminal agent_end). Same mirror style as the events route's
@@ -1271,6 +1296,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // Guards the polling paths against a slow get_state response whose
   // snapshot predates activity the client already rendered.
   const appliedActivitySeqRef = useRef(0);
+  // #229 review round 4 (P2): ring seq of the newest hold-relevant SNAPSHOT
+  // actually applied by a polling path (see acceptHoldSnapshot). Ordered
+  // against SSE activity by appliedActivitySeqRef; ordered snapshot-vs-
+  // snapshot by this one, so a delayed response from an overlapping poll
+  // round can never undo a hold a newer applied snapshot established.
+  const appliedSnapshotSeqRef = useRef(0);
   const rpcPromptPendingRef = useRef(false);
   const notifiedPromptRunIdRef = useRef(-1);
   // #229 review round 2 (finding 5): whether the CURRENT stage already ran its
@@ -2672,6 +2703,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // dead host's watermark instead of stranding it and flagging every
     // fresh snapshot stale.
     appliedActivitySeqRef.current = connection.historyBoundary.seq;
+    // #229 review round 4 (P2): the snapshot watermark re-anchors to the
+    // same fresh boundary — everything ≤ boundary is durable content this
+    // resync installed, and a host respawn (seq domain restarts low) must
+    // not strand the dead host's snapshot watermark.
+    appliedSnapshotSeqRef.current = connection.historyBoundary.seq;
     if (!attempt.released) {
       attempt.released = true;
       releaseLiveBuffer();
@@ -2984,10 +3020,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // activity (resumed agent_start, streaming updates) can outpace this
         // in-flight get_state. Retry on the next grace tick instead of
         // overwriting what the live stream just produced.
-        if (snapshotIsStale(data, appliedActivitySeqRef.current)) {
+        // #229 review round 4 (P2): also ordered against snapshots this
+        // grace loop already applied (out-of-order overlapping rounds).
+        const snap = acceptHoldSnapshot(data, appliedActivitySeqRef.current, appliedSnapshotSeqRef.current);
+        if (snap.stale) {
           eventStreamGraceTimerRef.current = setTimeout(() => void checkServerIdle(), PROMPT_SETTLE_POLL_MS);
           return;
         }
+        appliedSnapshotSeqRef.current = snap.seq;
 
         const state = data.state;
         setSubagents((current) => mergeSubagentSnapshots(current, state?.subagents ?? []));
@@ -3103,10 +3143,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             // updates after a pause) — skip this round; the next poll
             // re-reads fresh. Applying it would reset the transcript and
             // reinstate the stale background label over the resumed run.
-            if (snapshotIsStale(data, appliedActivitySeqRef.current)) {
+            // #229 review round 4 (P2): also older than a snapshot already
+            // applied by an overlapping poll round.
+            const snap = acceptHoldSnapshot(data, appliedActivitySeqRef.current, appliedSnapshotSeqRef.current);
+            if (snap.stale) {
               await delay(PROMPT_SETTLE_POLL_MS);
               continue;
             }
+            appliedSnapshotSeqRef.current = snap.seq;
             const state = data.state;
             if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
               // #229 E3 (finding 4): a background hold keeps the row visible
@@ -3182,7 +3226,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // it: applying it would reset the transcript, reinstate the background
       // label over a resumed run, or clear a hold a newer pause raised.
       // The next 15s tick re-reads fresh; live events keep flowing meanwhile.
-      if (snapshotIsStale(data, appliedActivitySeqRef.current)) return;
+      // #229 review round 4 (P2): also ordered against snapshots the 15s
+      // loop already applied — a delayed overlapping response must not
+      // clear a hold a newer applied snapshot established.
+      const snap = acceptHoldSnapshot(data, appliedActivitySeqRef.current, appliedSnapshotSeqRef.current);
+      if (snap.stale) return;
+      appliedSnapshotSeqRef.current = snap.seq;
       refreshErrorRef.current = null;
       setRefreshError(null);
       const state = data.state;
@@ -4722,6 +4771,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // probe snapshot can never then be flagged stale by the PREVIOUS
     // session's activity).
     appliedActivitySeqRef.current = 0;
+    // #229 review round 4 (P2): snapshot watermark is per-host too — restart
+    // it with the new session's seq domain (the mount probe below is its
+    // first snapshot, never flagged by the PREVIOUS session's state).
+    appliedSnapshotSeqRef.current = 0;
     // Session scope change: invalidate outline + any historic navigation.
     outlineGenRef.current += 1;
     clearHistoricView();
