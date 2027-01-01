@@ -1149,10 +1149,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         headEntryId: cachedTail.entryIds[0] ?? cachedWindow.headEntryId,
       }
     : null);
-  // Tracks whether the on-screen window came from the bootstrap cache (and
-  // under which user) vs a network install — lets a late-resolving web user
+  // Tracks under which user the on-screen window was cache-adopted vs a
+  // network install (null = network) — lets a late-resolving web user
   // swap an anonymous cache hit for their own, never over server content.
   const cacheBootedUserRef = useRef<string | null>(cachedTail ? webUsername : null);
+  // Cache provenance of the on-screen window, INDEPENDENT of the nullable
+  // username (#228 review round 5): webUsername is null while
+  // /api/auth/web-me is pending or failed, and readHistoryCache explicitly
+  // supports that anonymous scope, so cacheBootedUserRef===null means both
+  // "network window" and "anonymous cache window". This flag carries the
+  // provenance alone: true while the window came only from the localStorage
+  // cache (any scope), cleared by every network install.
+  const cacheOnlyWindowRef = useRef<boolean>(cachedTail !== null);
   const historyBoundaryRef = useRef<HistoryBoundary | null>(null);
   const liveEventBufferRef = useRef<AgentEvent[] | null>(null);
   const historyLoadGenRef = useRef(0);
@@ -1369,6 +1377,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const installDurableWindow = useCallback((sid: string, snapshot: HistoryWindowSnapshot) => {
     windowRef.current = snapshot;
     cacheBootedUserRef.current = null;
+    cacheOnlyWindowRef.current = false;
     setTranscript({ messages: snapshot.messages, entryIds: snapshot.entryIds });
     setHistoryHasEarlier(snapshot.hasEarlier);
     persistWindowCache(sid);
@@ -1381,6 +1390,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const applyWindowRefresh = useCallback((sid: string, snapshot: HistoryWindowSnapshot) => {
     windowRef.current = snapshot;
     cacheBootedUserRef.current = null;
+    cacheOnlyWindowRef.current = false;
     setTranscript((prev) => applyRefreshedWindow(prev.messages, prev.entryIds, snapshot.messages, snapshot.entryIds));
     setHistoryHasEarlier(snapshot.hasEarlier);
     persistWindowCache(sid);
@@ -1406,6 +1416,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const hasEarlier = snapshot.hasEarlier || snapshot.anchor.entryCount > tailIds.length;
     windowRef.current = { ...snapshot, messages: tailMessages, entryIds: tailIds, hasEarlier, headEntryId: tailIds[0] ?? snapshot.headEntryId };
     cacheBootedUserRef.current = webUsername;
+    cacheOnlyWindowRef.current = true;
     setTranscript({ messages: tailMessages, entryIds: tailIds });
     setHistoryHasEarlier(hasEarlier);
     setLoading(false);
@@ -4526,7 +4537,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setLoading(false);
           // #228 review round 4: the round-3 established gate counts the
           // committed durable window, so on a mount whose window came ONLY
-          // from the localStorage cache (cacheBootedUserRef still set — no
+          // from the localStorage cache (cacheOnlyWindowRef still set — no
           // network install yet) an initial attach whose host dies before
           // `connected` is probe-suppressed as a legitimate idle reap. That
           // is the right call for the retry loop (no respawn storm), but the
@@ -4534,9 +4545,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // and carries no session metadata or outline. Recover it with one
           // bounded detail read — deliberately NOT another coordinator
           // (re)connect, so the stopped SSE retry loop stays stopped. A network window
-          // already on screen (cacheBootedUserRef cleared by the install) has
+          // already on screen (cacheOnlyWindowRef cleared by the install) has
           // server-backed content; nothing to recover there.
-          if (windowRef.current !== null && cacheBootedUserRef.current !== null) {
+          // #228 review round 5: provenance comes from cacheOnlyWindowRef,
+          // NOT cacheBootedUserRef — an anonymous-scope cache hit (username
+          // unresolved or /api/auth/web-me failed) stores the window under a null
+          // username, and the fallback must fire for it exactly like for a
+          // named-user cache boot.
+          if (windowRef.current !== null && cacheOnlyWindowRef.current) {
             void loadSession(sid, false, false);
           }
         }
