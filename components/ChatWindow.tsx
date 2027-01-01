@@ -104,6 +104,7 @@ function phaseLabel(phase: AgentPhase, t: (key: string, params?: Record<string, 
     return t("chat.runningToolsMore", { names: names.slice(0, 2).join(", "), count: names.length - 2 });
   }
   if (phase?.kind === "waiting_model") return t("chat.waitingModel");
+  if (phase?.kind === "finishing") return t("chat.finishing");
   if (phase?.kind === "running_command") return t("chat.runningCommand");
   return null;
 }

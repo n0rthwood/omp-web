@@ -576,6 +576,9 @@ export type AgentPhase =
   | { kind: "waiting_model"; admittedAt?: number | null; waitStartedAt?: number | null }
   | { kind: "running_command" }
   | { kind: "running_tools"; tools: { id: string; name: string }[] }
+  /** #229 E4: the model stopped but the run is still held (stop-hook judge,
+   *  background jobs, settle hops) until session_settled lands. */
+  | { kind: "finishing" }
   | null;
 
 export interface CompactResultInfo {
@@ -3168,7 +3171,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // (or a wait's own ended frame) does.
         setActiveWaits((current) => applyAgentEndToWaits(current, event));
         if (!agentRunningRef.current || agentEndContinues(event)) break;
-        setAgentPhase(null);
+        // #229 E4: a terminal agent_end leaves the run held until the settle
+        // frames land — keep a visible "finishing" phase for that window
+        // instead of an empty transcript. settleUiStage() clears it on
+        // agent_settled / session_settled / the poll fallback.
+        setAgentPhase({ kind: "finishing" });
         setRetryInfo(null);
         setFallbackInfo(null);
         dispatch({ type: "end" });
