@@ -1,3 +1,33 @@
+omp-web (0.5.94) jammy; urgency=medium
+
+  * Latency and turn-settlement release (#227/#228/#229, PRs #230/#231,
+    six review rounds each to accept; scoped suites 125/125 and 161/161):
+    - Send-to-ack latency (#228): the session-host discovery sweep no
+      longer burns the full 500 ms probe timeout on terminal-host.sock;
+      SmartTodoPanel refetches are memoized per store fingerprint with
+      gentler debounce/poll; the per-prompt plan-mode context build is
+      skipped when an active-branch user message proves non-zero; the SSE
+      idle grace is raised to 5 minutes with reap-safe gating (released
+      streams, page-life durable window, cache-only bootstrap fallback,
+      anonymous cache provenance) so normal pauses no longer force a
+      pre-send resync or respawn an idle-reaped host.
+    - Post-output non-idle window (#229): the client now handles the
+      SDK's real session_settled wire frame (it never emits
+      agent_settled), so ordinary turns settle immediately instead of
+      waiting for the 15 s reconciliation poll; the Smart TODO stop-hook
+      judge wait shows a visible "checking completion" status; background
+      job/subagent holds show a "waiting for background work" row tied to
+      the real hold signal (isTerminal/awaitingAsyncWork preserved through
+      the SSE projection); a finishing phase replaces the silent gap.
+      Hold reconciliation is two-way and race-hardened: stale-snapshot
+      watermark, snapshot-vs-snapshot ordering, resync-generation guard,
+      SDK-active adoption on mid-turn attach, and once-per-stage completion
+      notification.
+    - Optimistic steer rows (#227): late admission receipts no longer
+      resurrect a delivered row as queued.
+
+ -- JoySort Release Bot <release@joysort.cc>  Sat, 02 Jan 2027 00:00:00 +0000
+
 omp-web (0.5.93) jammy; urgency=medium
 
   * Smart TODO v2 review-hardening release (#218/#219/#220, PRs #221/#223/#225,
